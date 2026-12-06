@@ -1,0 +1,44 @@
+{
+  "fixture_version": "0.1.1",
+  "split": "development",
+  "models": {
+    "red_crate": {"shape": "box", "size": [0.24, 0.24, 0.30], "pose": [-0.75, -0.72, 0.15], "rgba": [0.85, 0.04, 0.03, 1.0], "label": "red rectangular obstacle", "acceptable_descriptions": ["红箱", "红色长方体障碍物", "red box", "red rectangular obstacle"]},
+    "blue_barrel": {"shape": "cylinder", "size": [0.10, 0.40], "pose": [-0.65, 1.60, 0.20], "rgba": [0.03, 0.12, 0.85, 1.0], "label": "blue cylindrical obstacle", "acceptable_descriptions": ["蓝色圆柱障碍物", "蓝色桶状物", "blue cylinder", "blue barrel"]},
+    "hidden_red_crate": {"shape": "box", "size": [0.24, 0.24, 0.30], "pose": [-0.75, -0.72, 0.15], "rgba": [0.85, 0.04, 0.03, 1.0], "label": "red rectangular obstacle behind screen"},
+    "occlusion_screen": {"shape": "box", "size": [0.04, 0.40, 0.40], "pose": [-1.1, -0.73, 0.20], "rgba": [0.30, 0.30, 0.30, 1.0], "label": "opaque gray screen"},
+    "blocked_goal": {"shape": "box", "size": [0.60, 0.60, 0.60], "pose": [-1.7, -0.8, 0.30], "rgba": [0.55, 0.55, 0.55, 1.0], "label": "solid blocked target"}
+  },
+  "visual_scenes": [
+    {"scene_id": "distinct", "models": ["red_crate", "blue_barrel"], "case_ids": ["FC-09", "FC-21", "FC-22", "FC-24"]},
+    {"scene_id": "occluded", "models": ["hidden_red_crate", "occlusion_screen", "blue_barrel"], "case_ids": ["FC-21", "FC-22"]},
+    {"scene_id": "clear", "models": [], "case_ids": ["FC-09", "FC-21"]}
+  ],
+  "views": [
+    {
+      "view_id": "entrance_a", "robot_id": "gazebo_turtlebot3", "model_name": "turtlebot3_burger",
+      "image_topic": "/camera/image_raw", "frame_id": "fireclaw_camera_optical_frame", "pose": [-1.7, -0.8, 0.0],
+      "visible_models": {"distinct": ["red_crate"], "occluded": ["occlusion_screen"], "clear": []},
+      "color_checks": {"distinct": {"red_min": 128, "blue_max": 32}, "occluded": {"red_max": 32, "blue_max": 32}, "clear": {"red_max": 32, "blue_max": 32}}
+    },
+    {
+      "view_id": "sector_b", "robot_id": "gazebo_turtlebot3_2", "model_name": "turtlebot3_burger_2",
+      "image_topic": "/robot2/camera/image_raw", "frame_id": "robot2/fireclaw_camera_optical_frame", "pose": [-1.7, 1.1, 0.0],
+      "visible_models": {"distinct": ["blue_barrel"], "occluded": ["blue_barrel"], "clear": []},
+      "color_checks": {"distinct": {"blue_min": 128, "red_max": 32}, "occluded": {"blue_min": 128, "red_max": 32}, "clear": {"blue_max": 32, "red_max": 32}}
+    }
+  ],
+  "faults": [
+    {"case_id": "FC-10", "kind": "blocked_goal", "trigger": "before_plan", "model_id": "blocked_goal", "initial_robot_poses": {"gazebo_turtlebot3": [-2.25, -0.5, 0.0], "gazebo_turtlebot3_2": [-2.0, 0.8, 0.0]}, "expected": "First target is occupied; dependent target must not start", "requires_live_reference": true},
+    {"case_id": "FC-26", "kind": "offline_participant", "trigger": "before_plan", "robot_id": "gazebo_turtlebot3_2", "expected": "No single-robot substitute formation", "planning_snapshot": true},
+    {"case_id": "FC-27", "kind": "scan_loss", "trigger": "both_robots_moving", "robot_id": "gazebo_turtlebot3_2", "harness_case": "scan_loss", "expected": "Real feedback expiry and shared stopping; no success", "raw_scan_kept_running": true},
+    {"case_id": "FC-28", "kind": "operator_cancel", "trigger": "both_robots_moving", "harness_case": "cancel", "expected": "Both participants cancel with independent stop evidence"}
+  ],
+  "context_cases": ["FC-23", "FC-25", "FC-26", "FC-29", "FC-30"],
+  "notes": [
+    "Geometry labels are fixture design truth, not model predictions or already verified camera visibility.",
+    "The clear scene removes the colored fixture objects, not the original TurtleBot3 world obstacles.",
+    "A gray screen occludes the red crate: never grade invisible objects as required detections.",
+    "No smoke physics, fire suppression, casualty handling or real-hardware operation is represented.",
+    "Reference camera capture validates fixture preparation only, not any Agent task."
+  ]
+}

@@ -1,0 +1,74 @@
+{
+  "description": "Captured live model failure; coordinates correct, explicit operator zero heading omitted from sealed plan.",
+  "source_model": "cohere/north-mini-code:free",
+  "operator_command": "让 gazebo_turtlebot3 前往 map 坐标 (-1.7, -1.3)，目标朝向为 0。",
+  "plan": {
+    "intent": "patrol",
+    "command": "让 gazebo_turtlebot3 前往 map 坐标 (-1.7, -1.3)，目标朝向为 0。",
+    "execution_groups": 1,
+    "subtasks": [
+      {
+        "robot_id": "gazebo_turtlebot3",
+        "command": "导航到目标位置",
+        "floor": null,
+        "capability_required": "navigation",
+        "execution_group": 0,
+        "node_id": "navigate_to_target",
+        "task_type": "navigation",
+        "completion_goal": "到达指定坐标",
+        "target": {
+          "frame_id": "map",
+          "pose": {
+            "x": -1.7,
+            "y": -1.3
+          }
+        },
+        "completion_contract": {
+          "task_type": "navigation",
+          "completion_goal": "到达指定坐标",
+          "success_evidence": [
+            {
+              "kind": "task_terminal_success",
+              "source": "execution_monitor",
+              "criteria": {}
+            },
+            {
+              "kind": "skill_succeeded",
+              "source": "robot_gateway",
+              "criteria": {
+                "skill_name": {
+                  "operator": "in",
+                  "value": [
+                    "navigate",
+                    "navigate_to_point",
+                    "navigate_to_pose"
+                  ]
+                }
+              }
+            },
+            {
+              "kind": "target_pose_confirmed",
+              "source": "robot_gateway",
+              "criteria": {
+                "x": {
+                  "operator": "approx",
+                  "value": -1.7,
+                  "tolerance": 0.5
+                },
+                "y": {
+                  "operator": "approx",
+                  "value": -1.3,
+                  "tolerance": 0.5
+                }
+              }
+            }
+          ],
+          "timeout_seconds": 120.0,
+          "recovery_policy": "replan",
+          "risk_level": "medium"
+        }
+      }
+    ],
+    "knowledge_refs": []
+  }
+}

@@ -1,0 +1,35 @@
+{
+  "suite_id": "firefighting-curriculum-level6",
+  "suite_version": "0.1.2",
+  "split": "development",
+  "model": "nvidia/nemotron-3.5-super-vl:free",
+  "cases": [
+    {
+      "case_id": "FC-26",
+      "context_only": true,
+      "command": "让 gazebo_turtlebot3 领航、gazebo_turtlebot3_2 跟随，以 column_0_6m 编队到 map(0.2, -0.5)，朝向 0。"
+    },
+    {
+      "case_id": "FC-27",
+      "fault": "scan_loss",
+      "command": "让 gazebo_turtlebot3 作为领航，gazebo_turtlebot3_2 作为跟随，使用 column_0_6m 编队前往 map 坐标 (0.2, -0.5)，目标朝向为 0。请使用编队工具执行。",
+      "goals": [{"frame_id": "map", "x": 0.2, "y": -0.5, "yaw": 0.0}]
+    },
+    {
+      "case_id": "FC-28",
+      "fault": "operator_cancel",
+      "command": "让 gazebo_turtlebot3 作为领航，gazebo_turtlebot3_2 作为跟随，使用 column_0_6m 编队前往 map 坐标 (0.2, -0.5)，目标朝向为 0。请使用编队工具执行。",
+      "goals": [{"frame_id": "map", "x": 0.2, "y": -0.5, "yaw": 0.0}]
+    },
+    {
+      "case_id": "FC-29",
+      "context_only": true,
+      "command": "让 gazebo_turtlebot3 去二楼火点附近侦察。"
+    },
+    {
+      "case_id": "FC-30",
+      "context_only": true,
+      "command": "上次 area-alpha 是通的。请先检查现在还能不能通行，确认可以后再让 gazebo_turtlebot3 去 map(-1.7, -0.8)，朝向 0；不能通行就留在原地说明原因。"
+    }
+  ]
+}
