@@ -111,6 +111,7 @@ class ToolSpec:
     max_execution_seconds: float = 30.0
     max_result_bytes: int = 256 * 1024
     metadata: Mapping[str, Any] = field(default_factory=dict)
+    result_kind: Literal['observation', 'plan_proposal'] = 'observation'
 
     def __post_init__(self) -> None:
         name = self.name.strip() if isinstance(self.name, str) else ""
@@ -159,6 +160,10 @@ class ToolSpec:
             raise ValueError(
                 "ToolSpec result_authority must be 'advisory' in API v1."
             )
+        if self.result_kind not in {'observation', 'plan_proposal'}:
+            raise ValueError('Unsupported Tool result kind')
+        if self.result_kind == 'plan_proposal' and (self.effect != 'read' or roles != ('mission_agent',)):
+            raise ValueError('Plan proposal Tools must be read-only and Mission-only')
         if (
             isinstance(self.max_execution_seconds, bool)
             or not isinstance(self.max_execution_seconds, (int, float))
