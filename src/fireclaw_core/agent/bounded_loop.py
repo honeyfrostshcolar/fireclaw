@@ -6,6 +6,7 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass, is_dataclass
 from datetime import datetime, timezone
 import time
+import traceback
 from typing import Any, Generic, Literal, Protocol, TypeVar
 
 from fireclaw_core.agent.loop_checkpoint import (
@@ -13,6 +14,7 @@ from fireclaw_core.agent.loop_checkpoint import (
     AgentLoopCheckpointStore,
     AgentLoopPendingOperation,
 )
+from fireclaw_core.infra.log_redaction import redact_dict, redact_secrets
 
 
 class AgentLoopDecision(Protocol):
@@ -126,9 +128,10 @@ class AgentLoopResult(Generic[ObservationT, ResultT]):
     attempts: tuple[AgentLoopAttempt, ...]
     observations: tuple[ObservationT, ...]
     result: ResultT | None = None
+    error: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        value = {
             "run_id": self.run_id,
             "status": self.status,
             "message": self.message,
@@ -139,6 +142,9 @@ class AgentLoopResult(Generic[ObservationT, ResultT]):
             "observations": [_jsonable(item) for item in self.observations],
             "result": _jsonable(self.result),
         }
+        if self.error is not None:
+            value["error"] = dict(self.error)
+        return value
 
 
 ExcludeContinueStatus = Literal[
@@ -247,6 +253,7 @@ class BoundedAgentLoop(Generic[DecisionT, ObservationT, ResultT]):
             result: ResultT | None = None,
             message: str | None = None,
             reason_code: str | None = None,
+            error: dict[str, Any] | None = None,
         ) -> None:
             if self.checkpoint_store is None or checkpoint_key is None:
                 return
@@ -277,6 +284,7 @@ class BoundedAgentLoop(Generic[DecisionT, ObservationT, ResultT]):
                 message=message,
                 reason_code=reason_code,
                 updated_at=self._timestamp(),
+                error=error,
             ))
 
         def finish(
@@ -287,6 +295,7 @@ class BoundedAgentLoop(Generic[DecisionT, ObservationT, ResultT]):
             result: ResultT | None = None,
             next_turn: int,
             persist: bool = True,
+            error: dict[str, Any] | None = None,
         ) -> AgentLoopResult[ObservationT, ResultT]:
             terminal = self._terminal(
                 run_id=run_id,
@@ -297,6 +306,7 @@ class BoundedAgentLoop(Generic[DecisionT, ObservationT, ResultT]):
                 attempts=attempts,
                 observations=observations,
                 result=result,
+                error=error,
             )
             if persist:
                 save_checkpoint(
@@ -305,6 +315,7 @@ class BoundedAgentLoop(Generic[DecisionT, ObservationT, ResultT]):
                     result=result,
                     message=message,
                     reason_code=reason_code,
+                    error=error,
                 )
             return terminal
 
@@ -459,12 +470,22 @@ class BoundedAgentLoop(Generic[DecisionT, ObservationT, ResultT]):
             attempt_started = self._monotonic()
             try:
                 decision = decide(turn)
-            except Exception:
+            except Exception as exc:
+                error = _decision_error_details(exc, iteration=iteration)
+                attempts.append(self._attempt(
+                    iteration=iteration,
+                    operation="policy_decision",
+                    outcome="failed",
+                    started_at=attempt_started_at,
+                    started=attempt_started,
+                    reason_code=error["code"],
+                ))
                 return finish(
                     status="failed",
                     message="Agent decision policy failed.",
                     reason_code="policy_error",
                     next_turn=iteration,
+                    error=error,
                 )
             operation = getattr(decision, "operation", "")
             if not isinstance(operation, str) or not operation:
@@ -733,6 +754,7 @@ class BoundedAgentLoop(Generic[DecisionT, ObservationT, ResultT]):
         attempts: list[AgentLoopAttempt],
         observations: list[ObservationT],
         result: ResultT | None = None,
+        error: dict[str, Any] | None = None,
     ) -> AgentLoopResult[ObservationT, ResultT]:
         return AgentLoopResult(
             run_id=run_id,
@@ -744,6 +766,7 @@ class BoundedAgentLoop(Generic[DecisionT, ObservationT, ResultT]):
             attempts=tuple(attempts),
             observations=tuple(observations),
             result=result,
+            error=error,
         )
 
     def _attempt(
@@ -781,6 +804,34 @@ class BoundedAgentLoop(Generic[DecisionT, ObservationT, ResultT]):
 
     def _timestamp(self) -> str:
         return self._now().isoformat()
+
+
+def _decision_error_details(exc: Exception, *, iteration: int) -> dict[str, Any]:
+    details = getattr(exc, "details", None)
+    details = dict(details) if isinstance(details, dict) else {}
+    details.setdefault("code", "policy_exception")
+    details.setdefault("message", str(exc))
+    details.setdefault("error_type", type(exc).__name__)
+    details.update(stage="decision", iteration=iteration)
+    # No frame source, locals, model prose, inputs or raw HTTP payloads.
+    causes = []
+    cause: BaseException | None = exc
+    seen: set[int] = set()
+    while cause is not None and id(cause) not in seen and len(causes) < 6:
+        seen.add(id(cause))
+        causes.append({
+            "error_type": type(cause).__name__,
+            "frames": [
+                {"file": frame.filename, "line": frame.lineno, "function": frame.name}
+                for frame in traceback.extract_tb(cause.__traceback__)[-8:]
+            ],
+        })
+        cause = cause.__cause__
+    details["causes"] = causes
+    details = redact_dict(details)
+    details["code"] = redact_secrets(str(details["code"]))[:100]
+    details["message"] = redact_secrets(str(details["message"]))[:1000]
+    return details
 
 
 def _jsonable(value: Any) -> Any:

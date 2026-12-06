@@ -20,6 +20,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 from uuid import uuid4
 from fireclaw_core.gateway.method_scopes import authorize_method
+from fireclaw_core.gateway.simulation_recovery import SimulationStartupRecovery
 
 from fireclaw_core.approval.execution_authorization import (
     ExecutionAuthorization,
@@ -63,9 +64,11 @@ from fireclaw_core.gateway.transport import (
 from fireclaw_core.gateway.control import AuthorizationRequest, ControlPolicy, OperatorContext, operator_from_payload
 from fireclaw_core.memory.memory import JsonlMemoryStore
 from fireclaw_core.memory.embodied_memory import EmbodiedMemoryProducer, EmbodiedMemoryStore
+from fireclaw_core.memory.world_scope import WorldMemoryScope, report_world_memory_status
 from fireclaw_core.memory.robot_memory import RobotMemoryRecorder
 from fireclaw_core.memory.working_memory import EmbodiedWorkingMemory
 from fireclaw_core.memory.entity_memory import EntityMemoryService
+from fireclaw_core.memory.mission_memory_facade import MissionMemoryFacade
 from fireclaw_core.memory.entity_extraction import EntityExtractionPipeline
 from fireclaw_core.memory.entity_tools import EntityMemoryTools
 from fireclaw_core.memory.reconciliation import EmbodiedMemoryReplicationExporter
@@ -180,6 +183,7 @@ class GatewayConfig:
     network: GatewayNetworkPolicy = field(default_factory=GatewayNetworkPolicy)
     robot_agent_enabled: bool = False
     robot_agent_planner: str = "deterministic"
+    robot_agent_provider_name: str | None = None
     robot_agent_provider_base_url: str | None = None
     robot_agent_provider_api_key: str | None = None
     robot_agent_provider_timeout_seconds: float = 60.0
@@ -193,6 +197,8 @@ class GatewayConfig:
     embodied_memory_path: str | None = None
     embodied_memory_index_path: str | None = None
     embodied_runtime_mode: str | None = None
+    world_scope: WorldMemoryScope | None = None
+    memory_replication: dict[str, Any] = field(default_factory=dict)
     deployment_profile: DeploymentProfile = field(
         default_factory=_default_robot_deployment_profile
     )
@@ -311,6 +317,13 @@ class FireClawGateway:
         resolved_config = resolve_gateway_config_with_profile(config, self.robot_profile)
         resolved_config = resolve_gateway_storage_namespace(resolved_config)
         self.config = resolved_config
+        if self.replication_security is None and resolved_config.memory_replication:
+            from fireclaw_core.memory.replication_config import load_replication_security
+            self.replication_security = load_replication_security(
+                resolved_config.memory_replication, role="robot",
+                robot_id=resolved_config.robot_id, runtime_mode=resolved_config.embodied_runtime_mode,
+                local_only=resolved_config.host in {"127.0.0.1", "::1", "localhost"},
+            )
         self._network_guard = GatewayRequestGuard(
             resolved_config.network,
             configured_host=resolved_config.host,
@@ -365,12 +378,16 @@ class FireClawGateway:
         self.entity_extraction_pipeline: EntityExtractionPipeline | None = None
         self.entity_memory_tools: EntityMemoryTools | None = None
         self.memory_replication_exporter: EmbodiedMemoryReplicationExporter | None = None
+        if resolved_config.world_scope is not None and resolved_config.embodied_runtime_mode is None:
+            raise ValueError("world_scope requires embodied_runtime_mode")
         if resolved_config.embodied_runtime_mode is not None:
             if resolved_config.embodied_memory_path is None:
                 raise ValueError("embodied_runtime_mode requires embodied_memory_path")
+            report_world_memory_status(resolved_config.world_scope, component="Robot Gateway")
             self.embodied_memory = EmbodiedMemoryStore(
                 resolved_config.embodied_memory_path,
                 index_path=resolved_config.embodied_memory_index_path,
+                world_scope=resolved_config.world_scope,
             )
             self.embodied_working_memory = EmbodiedWorkingMemory()
             self._safety_memory_producer = EmbodiedMemoryProducer(
@@ -406,7 +423,15 @@ class FireClawGateway:
                 entity_memory=self.entity_memory,
                 runtime_mode=resolved_config.embodied_runtime_mode,
             )
-            self.entity_memory_tools = EntityMemoryTools(self.entity_memory)
+            self.entity_memory_tools = EntityMemoryTools(
+                self.entity_memory,
+                world_facade=MissionMemoryFacade(
+                    store=self.embodied_memory,
+                    entity_memory=self.entity_memory,
+                    runtime_mode=resolved_config.embodied_runtime_mode,
+                    working_memory=self.embodied_working_memory,
+                ),
+            )
             self.memory_replication_exporter = EmbodiedMemoryReplicationExporter(
                 store=self.embodied_memory,
                 source_store_id=f"robot:{resolved_config.robot_id}",
@@ -427,6 +452,11 @@ class FireClawGateway:
                 ),
                 runtime_mode=resolved_config.embodied_runtime_mode,
                 entity_extraction_pipeline=self.entity_extraction_pipeline,
+                perception_producer=EmbodiedMemoryProducer(
+                    self.embodied_memory, producer_type="perception",
+                    producer_id=f"{resolved_config.robot_id}:perception",
+                    working_memory=self.embodied_working_memory,
+                ),
             )
         runtime_state_path = (
             resolved_config.runtime_state_path
@@ -514,12 +544,14 @@ class FireClawGateway:
                 self._record_ros_log,
                 context_provider=self._ros_log_task_context,
             )
+        from fireclaw_core.plugin.services import GatewayPluginServices
+
+        self._gateway_services = GatewayPluginServices(self._gateway_plugin_host)
         self.robot_agent_runtime = self._build_robot_agent_runtime()
+        self._simulation_recovery = SimulationStartupRecovery(self)
         self._reconcile_stale_task_queue_records()
 
     def _validate_robot_profile(self) -> None:
-        if self.robot_profile is None:
-            return
         from fireclaw_core.agent.robot_profile import validate_robot_capability_profile
         from fireclaw_core.execution.skills import create_default_skill_registry
         from fireclaw_core.plugin.extension_loader import load_fireclaw_extensions
@@ -535,7 +567,10 @@ class FireClawGateway:
             services=self._extension_services(),
         )
         registry = create_default_skill_registry(self.robot, plugin_host=host)
-        errors = validate_robot_capability_profile(self.robot_profile, registry)
+        errors = (
+            validate_robot_capability_profile(self.robot_profile, registry)
+            if self.robot_profile is not None else []
+        )
         if errors:
             raise ValueError("Invalid robot profile: " + "; ".join(errors))
         self._gateway_plugin_host = host
@@ -617,7 +652,9 @@ class FireClawGateway:
             "service": service,
         }
 
-    def _extension_services(self) -> dict[str, Any]:
+    def _extension_services(
+        self, *, observation_scope: Mapping[str, str] | None = None,
+    ) -> dict[str, Any]:
         """Build the generic host service bag without naming domain Plugins."""
 
         services = dict(self._plugin_services)
@@ -630,7 +667,82 @@ class FireClawGateway:
             "fireclaw.agent-tools.ros1-diagnostics.backend",
             self.ros_diagnostics_backend,
         )
+        # Reuse Gateway-owned singleton services in every short-lived Agent.
+        # Registration alone never subscribes to a camera or starts a worker.
+        if self._gateway_plugin_host is not None:
+            for item in self._gateway_plugin_host.contributions("service"):
+                services.setdefault(item.contribution_id, item.value)
+        if self.config.embodied_runtime_mode is not None and self.config.embodied_memory_path:
+            from fireclaw_plugin_sdk import ObservationHost
+
+            services.setdefault("fireclaw.robot-observation.host", ObservationHost(
+                robot_id=self.config.robot_id,
+                model=self.config.robot_agent_model or "",
+                evidence_dir=Path(self.config.embodied_memory_path).resolve().parent / "vision-evidence",
+                complete=self._complete_observation_image,
+                record=self._record_plugin_observation,
+                runtime_mode=self.config.embodied_runtime_mode,
+                completion_timeout_seconds=self._observation_completion_timeout(),
+            ))
+        if observation_scope is not None:
+            services["fireclaw.robot-observation.scope"] = dict(observation_scope)
         return services
+
+    def _observation_completion_timeout(self) -> float:
+        return min(60.0, self.config.robot_agent_provider_timeout_seconds)
+
+    def _complete_observation_image(self, messages: list[dict[str, Any]], max_tokens: int) -> str:
+        """No tools/fallback to a text-only model; keep the vision call bounded."""
+        from fireclaw_core.provider.provider import OpenAICompatProvider
+
+        if not self.config.robot_agent_model or not self.config.robot_agent_provider_base_url:
+            raise ValueError("visual_observation_provider_not_configured")
+        provider = OpenAICompatProvider(
+            base_url=self.config.robot_agent_provider_base_url,
+            api_key=self.config.robot_agent_provider_api_key or "",
+            timeout=self._observation_completion_timeout(),
+            thinking=False, max_response_bytes=128 * 1024,
+            provider_name=self.config.robot_agent_provider_name,
+            total_timeout_seconds=self._observation_completion_timeout(),
+        )
+        result = provider.chat_completion(
+            messages, self.config.robot_agent_model, max_tokens=min(4096, max_tokens),
+            temperature=0.0, json_output=True,
+        )
+        if result.tool_calls or result.finish_reason != "stop":
+            raise ValueError("invalid_visual_completion")
+        return result.content or ""
+
+    def _record_plugin_observation(
+        self, scope: Mapping[str, str], payload: dict[str, Any], observed_at: str,
+    ) -> str | None:
+        recorder = self.robot_memory_recorder
+        if recorder is None:
+            return None
+        # This stage deliberately has no object/world grounding. Even a
+        # trusted extension must not silently inject a visual navigation pose.
+        if payload.get("authority") != "advisory" or payload.get("position_status") != "unknown":
+            raise ValueError("visual_observation_requires_advisory_unknown_position")
+        if "pose" in payload or any(
+            "pose" in entity or any(key in entity for key in ("x", "y", "z", "yaw", "frame_id"))
+            for entity in payload.get("entities", [])
+        ):
+            raise ValueError("visual_object_grounding_not_enabled")
+        event_id = recorder.record_visual_observation(
+            mission_id=scope["mission_id"], subtask_id=scope["task_id"],
+            robot_id=self.config.robot_id, sensor_id="rgb_camera", payload=payload,
+            observed_at=observed_at,
+        )
+        self._append_event(
+            task_id=scope["task_id"], session_id=scope.get("session_id", scope["mission_id"]),
+            type="perception.observed",
+            payload={"event_id": event_id, "status": payload.get("status"),
+                     "summary": payload.get("summary"), "reason": payload.get("reason"),
+                     "entity_candidates": len(payload.get("entities", [])),
+                     "image_sha256": payload.get("image", {}).get("sha256"),
+                     "position_status": "unknown", "authority": "advisory"},
+        )
+        return event_id
 
     @property
     def base_url(self) -> str:
@@ -647,6 +759,8 @@ class FireClawGateway:
         self._start_robot_runtime()
         self._start_ros_log_stream()
         try:
+            self._gateway_services.start()
+            self._simulation_recovery.start()
             handler_class = self._handler_class()
             self._server = create_gateway_http_server(
                 (self.config.host, self.config.port),
@@ -655,6 +769,8 @@ class FireClawGateway:
                 network_policy=self.config.network,
             )
         except Exception:
+            self._simulation_recovery.stop()
+            self._gateway_services.stop()
             self._stop_ros_log_stream()
             self._stop_robot_runtime()
             raise
@@ -666,6 +782,8 @@ class FireClawGateway:
         self._start_robot_runtime()
         self._start_ros_log_stream()
         try:
+            self._gateway_services.start()
+            self._simulation_recovery.start()
             handler_class = self._handler_class()
             self._server = create_gateway_http_server(
                 (self.config.host, self.config.port),
@@ -679,10 +797,13 @@ class FireClawGateway:
                 self._server.server_close()
             self._server = None
             self._thread = None
+            self._simulation_recovery.stop()
+            self._gateway_services.stop()
             self._stop_ros_log_stream()
             self._stop_robot_runtime()
 
     def stop(self) -> None:
+        self._simulation_recovery.stop()
         if self._server is not None:
             self._server.shutdown()
             self._server.server_close()
@@ -692,6 +813,7 @@ class FireClawGateway:
             thread.join(timeout=5)
         self._server = None
         self._thread = None
+        self._gateway_services.stop()
         self._stop_ros_log_stream()
         self._stop_robot_runtime()
 
@@ -1325,20 +1447,22 @@ class FireClawGateway:
             }
 
         activated_at = datetime.now(timezone.utc).isoformat()
-        self.resource_leases.close_admission(
-            reason=reason,
-            task_id=task_id,
-            closed_at=activated_at,
-        )
+        with self._task_lock:
+            self.resource_leases.close_admission(
+                reason=reason,
+                task_id=task_id,
+                closed_at=activated_at,
+                source="operator_emergency",
+            )
+            self._emergency_stop = EmergencyStopState(
+                active=True,
+                reason=reason,
+                operator_id=resolved_operator.operator_id,
+                activated_at=activated_at,
+                task_id=task_id,
+            )
         cancelled_task_ids = self._cancel_all_active_tasks(reason=reason)
         robot_result = self.robot.emergency_stop(reason=reason)
-        self._emergency_stop = EmergencyStopState(
-            active=True,
-            reason=reason,
-            operator_id=resolved_operator.operator_id,
-            activated_at=activated_at,
-            task_id=task_id,
-        )
         result = {
             "status": "emergency_stopped",
             "task_id": task_id,
@@ -1719,6 +1843,7 @@ class FireClawGateway:
         self,
         *,
         reason: str,
+        previous_runtime_ended_at: datetime | None = None,
     ) -> dict[str, Any]:
         collected_at = datetime.now(timezone.utc)
         reports: list[dict[str, Any]] = []
@@ -1753,11 +1878,16 @@ class FireClawGateway:
 
         with self._task_lock:
             active_task_ids = sorted(self._task_controls)
-        active_leases = [
+        observed_leases = [
             lease.to_dict()
             for lease in self.resource_leases.active(
                 robot_id=self.config.robot_id
             )
+        ]
+        active_leases = [
+            lease for lease in observed_leases
+            if previous_runtime_ended_at is None
+            or datetime.fromisoformat(lease["acquired_at"]) >= previous_runtime_ended_at
         ]
         blockers: list[str] = []
         if not reports:
@@ -2108,6 +2238,8 @@ class FireClawGateway:
                     )
                 ),
                 checkpoint_store=self.agent_loop_checkpoints,
+                source_scope={"runtime_mode": self.config.embodied_runtime_mode,
+                              "world_scope": self.config.world_scope.to_dict() if self.config.world_scope is not None else None},
             )
         raise ValueError(f"unsupported robot_agent_planner: {self.config.robot_agent_planner}")
 
@@ -2439,6 +2571,35 @@ class FireClawGateway:
         execution_authorization: ExecutionAuthorization | None = None,
         pending_execution: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        scope = {
+            "mission_id": str((structured_task or {}).get("mission_id") or session_id),
+            "task_id": task_id, "session_id": session_id,
+        }
+        observing = self._gateway_services.accepts_events
+        if observing:
+            self._append_event(task_id=task_id, session_id=session_id,
+                               type="observation.task_started", payload=scope)
+        try:
+            return self._execute_agent_task_impl(
+                command=command, session_id=session_id, task_id=task_id,
+                record_received=record_received,
+                cancellation_requested=cancellation_requested, operator=operator,
+                structured_task=structured_task, execution_authorization=execution_authorization,
+                pending_execution=pending_execution, observation_scope=scope,
+            )
+        finally:
+            if observing:
+                self._append_event(task_id=task_id, session_id=session_id,
+                                   type="observation.task_finished", payload=scope)
+
+    def _execute_agent_task_impl(
+        self, *, command: str, session_id: str, task_id: str, record_received: bool,
+        cancellation_requested=None, operator: OperatorContext | None = None,
+        structured_task: dict[str, Any] | None = None,
+        execution_authorization: ExecutionAuthorization | None = None,
+        pending_execution: dict[str, Any] | None = None,
+        observation_scope: Mapping[str, str] | None = None,
+    ) -> dict[str, Any]:
         if record_received:
             self._append_event(
                 task_id=task_id,
@@ -2452,6 +2613,7 @@ class FireClawGateway:
             cancellation_requested=cancellation_requested,
             execution_authorization=execution_authorization,
             operator=operator,
+            observation_scope=observation_scope,
         )
         if pending_execution is not None:
             # The authorization request contains the exact physical plan
@@ -2884,8 +3046,12 @@ class FireClawGateway:
         operator: OperatorContext,
         task_id: str | None = None,
     ) -> dict[str, Any]:
+        confirmation_received_at = datetime.now(timezone.utc).isoformat()
+        confirmation_started = time.monotonic()
         with self._task_lock:
+            task_lock_acquired = time.monotonic()
             with self.runtime_state.transaction():
+                runtime_lock_acquired = time.monotonic()
                 request_payload = (
                     self.runtime_state.pending_authorization_request_for_task(
                         task_id
@@ -2966,6 +3132,7 @@ class FireClawGateway:
                         ],
                     }
 
+                verification_started = time.monotonic()
                 authorized, authorization_payload = (
                     self._authorize_confirmation(
                         session_id=session_id,
@@ -2975,6 +3142,13 @@ class FireClawGateway:
                 )
                 if not authorized:
                     return authorization_payload
+                authorization_timing = {
+                    'server_received_at': confirmation_received_at,
+                    'task_lock_wait_ms': round((task_lock_acquired - confirmation_started) * 1000, 3),
+                    'runtime_lock_wait_ms': round((runtime_lock_acquired - task_lock_acquired) * 1000, 3),
+                    'binding_and_signature_ms': round((time.monotonic() - verification_started) * 1000, 3),
+                }
+                authorization_payload['authorization_timing'] = authorization_timing
                 execution_payload = authorization_payload.get(
                     "execution_authorization"
                 )
@@ -3008,6 +3182,7 @@ class FireClawGateway:
                     "authorization_id": (
                         execution_authorization.authorization_id
                     ),
+                    'authorization_timing': authorization_timing,
                 }
                 self.task_queue.update(
                     request.task_id,
@@ -3178,6 +3353,7 @@ class FireClawGateway:
             "task_queue": self.task_queue.summary(),
             "emergency_stop": asdict(self._emergency_stop),
             "resource_admission": self.resource_admission_state(),
+            "simulation_startup_recovery": dict(self._simulation_recovery.state),
             "runtime_storage": self.runtime_storage_state(),
             "network_admission": self._network_guard.snapshot(),
             "runtime_paths": {
@@ -3464,6 +3640,7 @@ class FireClawGateway:
         cancellation_requested=None,
         execution_authorization: ExecutionAuthorization | None = None,
         operator: OperatorContext | None = None,
+        observation_scope: Mapping[str, str] | None = None,
     ) -> FireClawAgent:
         resolved_session_id = session_id or self.config.default_session_id
         event_sink = None
@@ -3502,7 +3679,7 @@ class FireClawGateway:
             deployment_profile=self.config.deployment_profile,
             extension_paths=self.config.extension_paths,
             plugin_configs=self.config.plugin_configs,
-            plugin_services=self._extension_services(),
+            plugin_services=self._extension_services(observation_scope=observation_scope),
         )
 
     def _task_status(
@@ -3635,6 +3812,10 @@ class FireClawGateway:
             )
             self._event_bus.publish(stream_event)
             self._telemetry.record_event(stream_event)
+            self._gateway_services.notify({
+                "type": type, "task_id": task_id, "session_id": session_id,
+                "payload": payload,
+            })
 
         self.runtime_state.after_commit(publish_committed_event)
         return result
@@ -3667,6 +3848,7 @@ class FireClawGateway:
 
     def _reconcile_stale_task_queue_records(self) -> None:
         now = datetime.now(timezone.utc).isoformat()
+        admission_frozen = bool(self.resource_leases.admission_state().get("closed"))
         recoverable = (
             self.agent_loop_checkpoints.recoverable()
             if isinstance(
@@ -3741,7 +3923,8 @@ class FireClawGateway:
                 elif event.get("type") == "task.resume_started":
                     resume_started_index = index
             if (
-                resume_payload is not None
+                not admission_frozen
+                and resume_payload is not None
                 and resume_scheduled_index > resume_started_index
             ):
                 execution_payload = resume_payload.get(
@@ -3865,7 +4048,7 @@ class FireClawGateway:
                     len(self._task_controls)
                     < self.config.max_active_execution_tasks
                 )
-            if checkpoint is not None and has_capacity:
+            if checkpoint is not None and has_capacity and not admission_frozen:
                 operator_payload = next(
                     (
                         event.get("payload")
@@ -4865,6 +5048,7 @@ def _run_robot_gateway(
             ),
             robot_agent_enabled=bool(configured("robot_agent_enabled", False)),
             robot_agent_planner=str(configured("robot_agent_planner", "deterministic")),
+            robot_agent_provider_name=merged.get("robot_agent_provider_name"),
             robot_agent_provider_base_url=merged.get("robot_agent_provider_base_url"),
             robot_agent_provider_api_key=merged.get("robot_agent_provider_api_key"),
             robot_agent_provider_timeout_seconds=float(
@@ -4888,6 +5072,8 @@ def _run_robot_gateway(
             embodied_memory_path=merged.get("robot_gateway_embodied_memory_path"),
             embodied_memory_index_path=merged.get("robot_gateway_embodied_memory_index"),
             embodied_runtime_mode=merged.get("robot_gateway_embodied_runtime_mode"),
+            world_scope=WorldMemoryScope.from_config(merged.get("world_memory")),
+            memory_replication=merged.get("memory_replication", {}),
             deployment_profile=deployment_profile_from_config(
                 merged.get("deployment"),
                 role="robot_agent",

@@ -82,6 +82,7 @@ class AgentLoopCheckpoint:
     message: str | None = None
     reason_code: str | None = None
     version: int = LOOP_CHECKPOINT_VERSION
+    error: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
         if self.version != LOOP_CHECKPOINT_VERSION:
@@ -129,6 +130,8 @@ class AgentLoopCheckpoint:
         }
         if self.pending_operation is not None:
             result["pending_operation"] = self.pending_operation.to_dict()
+        if self.error is not None:
+            result["error"] = dict(self.error)
         return result
 
     @classmethod
@@ -136,6 +139,9 @@ class AgentLoopCheckpoint:
         attempts = value.get("attempts")
         observations = value.get("observations")
         adapter_state = value.get("adapter_state")
+        error = value.get("error")
+        if error is not None and not isinstance(error, dict):
+            raise ValueError("checkpoint error must be an object")
         if not isinstance(attempts, list) or any(
             not isinstance(item, dict) for item in attempts
         ):
@@ -180,6 +186,7 @@ class AgentLoopCheckpoint:
                 else None
             ),
             updated_at=str(value.get("updated_at") or ""),
+            error=dict(error) if isinstance(error, dict) else None,
         )
 
 

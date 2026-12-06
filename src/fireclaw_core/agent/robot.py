@@ -233,6 +233,13 @@ class Ros1RobotAdapter:
 
         snapshot = self.runtime_lifecycle.start()
         if snapshot.status == "ready":
+            start_discovery = getattr(self.sensor_discovery, "start", None)
+            if callable(start_discovery):
+                try:
+                    start_discovery()
+                except Exception:
+                    self.runtime_lifecycle.stop()
+                    raise
             deadline = time.monotonic() + max(
                 0.0,
                 float(self.pose_startup_timeout_seconds),
@@ -251,9 +258,14 @@ class Ros1RobotAdapter:
         return self.runtime_state()
 
     def stop_runtime(self) -> dict[str, Any]:
-        snapshot = self.runtime_lifecycle.stop()
-        self._tf_listener = None
-        self._tf_buffer = None
+        stop_discovery = getattr(self.sensor_discovery, "stop", None)
+        try:
+            if callable(stop_discovery):
+                stop_discovery()
+        finally:
+            snapshot = self.runtime_lifecycle.stop()
+            self._tf_listener = None
+            self._tf_buffer = None
         return {
             **snapshot.to_dict(),
             "pose_status": "unavailable",
@@ -275,6 +287,15 @@ class Ros1RobotAdapter:
             "pose_frame": self.pose_map_frame,
             "last_pose_observed_at": self._last_pose_observed_at,
         }
+
+    def simulation_runtime_instance(self) -> dict[str, Any]:
+        """Supply process identity to simulation-only host startup recovery."""
+
+        from fireclaw_core.ros.simulation_restart import observe_gazebo_instance
+
+        if self.dry_run or self.runtime_lifecycle.snapshot().status != "ready":
+            raise ValueError("simulation_adapter_not_ready")
+        return observe_gazebo_instance(robot_id=self.robot_id)
 
     def _lookup_pose(
         self,
@@ -299,45 +320,58 @@ class Ros1RobotAdapter:
             if self._tf_buffer is None or self._tf_listener is None:
                 self._tf_buffer = tf2_ros.Buffer()
                 self._tf_listener = tf2_ros.TransformListener(self._tf_buffer)
-            base_frames = tuple(
-                dict.fromkeys((self.pose_base_frame, "base_footprint", "base_link"))
-            )
+            # A missing robot-local transform must never fall back to another
+            # robot's unprefixed base frame on the shared TF tree.
+            prefix = self.pose_base_frame.rpartition("/")[0]
+
+            def local_frame(name: str) -> str:
+                return f"{prefix}/{name}" if prefix else name
+
+            base_frames = tuple(dict.fromkeys((
+                self.pose_base_frame,
+                local_frame("base_footprint"),
+                local_frame("base_link"),
+            )))
             total_timeout = (
                 max(0.0, float(self.pose_lookup_timeout_seconds))
                 if timeout_seconds is None
                 else max(0.0, float(timeout_seconds))
             )
-            timeout_per_frame = total_timeout / len(
-                base_frames
-            )
-            for base_frame in base_frames:
-                try:
-                    transform = self._tf_buffer.lookup_transform(
-                        self.pose_map_frame,
-                        base_frame,
-                        rospy.Time(0),
-                        rospy.Duration(timeout_per_frame),
-                    )
-                    translation = transform.transform.translation
-                    rotation = transform.transform.rotation
-                    yaw = atan2(
-                        2.0 * (rotation.w * rotation.z + rotation.x * rotation.y),
-                        1.0 - 2.0 * (rotation.y**2 + rotation.z**2),
-                    )
-                    pose = {
-                        "x": float(translation.x),
-                        "y": float(translation.y),
-                        "yaw": float(yaw),
-                        "frame_id": str(
-                            transform.header.frame_id or self.pose_map_frame
-                        ),
-                    }
-                    self._last_pose_observed_at = datetime.now(
-                        timezone.utc
-                    ).isoformat()
-                    return pose
-                except Exception:
-                    continue
+            deadline = time.monotonic() + total_timeout
+            while True:
+                for base_frame in base_frames:
+                    try:
+                        # tf2's positive timeout follows ROS time. Poll with
+                        # a wall deadline so paused /clock cannot hang Gateway
+                        # startup or read-only state/recovery requests.
+                        transform = self._tf_buffer.lookup_transform(
+                            self.pose_map_frame,
+                            base_frame,
+                            rospy.Time(0),
+                            rospy.Duration(0),
+                        )
+                        translation = transform.transform.translation
+                        rotation = transform.transform.rotation
+                        yaw = atan2(
+                            2.0 * (rotation.w * rotation.z + rotation.x * rotation.y),
+                            1.0 - 2.0 * (rotation.y**2 + rotation.z**2),
+                        )
+                        pose = {
+                            "x": float(translation.x),
+                            "y": float(translation.y),
+                            "yaw": float(yaw),
+                            "frame_id": str(
+                                transform.header.frame_id or self.pose_map_frame
+                            ),
+                        }
+                        self._last_pose_observed_at = datetime.now(timezone.utc).isoformat()
+                        return pose
+                    except Exception:
+                        continue
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                time.sleep(min(0.01, remaining))
         except Exception:
             pass
         return (
@@ -380,7 +414,7 @@ class Ros1RobotAdapter:
             available_sensors=available_sensors,
             supports_real_execution=True,
             sensor_diagnostics=sensor_diagnostics,
-            pose=self._lookup_pose(),
+            pose=self._lookup_pose(timeout_seconds=0.0),
         )
 
     def emergency_stop(self, reason: str | None = None) -> RobotActionResult:

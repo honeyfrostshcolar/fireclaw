@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import subprocess
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Protocol
 
 from fireclaw_core.sensors.discovery import (
@@ -273,6 +273,7 @@ class Ros1SensorDiscovery:
     profile_fingerprint: DiscoveryFingerprint | None = None
     timeout_seconds: float = 2.0
     cache_ttl_seconds: float = 5.0
+    topic_namespace: str | None = None
     _cached_report: SensorDiscoveryReport | None = field(default=None, init=False, repr=False)
     _cached_at: float = field(default=0.0, init=False, repr=False)
 
@@ -286,7 +287,12 @@ class Ros1SensorDiscovery:
             return self._cached_report
 
         findings: list[SensorFinding] = []
-        rules = self.extra_rules + DEFAULT_SENSOR_MAPPING_RULES
+        prefix = (self.topic_namespace or "").rstrip("/")
+        defaults = tuple(
+            replace(rule, topic_pattern=prefix + rule.topic_pattern)
+            for rule in DEFAULT_SENSOR_MAPPING_RULES
+        ) if prefix else DEFAULT_SENSOR_MAPPING_RULES
+        rules = self.extra_rules + defaults
         try:
             topic_types = self.graph_provider.topic_types()
         except Exception as exc:
@@ -309,6 +315,13 @@ class Ros1SensorDiscovery:
                 )
             )
 
+        if prefix:
+            # Another robot's live sensor must not satisfy this robot's
+            # readiness checks, even when it matches a default mapping.
+            topic_types = {
+                topic: message_type for topic, message_type in topic_types.items()
+                if topic.startswith(prefix + "/")
+            }
         runtime_fingerprint = fingerprint_topic_types(topic_types)
         fingerprint_comparison = compare_fingerprints(runtime_fingerprint, self.profile_fingerprint)
         confirmation_stale = fingerprint_comparison.status in {"stale", "missing", "unknown"}

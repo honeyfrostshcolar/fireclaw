@@ -1,7 +1,8 @@
 """Shared model/tool turn boundary for Mission and Robot agents."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from copy import deepcopy
+from dataclasses import dataclass, replace
 import time
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Protocol, Sequence, Tuple
 
@@ -10,10 +11,13 @@ from fireclaw_core.context.manager import (
     ManagedContextResult,
     ModelAwareContextManager,
 )
+from fireclaw_core.infra.log_redaction import redact_secrets
+from fireclaw_core.memory.context_sources import ContextSourceReader
 from fireclaw_core.provider.provider import (
     ChatCompletion,
     ProviderAPIError,
     ProviderError,
+    ProviderResponseError,
     ProviderTimeoutError,
     ToolCall,
 )
@@ -35,6 +39,8 @@ AgentRequestBuilder = Callable[
 AgentHarnessTraceSink = Callable[[Mapping[str, Any]], None]
 AgentHarnessStageSink = Callable[[str, Mapping[str, Any]], None]
 
+TOOL_PROTOCOL_REPAIR_MARKER = "fireclaw_tool_protocol_repair"
+
 
 class AgentHarnessError(RuntimeError):
     def __init__(
@@ -48,7 +54,56 @@ class AgentHarnessError(RuntimeError):
         self.code = code
         self.managed_context = managed_context
         self.response = response
+        self.tool_protocol_repair: dict[str, Any] | None = None
         super().__init__(message)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Bounded diagnostics, never raw prompts, response prose or credentials."""
+        details: dict[str, Any] = {
+            "code": self.code,
+            "message": redact_secrets(str(self))[:1000],
+            "error_type": type(self).__name__,
+        }
+        if self.managed_context is not None:
+            manifest = self.managed_context.manifest
+            details["model"] = redact_secrets(manifest.model_id)[:200]
+            details["context_id"] = redact_secrets(manifest.context_id)[:200]
+            details["output_reserve_tokens"] = manifest.output_reserve_tokens
+        cause = self.__cause__
+        # Provider wrappers retain the original HTTP status in their cause.
+        seen: set[int] = set()
+        while cause is not None and id(cause) not in seen:
+            seen.add(id(cause))
+            status = getattr(cause, "status_code", None)
+            if isinstance(status, int):
+                details.setdefault("http_status", status)
+            if isinstance(cause, ProviderResponseError):
+                details.update({key: cause.diagnostics[key] for key in (
+                    "model", "finish_reason", "native_finish_reason", "usage",
+                ) if key in cause.diagnostics})
+                for key in ("model", "finish_reason", "native_finish_reason"):
+                    if key in details:
+                        details[key] = redact_secrets(str(details[key]))[:200]
+                break
+            cause = cause.__cause__
+        if self.response is not None:
+            details.update(
+                model=redact_secrets(str(self.response.model))[:200],
+                finish_reason=redact_secrets(str(self.response.finish_reason))[:100],
+                tool_call_count=len(self.response.tool_calls or ()),
+                tool_names=[
+                    redact_secrets(call.name)[:100]
+                    for call in (self.response.tool_calls or ())[:10]
+                ],
+                usage={
+                    "prompt_tokens": self.response.usage.prompt_tokens,
+                    "completion_tokens": self.response.usage.completion_tokens,
+                    "total_tokens": self.response.usage.total_tokens,
+                },
+            )
+        if self.tool_protocol_repair is not None:
+            details["tool_protocol_repair"] = dict(self.tool_protocol_repair)
+        return details
 
 
 @dataclass(frozen=True)
@@ -79,6 +134,7 @@ class AgentHarnessAttempt:
     # one attempt rather than the harness instance so Mission and Robot agent
     # runs can observe their own provider stages without sharing state.
     stage_sink: AgentHarnessStageSink | None = None
+    source_reader: ContextSourceReader | None = None
 
 
 @dataclass(frozen=True)
@@ -88,10 +144,14 @@ class AgentHarnessAttemptResult:
     managed_context: ManagedContextResult
     classification: str
     latency_ms: float
+    tool_protocol_repair: dict[str, Any] | None = None
 
     @property
     def context_manifest(self) -> dict[str, Any]:
-        return self.managed_context.manifest.to_dict()
+        manifest = self.managed_context.manifest.to_dict()
+        if self.tool_protocol_repair is not None:
+            manifest["tool_protocol_repair"] = dict(self.tool_protocol_repair)
+        return manifest
 
 
 class AgentHarness(Protocol):
@@ -106,6 +166,101 @@ class AgentHarness(Protocol):
 
     def dispose(self) -> None:
         ...
+
+
+def run_single_tool_attempt(
+    harness: AgentHarness,
+    attempt: AgentHarnessAttempt,
+    *,
+    allow_truncation_repair: bool = True,
+) -> AgentHarnessAttemptResult:
+    """One shared repair allowance for Tool count or incomplete output.
+
+    Neither the rejected batch nor a prefix of it is executed. Only the next
+    validated single operation may reach the role's ordinary safety/runtime
+    path. HTTP, schema and unexposed-Tool errors are not retried here. A
+    truncated response is discarded in full, never stitched or executed.
+    """
+    if attempt.minimum_tool_calls != 1 or attempt.maximum_tool_calls != 1:
+        raise ValueError("Single-Tool repair requires exactly one Tool call.")
+    started = time.monotonic()
+    try:
+        return harness.run_attempt(attempt)
+    except AgentHarnessError as error:
+        if error.code not in {"invalid_tool_call_count", "provider_response_truncated"}:
+            raise
+        if error.code == "provider_response_truncated" and not allow_truncation_repair:
+            raise
+        if attempt.cancellation_requested and attempt.cancellation_requested():
+            raise
+        repair_attempt = _tool_protocol_repair_attempt(attempt, error)
+        repair_context = dict(repair_attempt.continuity["tool_protocol_repair"])
+        repair_context["first_error"] = error.to_dict()
+        try:
+            result = harness.run_attempt(repair_attempt)
+        except AgentHarnessError as repair_error:
+            repair_error.tool_protocol_repair = {
+                **repair_context, "status": "failed",
+            }
+            raise
+        return replace(
+            result,
+            latency_ms=round((time.monotonic() - started) * 1000, 2),
+            tool_protocol_repair={**repair_context, "status": "succeeded"},
+        )
+
+
+def _tool_protocol_repair_attempt(
+    attempt: AgentHarnessAttempt,
+    error: AgentHarnessError,
+) -> AgentHarnessAttempt:
+    calls = tuple(error.response.tool_calls or ()) if error.response else ()
+    repair_context = {
+        "policy": "one_immediate_retry_then_escalate",
+        "error_code": error.code,
+        "repair_attempt": 1,
+        "required_tool_call_count": 1,
+        "received_tool_call_count": len(calls),
+        "received_tool_names": [redact_secrets(call.name)[:100] for call in calls],
+    }
+    base_builder = attempt.build_request
+
+    def build_repair_request(authoritative, continuity, advisory, context_policy):
+        messages, tools = base_builder(authoritative, continuity, advisory, context_policy)
+        repaired_messages = deepcopy(messages)
+        rejection = (
+            "The immediately prior response reached its output limit and was "
+            "discarded in full without executing any Tool. Generate a new, "
+            "complete, concise Tool call from the authoritative context. "
+            "Do not continue, quote or reconstruct the truncated response. "
+            "Preserve the operator's robot, target and other constraints. "
+            if error.code == "provider_response_truncated" else
+            "The immediately prior response was rejected without executing "
+            "any Tool because its Tool-call count was invalid. "
+        )
+        repair_instruction = (
+            "\n\n## Host-enforced Tool protocol repair\n"
+            f"marker={TOOL_PROTOCOL_REPAIR_MARKER}\n"
+            + rejection +
+            "This is the only repair attempt. Return exactly one exposed "
+            "Tool call and no second Tool call. Do not repeat a state "
+            "inspection already present in authoritative observations."
+        )
+        if repaired_messages and repaired_messages[0].get("role") == "system":
+            repaired_messages[0]["content"] = (
+                str(repaired_messages[0].get("content") or "") + repair_instruction
+            )
+        else:
+            repaired_messages.insert(0, {"role": "system", "content": repair_instruction.strip()})
+        return repaired_messages, tools
+
+    return replace(
+        attempt,
+        run_id=f"{attempt.run_id}:tool-protocol-repair-1",
+        context_id=f"{attempt.context_id}:tool-protocol-repair-1",
+        continuity={**attempt.continuity, "tool_protocol_repair": repair_context},
+        build_request=build_repair_request,
+    )
 
 
 class ProviderAgentHarness:
@@ -170,6 +325,7 @@ class ProviderAgentHarness:
                     advisory=attempt.advisory,
                     build_request=attempt.build_request,
                     compact_sections=attempt.compact_sections,
+                    **({"source_reader": attempt.source_reader} if attempt.source_reader is not None else {}),
                 )
             except Exception as exc:
                 self._emit_stage(
@@ -218,6 +374,8 @@ class ProviderAgentHarness:
             }
             if attempt.seed is not None:
                 provider_request["seed"] = attempt.seed
+            if managed.tools and attempt.minimum_tool_calls > 0:
+                provider_request["tool_choice"] = "required"
             provider_started = time.monotonic()
             try:
                 response = self.provider_runtime.chat_completion(
@@ -287,10 +445,11 @@ class ProviderAgentHarness:
             raise error from exc
         except ProviderAPIError as exc:
             error = AgentHarnessError(
-                "provider_api_error",
+                exc.code if isinstance(exc, ProviderResponseError) else "provider_api_error",
                 f"Provider API error: {exc}",
                 managed_context=managed,
             )
+            error.__cause__ = exc
             self._trace(attempt, error=error, started=started)
             raise error from exc
         except FallbackSummaryError as exc:
@@ -381,6 +540,7 @@ class ProviderAgentHarness:
                 "context_manifest": (
                     result.context_manifest if result is not None else None
                 ),
+                "error": error.to_dict() if error is not None else None,
             }
         )
 

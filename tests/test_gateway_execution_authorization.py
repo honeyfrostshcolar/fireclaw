@@ -285,6 +285,11 @@ def test_confirm_resumes_original_task_as_original_requester(
         event for event in events if event["type"] == "task.resume_scheduled"
     )
     assert approval["payload"]["approved_by"]["operator_id"] == "supervisor-1"
+    timing = approval['payload']['authorization_timing']
+    assert timing['server_received_at'] <= approval['timestamp']
+    assert timing['task_lock_wait_ms'] >= 0
+    assert timing['runtime_lock_wait_ms'] >= 0
+    assert timing['binding_and_signature_ms'] >= 0
     assert scheduled["payload"]["requested_by"]["operator_id"] == "operator-1"
     assert scheduled["payload"]["approved_by"]["operator_id"] == "supervisor-1"
 

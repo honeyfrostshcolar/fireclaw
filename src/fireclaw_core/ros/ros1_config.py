@@ -90,6 +90,8 @@ class Ros1AdapterConfig:
     diagnostics: Ros1DiagnosticsConfig = field(
         default_factory=Ros1DiagnosticsConfig
     )
+    pose_map_frame: str = "map"
+    pose_base_frame: str = "base_footprint"
 
 
 def load_ros1_adapter_config(path: str | Path) -> Ros1AdapterConfig:
@@ -130,10 +132,22 @@ def parse_ros1_adapter_config(raw: dict[str, Any]) -> Ros1AdapterConfig:
     return Ros1AdapterConfig(
         robot_id=robot_id,
         namespace=namespace,
+        pose_map_frame=_pose_frame(raw, "pose_map_frame", "map"),
+        pose_base_frame=_pose_frame(raw, "pose_base_frame", "base_footprint"),
         emergency_stop=emergency_stop,
         transport=transport,
         diagnostics=diagnostics,
     )
+
+
+def _pose_frame(raw: dict[str, Any], key: str, default: str) -> str:
+    value = raw.get(key, default)
+    if not isinstance(value, str) or not value.strip().strip("/"):
+        raise ValueError(f"{key} must be a non-empty TF frame id")
+    value = value.strip().lstrip("/")
+    if any(part in {"", ".", ".."} for part in value.split("/")) or any(char.isspace() for char in value):
+        raise ValueError(f"{key} must be a valid TF frame id")
+    return value
 
 
 def _parse_emergency_stop_config(raw: Any) -> Ros1EmergencyStopConfig:
@@ -270,6 +284,14 @@ def _parse_simple_yaml(content: str) -> dict[str, Any]:
 
 
 def _parse_simple_yaml_scalar(value: str) -> Any:
+    if value.startswith("["):
+        try:
+            parsed = json.loads(value)
+        except json.JSONDecodeError as exc:
+            raise ValueError("YAML inline arrays must use JSON-compatible quoted values") from exc
+        if not isinstance(parsed, list):
+            raise ValueError("Expected a YAML inline array")
+        return parsed
     if (value.startswith('"') and value.endswith('"')) or (value.startswith("'") and value.endswith("'")):
         return value[1:-1]
     lowered = value.lower()

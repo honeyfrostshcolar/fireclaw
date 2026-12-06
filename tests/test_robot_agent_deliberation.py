@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import pytest
 
+from fireclaw_core.agent.harness import TOOL_PROTOCOL_REPAIR_MARKER
+
 from fireclaw_core.agent.robot_deliberation import (
     LLMRobotAgentDecisionPolicy,
     ROBOT_TASK_BLOCKED_TOOL,
@@ -20,6 +22,8 @@ from fireclaw_core.agent.loop_checkpoint import (
 )
 from fireclaw_core.provider.provider import (
     ChatCompletion,
+    ProviderAPIError,
+    ProviderTimeoutError,
     TokenUsage,
     ToolCall,
 )
@@ -48,12 +52,169 @@ class FakeProviderRuntime:
         tools,
         temperature=0.0,
         max_tokens=4096,
+        tool_choice=None,
     ):
-        self.calls.append({"messages": messages, "tools": tools})
+        assert tool_choice == "required"
+        self.calls.append({"messages": messages, "tools": tools, "tool_choice": tool_choice})
         return self.response
 
     def status(self):
         return {"type": "fake", "model": "fake-model"}
+
+
+def _point_completion(*names):
+    inputs = {"x": 1.48, "y": -1.58, "yaw": 0.0, "frame_id": "map"}
+    return ChatCompletion(
+        content=None,
+        tool_calls=[ToolCall(
+            id=f"call-{index}", name=name,
+            arguments=(inputs if name == "navigate_to_point" else {
+                "message": "已到达检查点。", "message_locale": "zh-CN",
+            } if name == "complete_robot_task" else {}),
+        ) for index, name in enumerate(names)],
+        usage=TokenUsage(10, 20, 30), model="fake-model", finish_reason="tool_calls",
+    )
+
+
+def _point_context():
+    def schema(name):
+        return {"type": "function", "function": {
+            "name": name, "parameters": {"type": "object", "properties": {}},
+        }}
+    return {
+        "robot_state": {"robot_id": "robot-1", "online": True},
+        "environment_state": {},
+        "skill_tools": [schema("navigate_to_point")],
+        "agent_tools": [schema("navigation_get_pose"), schema("move_base_navigation_status")],
+    }
+
+
+class SequenceProviderRuntime(FakeProviderRuntime):
+    def __init__(self, responses):
+        super().__init__(None)
+        self.responses = list(responses)
+
+    def chat_completion(self, **kwargs):
+        assert self.responses, "Unexpected extra model call"
+        self.response = self.responses.pop(0)
+        return super().chat_completion(**kwargs)
+
+
+@pytest.mark.parametrize("batch", [
+    ("navigation_get_pose", "move_base_navigation_status"),
+    ("navigate_to_point", "complete_robot_task"),
+    ("navigate_to_point", "navigate_to_point"),
+    (),
+])
+def test_point_navigation_recovers_bad_count_without_executing_rejected_batch(tmp_path, batch):
+    provider = SequenceProviderRuntime([
+        _point_completion(*batch), _point_completion("navigate_to_point"),
+        _point_completion("complete_robot_task"),
+    ])
+    task = StructuredRobotTask(
+        task_id="checkpoint", robot_id="robot-1", task_type="navigation",
+        command="前往检查点", required_skills=["navigate_to_point"],
+        target={"frame_id": "map", "pose": {"x": 1.48, "y": -1.58, "yaw": 0.0}},
+    )
+    skill_calls, diagnostic_calls, events = [], [], []
+
+    def execute(step):
+        skill_calls.append(step)
+        return _success(step)
+
+    store = JsonlAgentLoopCheckpointStore(tmp_path / "loops.jsonl")
+    result = RobotAgentDeliberationRuntime(
+        policy=LLMRobotAgentDecisionPolicy(provider), checkpoint_store=store,
+    ).run(
+        task, fallback_robot_id="robot-1", context_provider=_point_context,
+        execute_skill=execute,
+        execute_agent_tool=lambda *args: diagnostic_calls.append(args),
+        event_sink=lambda event_type, payload: events.append((event_type, payload)),
+    )
+
+    assert result.status == "completed"
+    assert len(provider.calls) == 3
+    assert len(skill_calls) == 1
+    assert skill_calls[0].skill_name == "navigate_to_point"
+    assert skill_calls[0].inputs == {"x": 1.48, "y": -1.58, "yaw": 0.0, "frame_id": "map"}
+    assert diagnostic_calls == []
+    assert TOOL_PROTOCOL_REPAIR_MARKER in provider.calls[1]["messages"][0]["content"]
+    decision = next(payload for kind, payload in events if kind == "robot_agent.decision")
+    repair = decision["context_manifest"]["tool_protocol_repair"]
+    assert repair["received_tool_names"] == list(batch)
+    assert repair["status"] == "succeeded"
+    assert store.latest(result.run_id).adapter_state["skill_execution_count"] == 1
+
+
+def test_point_navigation_rejects_repeated_batches_without_any_dispatch(tmp_path):
+    provider = SequenceProviderRuntime([
+        _point_completion("navigation_get_pose", "move_base_navigation_status"),
+        _point_completion("navigate_to_point", "complete_robot_task"),
+        _point_completion("navigate_to_point"),  # Must never be requested.
+    ])
+    task = StructuredRobotTask(
+        task_id="checkpoint", task_type="navigation", required_skills=["navigate_to_point"],
+        target={"frame_id": "map", "pose": {"x": 1.48, "y": -1.58, "yaw": 0.0}},
+    )
+    calls = []
+    store = JsonlAgentLoopCheckpointStore(tmp_path / "loops.jsonl")
+    result = RobotAgentDeliberationRuntime(
+        policy=LLMRobotAgentDecisionPolicy(provider), checkpoint_store=store,
+    ).run(
+        task, fallback_robot_id="robot-1", context_provider=_point_context,
+        execute_skill=lambda *args: calls.append(args),
+        execute_agent_tool=lambda *args: calls.append(args),
+    )
+    assert result.status == "failed"
+    assert len(provider.calls) == 2
+    assert calls == []
+    assert result.error["code"] == "invalid_tool_call_count"
+    repair = result.error["tool_protocol_repair"]
+    assert repair["status"] == "failed"
+    assert repair["received_tool_names"] == ["navigation_get_pose", "move_base_navigation_status"]
+    assert result.error["tool_names"] == ["navigate_to_point", "complete_robot_task"]
+    assert store.latest(result.run_id).error == result.error
+    assert store.latest(result.run_id).adapter_state["skill_execution_count"] == 0
+
+
+@pytest.mark.parametrize("failure,code,http_status", [
+    (ProviderAPIError(429, "Rate limit"), "provider_api_error", 429),
+    (ProviderTimeoutError("timeout"), "provider_timeout", None),
+    (None, "invalid_tool_call_count", None),
+])
+def test_robot_policy_failure_survives_checkpoint_and_never_executes(
+    tmp_path, failure, code, http_status,
+):
+    provider = FakeProviderRuntime(ChatCompletion(
+        content="advisory text, no operation", tool_calls=[],
+        usage=TokenUsage(10, 2048, 2058), model="fake-model", finish_reason="length",
+    ))
+    if failure is not None:
+        def fail(**kwargs):
+            raise failure
+        provider.chat_completion = fail
+    store = JsonlAgentLoopCheckpointStore(tmp_path / "robot-loops.jsonl")
+    calls = []
+    result = RobotAgentDeliberationRuntime(
+        policy=LLMRobotAgentDecisionPolicy(provider), checkpoint_store=store,
+    ).run(
+        _single_skill_task(), fallback_robot_id="robot-1",
+        context_provider=lambda: _policy_request().context,
+        execute_skill=lambda *args: calls.append(args),
+    )
+    assert result.status == "failed"
+    assert result.reason_code == "policy_error"
+    assert result.error["code"] == code
+    assert result.error.get("http_status") == http_status
+    assert result.error["model"] == "fake-model"
+    assert calls == []
+    assert result.observations == ()
+    checkpoint = store.latest(result.run_id)
+    assert checkpoint.error == result.error
+    assert checkpoint.adapter_state["skill_execution_count"] == 0
+    if failure is None:
+        assert result.error["finish_reason"] == "length"
+        assert result.error["tool_call_count"] == 0
 
 
 def _task(*, risk_level="low"):

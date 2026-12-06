@@ -138,6 +138,16 @@ role-specific authoritative / continuity / advisory context
 -> role-specific semantic parser
 ```
 
+Production context bindings also supply a scoped `ContextSourceReader`.
+Source-aware assembly retains originals before reducing advisory views and
+keeps a `context_source_index` for recovery; `read_context_source` expands
+authorized original fields/chunks. This shares the exact chunk engine with
+world evidence reads without sharing conversation/task permissions. Intact
+content is preferred when it fits; count alone no longer forces lossy history
+summaries on these bindings. Critical facts and continuity still fail closed
+if they cannot fit. See the unified original-source contract in
+`embodied-memory-event-production.md`.
+
 There is one production `chat_completion()` call site for these agent paths,
 inside the Harness. The central planner and Robot Agent no longer implement
 provider calls or basic tool-call validation independently.

@@ -90,6 +90,7 @@ def render_confirmed_discovery_blocks(
     message_timeout_seconds: float,
     confirmed_by: str,
     confirmed_at: str,
+    topic_namespace: str | None = None,
 ) -> str:
     lines: list[str] = []
     if report.runtime_fingerprint is not None:
@@ -110,6 +111,7 @@ def render_confirmed_discovery_blocks(
         "[robot.sensor_discovery]",
         "enabled = true",
         f"message_timeout_seconds = {message_timeout_seconds:.1f}",
+        *([f'topic_namespace = "{_toml_escape(topic_namespace)}"'] if topic_namespace is not None else []),
         "",
     ])
     for finding in report.findings:

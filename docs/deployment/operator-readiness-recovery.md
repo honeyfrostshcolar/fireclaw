@@ -67,7 +67,8 @@ readiness -> Robot Gateway -> Mission Gateway 顺序启动，按相反顺序停�
 实机意外退出不自动重启，并持久冻结仍开放的运动资源准入。
 
 systemd `active` 只证明 supervisor 主进程存在，不会覆盖顶层安全判断。Runtime/Gateway 都 ready
-但已有急停或 resource admission freeze 时，`status` 仍应为 `blocked`；重启服务不会解冻。
+但已有急停或 resource admission freeze 时，`status` 仍应为 `blocked`；仅重启 Gateway
+不会解冻。完整仿真重启后的异常恢复见下节。
 
 ## Fleet Doctor 详细视图
 
@@ -82,10 +83,33 @@ Doctor 聚合机器人登记、可达性、能力声明、onboarding 和 lifecyc
 使用 `status=healthy`，只要仍有 warning，操作员 projection 就显示 `phase=degraded`，避免把
 警告隐藏成 READY。远程部署应配置 token 和 TLS；凭据优先通过环境变量提供。
 
+## 完整仿真重启后的自动恢复
+
+明确的 `simulation` 部署使用本机 ROS1/Gazebo 时，Robot Gateway 启动会核验上一次
+`physical_runtime_stop_unconfirmed` 异常冻结。若 Gazebo 进程确实在该冻结之后重新启动，
+机器人在线、有实测 TF 位姿，且所有受信停止见证均取得连续新鲜的停车证据，Gateway
+自动开放未来新任务，无需逐台输入 `recover` 确认短语。启动时证据尚未就绪会在 60 秒内
+重试；暂停仿真、旧里程计、未知速度发布者或活动任务均不会被当作已停稳。
+
+该判定使用本地 Gazebo 进程的系统启动标识、PID、启动 ticks 和启动时间。仅重启
+Gateway、仅重启 ROS Master、重设仿真时钟或重置世界均不足以证明新 Gazebo 实例。
+远程或不可核验本机进程的容器部署继续使用人工恢复。与已退出仿真实例关联的旧租约
+会在同一事务中失效，保留租约 generation；新实例内取得的活动租约仍会阻止恢复。
+
+主动急停、实机及其他来源的冻结保留人工恢复。后续运行时失联不会覆盖主动急停来源。
+旧版冻结记录缺少来源字段或曾被失联回调覆盖时，宿主还会核对已提交的急停/恢复审计事件。
+自动恢复只处理本次 Gateway 启动时已有的异常冻结，不在运行过程中自动解除新故障；
+旧任务不会因此重跑，旧待确认恢复请求会失效。恢复和停止证据写入
+`resource_admission.recovered` 审计事件，`recovery_mode=simulation_restart`。
+`GET /state` 的 `simulation_startup_recovery` 显示本次启动的处理状态及阻塞原因。
+
+整套仿真重启后，等待两侧恢复准入，再连接 Mission CLI 创建新预览和新任务。此流程不
+启动算法节点、不跳过任务预览确认或物理动作授权，也不依赖具体导航、编队算法。
+
 ## 引导式冻结恢复
 
-超时或取消后如果无法确认物理 Runtime 已停止，运动资源准入会跨重启冻结。保持 bringup 和
-Robot Gateway 在线，然后运行：
+主动急停、实机，或未满足上述自动恢复条件时，运动资源准入仍跨 Gateway 重启冻结。
+保持 bringup 和 Robot Gateway 在线，然后运行：
 
 ```bash
 fireclaw recover --profile /opt/firebot/fireclaw.real.toml

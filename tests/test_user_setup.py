@@ -11,6 +11,8 @@ import pytest
 
 from fireclaw_core.agent.robot_profile import load_robot_capability_profile
 from fireclaw_core.deployment import load_runtime_deployment_profile
+from fireclaw_core.gateway.config import load_config
+from fireclaw_core.memory.world_scope import WorldMemoryScope
 from fireclaw_core.infra import operator_cli
 from fireclaw_core.infra.user_setup import (
     FireClawSetupError,
@@ -140,6 +142,12 @@ def test_setup_generates_credential_free_simulation_profile_and_activates_it(
     assert str(SOURCE_ROOT) not in profile_text
     assert "/devel/setup.bash" not in profile_text
     assert 'bundle_sha256 = "' + ("a" * 64) + '"' in profile_text
+    world_config = load_config(profile_path)["world_memory"]
+    assert "enabled" not in world_config
+    scope = WorldMemoryScope.from_config(world_config)
+    assert scope is not None
+    assert scope.environment_id == "turtlebot3-burger-v1"
+    assert scope.map_revision == "a" * 64
 
 
 def test_setup_is_idempotent_and_preserves_existing_profile(tmp_path: Path) -> None:

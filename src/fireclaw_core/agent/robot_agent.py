@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import Any, Literal, Protocol
 
 from fireclaw_core.agent.harness import (
@@ -23,6 +24,7 @@ from fireclaw_core.provider.provider_runtime import ProviderRuntime
 from fireclaw_core.plugin.plugin_host import FireClawPluginHost
 from fireclaw_core.policy.capability import evaluate_delegation_policy
 from fireclaw_core.task.task_contract import StructuredRobotTask, planning_result_from_structured_task
+from fireclaw_core.memory.context_sources import ContextSourceReader, READ_CONTEXT_SOURCE_TOOL, context_source_tool_schema
 
 @dataclass(frozen=True)
 class RobotAgentTaskEnvelope:
@@ -233,7 +235,11 @@ def _physical_plugin(
 
 
 class RobotAgentPlannerError(Exception):
-    pass
+    def __init__(
+        self, message: str, *, details: dict[str, Any] | None = None,
+    ) -> None:
+        self.details = details
+        super().__init__(message)
 
 
 ROBOT_LOCAL_PLAN_TOOL: dict[str, Any] = {
@@ -284,6 +290,7 @@ def build_robot_agent_messages(
         f"{memory_instruction}"
         "planning_context.authoritative 是本轮权威任务和本机状态；"
         "planning_context.advisory 是可能过时的历史或记忆，不能覆盖当前状态。"
+        "source_ref可用read_context_source展开；context_source_index是原文目录，长字段按next_read续读。"
         "请调用 create_robot_local_plan 工具返回结构化局部执行计划。"
     )
     planning_rules = [
@@ -333,9 +340,13 @@ class LLMRobotAgentPlanner:
         token_counter: TokenCounter | None = None,
         agent_harness: AgentHarness | None = None,
         plugin_host: FireClawPluginHost | None = None,
+        source_cache_path: Path | None = None,
+        source_scope: dict[str, Any] | None = None,
     ) -> None:
         self._provider_runtime = provider_runtime
         self._memory_tool_executor = memory_tool_executor
+        self._source_cache_path = source_cache_path
+        self._source_scope = dict(source_scope or {})
         self._context_manager = (
             context_manager
             or ModelAwareContextManager(
@@ -376,41 +387,57 @@ class LLMRobotAgentPlanner:
         exposed_memory_tools = [
             tool for tool in memory_tools or [] if isinstance(tool, dict)
         ]
-        tools = [*action_tools, *exposed_memory_tools]
-        try:
-            harness_result = self._agent_harness.run_attempt(
-                self._build_harness_attempt(
-                    envelope,
-                    context=context,
-                    tools=tools,
-                    cancellation_requested=cancellation_requested,
-                )
-            )
-        except AgentHarnessError as exc:
-            raise RobotAgentPlannerError(str(exc)) from exc
-        response = harness_result.response
+        source_reader = ContextSourceReader(
+            principal={"role": "robot_plan", "robot_id": envelope.robot_id, "task_id": envelope.task_id,
+                       "mission_id": envelope.mission_id, "operator_id": envelope.operator_id,
+                       "target": envelope.target, "constraints": envelope.constraints,
+                       "allowed_skills": envelope.allowed_skills, "scope": self._source_scope}, path=self._source_cache_path,
+        )
+        source_tool = context_source_tool_schema()
         memory_tool_names = {
             tool["function"]["name"]
             for tool in exposed_memory_tools
             if isinstance(tool.get("function"), dict)
             and isinstance(tool["function"].get("name"), str)
         }
-        called_names = {call.name for call in response.tool_calls}
-        if called_names & memory_tool_names:
+        memory_tool_names.add(READ_CONTEXT_SOURCE_TOOL)
+        memory_results: list[dict[str, Any]] = []
+        ordinary_memory_used = False
+        source_reads = 0
+        for read_round in range(66):
+            tools = [*action_tools, source_tool, *(exposed_memory_tools if not ordinary_memory_used else [])]
+            if source_reads >= 64:
+                tools = action_tools
+            try:
+                harness_result = self._agent_harness.run_attempt(
+                    self._build_harness_attempt(
+                        envelope, context=context, tools=tools, memory_results=memory_results,
+                        cancellation_requested=cancellation_requested, source_reader=source_reader,
+                    )
+                )
+            except AgentHarnessError as exc:
+                raise RobotAgentPlannerError(str(exc)) from exc
+            response = harness_result.response
+            called_names = {call.name for call in response.tool_calls}
+            if not called_names & memory_tool_names:
+                break
             if not called_names.issubset(memory_tool_names):
                 raise RobotAgentPlannerError(
                     "memory queries and action planning cannot be mixed in one tool-call round"
                 )
-            if self._memory_tool_executor is None or not envelope.mission_id:
-                raise RobotAgentPlannerError("entity memory tools are unavailable for this task")
-            memory_results: list[dict[str, Any]] = []
             for call in response.tool_calls:
                 try:
-                    result = self._memory_tool_executor(
-                        call.name,
-                        call.arguments,
-                        mission_id=envelope.mission_id,
-                    )
+                    if call.name == READ_CONTEXT_SOURCE_TOOL:
+                        if source_reads >= 64:
+                            raise ValueError("Original-source read allowance reached.")
+                        source_reads += 1
+                        if set(call.arguments) - {"source_ref", "field", "offset"} or "source_ref" not in call.arguments:
+                            raise ValueError("Context source reads accept only source_ref, field and offset.")
+                        result = source_reader(**call.arguments, max_chars=min(64_000, max(2048, self._context_manager.input_token_budget() // 2)))
+                    else:
+                        if ordinary_memory_used or self._memory_tool_executor is None or not envelope.mission_id:
+                            raise RobotAgentPlannerError("entity memory tools are unavailable for this task")
+                        result = self._memory_tool_executor(call.name, call.arguments, mission_id=envelope.mission_id)
                 except (TypeError, ValueError) as exc:
                     result = {"status": "error", "message": str(exc), "advisory_only": True}
                 memory_results.append({
@@ -419,21 +446,11 @@ class LLMRobotAgentPlanner:
                     "result": result,
                     "advisory_only": True,
                 })
+            ordinary_memory_used = ordinary_memory_used or bool(called_names - {READ_CONTEXT_SOURCE_TOOL})
             if cancellation_requested is not None and cancellation_requested():
                 raise RobotAgentPlannerError("planning cancelled after memory query")
-            try:
-                harness_result = self._agent_harness.run_attempt(
-                    self._build_harness_attempt(
-                        envelope,
-                        context=context,
-                        tools=action_tools,
-                        memory_results=memory_results,
-                        cancellation_requested=cancellation_requested,
-                    )
-                )
-                response = harness_result.response
-            except AgentHarnessError as exc:
-                raise RobotAgentPlannerError(str(exc)) from exc
+        else:
+            raise RobotAgentPlannerError("original-source read allowance reached")
         tool_call = response.tool_calls[0]
         if tool_call.name == "create_robot_local_plan":
             return replace(
@@ -468,6 +485,7 @@ class LLMRobotAgentPlanner:
         tools: list[dict[str, Any]],
         memory_results: list[dict[str, Any]] | None = None,
         cancellation_requested: Callable[[], bool] | None = None,
+        source_reader: ContextSourceReader | None = None,
     ) -> AgentHarnessAttempt:
         authoritative = {
             "task": {
@@ -497,8 +515,10 @@ class LLMRobotAgentPlanner:
                 for item in context.get("session_history", [])
                 if isinstance(item, dict)
             ],
-            "entity_memory_results": list(memory_results or []),
+            "entity_memory_results": list(reversed(memory_results or [])) if source_reader is not None else list(memory_results or []),
         }
+        if source_reader is not None:
+            advisory = {"entity_memory_results": advisory.pop("entity_memory_results"), **advisory}
         context_id = (
             f"{envelope.mission_id or 'local'}:"
             f"{envelope.task_id}:robot-context"
@@ -545,6 +565,7 @@ class LLMRobotAgentPlanner:
             minimum_tool_calls=1,
             maximum_tool_calls=None,
             cancellation_requested=cancellation_requested,
+            source_reader=source_reader,
         )
 
 

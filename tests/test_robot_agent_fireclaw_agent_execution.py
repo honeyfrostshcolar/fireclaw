@@ -254,6 +254,33 @@ def test_recovered_local_failure_does_not_invalidate_mission_plan(tmp_path):
     )
 
 
+def test_deliberated_policy_error_reaches_terminal_result_without_steps(tmp_path):
+    agent = _navigation_agent(
+        JsonlMemoryStore(tmp_path / "memory.jsonl"),
+        session_id="mission-failed", task_id="task-failed",
+    )
+    task = StructuredRobotTask(
+        task_id="task-failed", task_type="navigate", target=POINT_TARGET,
+        required_skills=["navigate_to_point"], command="前往检查点",
+    )
+    error = {"code": "provider_timeout", "message": "Provider call timed out", "stage": "decision"}
+    loop_result = AgentLoopResult(
+        run_id="robot:task-failed", status="failed", message="Agent decision policy failed.",
+        reason_code="policy_error", started_at="2026-10-19T00:00:00Z",
+        completed_at="2026-10-19T00:00:01Z", attempts=(), observations=(), error=error,
+    )
+    result = agent.finalize_deliberated_task(
+        command=task.command, structured_task=task, loop_result=loop_result,
+        step_executions=[],
+    )
+    assert result["status"] == "failed"
+    assert result["error"] == error
+    assert result["robot_agent_deliberation"]["error"] == error
+    assert result["execution"]["steps"] == []
+    assert result["execution"]["status"] == "failed"
+    assert result["message_locale"] == "zh-CN"
+
+
 def test_deliberated_confirmation_preserves_exact_physical_plan(tmp_path):
     agent = _navigation_agent(
         JsonlMemoryStore(tmp_path / "memory.jsonl"),

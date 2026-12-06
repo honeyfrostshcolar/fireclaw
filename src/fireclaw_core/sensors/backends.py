@@ -45,6 +45,16 @@ class Ros1SensorDiscoveryBackend:
     def discover(self) -> SensorDiscoveryReport:
         return self.delegate.discover()
 
+    def start(self) -> None:
+        start = getattr(self.delegate, "start", None)
+        if callable(start):
+            start()
+
+    def stop(self) -> None:
+        stop = getattr(self.delegate, "stop", None)
+        if callable(stop):
+            stop()
+
 
 def ensure_real_mode_backend_allowed(
     backend: SensorDiscoveryBackend,
@@ -66,19 +76,14 @@ def create_profile_sensor_discovery_backend(profile: object) -> SensorDiscoveryB
         return None
     adapter = getattr(profile, "adapter", "")
     if adapter == "ros1":
-        from fireclaw_core.ros.ros1_sensor_discovery import (
-            Ros1CliGraphProvider,
-            Ros1CliMessageProbe,
-            Ros1SensorDiscovery,
-        )
+        from fireclaw_core.ros.ros1_sensor_stream import Ros1SensorStream
 
         return Ros1SensorDiscoveryBackend(
-            Ros1SensorDiscovery(
-                graph_provider=Ros1CliGraphProvider(),
-                message_probe=Ros1CliMessageProbe(),
+            Ros1SensorStream(
                 extra_rules=sensor_discovery.rules,
                 timeout_seconds=sensor_discovery.message_timeout_seconds,
                 profile_fingerprint=getattr(profile, "discovery_fingerprint", None),
+                topic_namespace=sensor_discovery.topic_namespace,
             )
         )
     if adapter in {"simulator", "dry_run", "mock"}:

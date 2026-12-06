@@ -2,6 +2,23 @@ from fireclaw_core.devtools.fleet_doctor import FleetDoctor, FleetDoctorFinding
 from fireclaw_core.agent.robot_registry import RobotRegistry, RobotRegistryEntry
 
 
+def test_presence_reads_overlap_and_preserve_registry_order():
+    import threading
+    barrier = threading.Barrier(2)
+
+    class ParallelClient:
+        def check_presence(self, entry):
+            barrier.wait(timeout=2)
+            return {'online': True, 'state': {'id': entry.robot_id}}
+
+    entries = [RobotRegistryEntry(robot_id=name, base_url='http://localhost:8765')
+               for name in ('leader', 'follower')]
+    findings = FleetDoctor(registry=RobotRegistry(entries),
+                           subagent_client=ParallelClient())._check_reachability()
+    assert [item.robot_id for item in findings] == ['leader', 'follower']
+    assert [item.details['state']['id'] for item in findings] == ['leader', 'follower']
+
+
 class FakeSubagentClient:
     def __init__(self):
         self.presence_results = {}
