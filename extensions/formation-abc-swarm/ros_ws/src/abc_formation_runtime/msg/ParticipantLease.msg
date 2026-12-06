@@ -1,0 +1,3 @@
+string operation_id
+string participant_token
+uint64 sequence

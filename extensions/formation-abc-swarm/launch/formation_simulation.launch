@@ -1,0 +1,39 @@
+<?xml version="1.0"?>
+<!-- Validated simulation arena; world-source odometry supplies the shared map frame.
+     Formation participants are deliberately NOT launched here. -->
+<launch>
+  <arg name="gui" default="false"/>
+  <arg name="seed" default="7"/>
+  <arg name="obstacles" default="false"/>
+  <arg name="arena_file" value="obstacle_arena.world" if="$(arg obstacles)"/>
+  <arg name="arena_file" value="open_arena.world" unless="$(arg obstacles)"/>
+  <param name="/fireclaw/scene_id" value="formation_apf_arena_v3"/>
+  <include file="$(find gazebo_ros)/launch/empty_world.launch">
+    <arg name="world_name" value="$(dirname)/../validation/$(arg arena_file)"/>
+    <arg name="gui" value="$(arg gui)"/>
+    <arg name="server_required" value="true"/>
+    <arg name="extra_gazebo_args" value="--seed $(arg seed)"/>
+  </include>
+  <param name="robot_description"
+         command="$(find xacro)/xacro --inorder $(dirname)/../urdf/formation_turtlebot3.urdf.xacro model:=burger rgb_camera:=false"/>
+  <node pkg="gazebo_ros" type="spawn_model" name="spawn_leader" output="screen"
+        args="-urdf -model turtlebot3_burger -x -2.0 -y -0.5 -param robot_description"/>
+  <node pkg="robot_state_publisher" type="robot_state_publisher" name="robot_state_publisher">
+    <param name="publish_frequency" type="double" value="50.0"/>
+  </node>
+  <group ns="robot2">
+    <param name="tf_prefix" value="robot2"/>
+    <param name="robot_description"
+           command="$(find xacro)/xacro --inorder $(dirname)/../urdf/formation_turtlebot3.urdf.xacro model:=burger rgb_camera:=false robot_namespace:=/robot2"/>
+    <node pkg="gazebo_ros" type="spawn_model" name="spawn_robot" output="screen"
+          args="-urdf -model turtlebot3_burger_2 -robot_namespace /robot2 -x -2.85 -y -0.38 -Y 0.18 -param robot_description"/>
+    <node pkg="robot_state_publisher" type="robot_state_publisher" name="robot_state_publisher">
+      <param name="publish_frequency" type="double" value="50.0"/>
+      <param name="tf_prefix" value="robot2"/>
+    </node>
+  </group>
+  <node pkg="tf2_ros" type="static_transform_publisher" name="world_odom1"
+        args="0 0 0 0 0 0 map odom"/>
+  <node pkg="tf2_ros" type="static_transform_publisher" name="world_odom2"
+        args="0 0 0 0 0 0 map robot2/odom"/>
+</launch>

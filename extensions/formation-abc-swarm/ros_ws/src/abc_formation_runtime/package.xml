@@ -1,0 +1,20 @@
+<?xml version="1.0"?>
+<package format="2">
+  <name>abc_formation_runtime</name>
+  <version>0.4.0</version>
+  <description>Independent, leased two-robot formation actions using pinned ABC Swarm control.</description>
+  <maintainer email="maintainer@example.invalid">FireClaw contributors</maintainer>
+  <license>BSD-3-Clause</license>
+  <buildtool_depend>catkin</buildtool_depend>
+  <build_depend>message_generation</build_depend>
+  <depend>actionlib</depend>
+  <depend>actionlib_msgs</depend>
+  <depend>geometry_msgs</depend>
+  <depend>nav_msgs</depend>
+  <depend>sensor_msgs</depend>
+  <depend>std_msgs</depend>
+  <depend>rospy</depend>
+  <exec_depend>rosgraph</exec_depend>
+  <depend>tf</depend>
+  <exec_depend>message_runtime</exec_depend>
+</package>

@@ -1,0 +1,30 @@
+{
+  "id": "fireclaw.formation.abc-swarm",
+  "name": "ABC Swarm formation",
+  "version": "0.4.1",
+  "description": "Independent two-robot formation with local lidar APF avoidance, separate participant authorization and on-demand ROS1 runtime. Validated simulation arena only.",
+  "api_version": "1",
+  "entrypoint": "plugin/entrypoint.py",
+  "runtime": "runtime/fireclaw.runtime.json",
+  "trust_level": "trusted",
+  "enabled_by_default": false,
+  "capabilities": ["formation"],
+  "skills": ["skills/formation/SKILL.md"],
+  "config_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "enabled": {"type": "boolean", "default": false},
+      "local_robot_id": {"type": "string"},
+      "binding_file": {"type": "string", "default": "config/gazebo_two_robot.json"},
+      "algorithm": {
+        "type": "object", "additionalProperties": false,
+        "required": ["factory", "config"],
+        "properties": {
+          "factory": {"type": "string", "description": "Trusted installed module:callable; never an LLM argument."},
+          "config": {"type": "object"}
+        }
+      }
+    }
+  }
+}
