@@ -1,7 +1,7 @@
 """Safety-oriented persistent entity projection over embodied observations."""
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 import hashlib
 import math
@@ -17,6 +17,7 @@ from fireclaw_core.memory.embodied_memory import (
     EmbodiedMemoryStore,
     SpatialMemoryContext,
 )
+from fireclaw_core.memory.world_scope import WorldMemoryScope
 
 
 ENTITY_KINDS: frozenset[str] = frozenset({
@@ -133,6 +134,8 @@ class FireClawEntity:
     source_robot_ids: tuple[str, ...] = ()
     spatial_frame_scopes: tuple[str, ...] = ()
     rejected_merge_entity_ids: tuple[str, ...] = ()
+    source_mission_ids: tuple[str, ...] = ()
+    world_scope: WorldMemoryScope | None = None
 
 
 @dataclass(frozen=True)
@@ -251,6 +254,82 @@ class EntityMemoryService:
             str,
             tuple[str, tuple[FireClawEntity, ...]],
         ] = {}
+        self._world_projection_cache: dict[str, tuple[str, tuple[FireClawEntity, ...]]] = {}
+
+    @property
+    def runtime_mode(self) -> str:
+        return self._runtime_mode
+
+    def list_world_entities(
+        self, *, world_scope: WorldMemoryScope,
+        include_restricted: bool = False,
+        allowed_mission_ids: frozenset[str] | None = None,
+        source_events: tuple[EmbodiedMemoryEvent, ...] | None = None,
+    ) -> list[FireClawEntity]:
+        """Project same-world entities without admitting task logs or old state as live.
+
+        Task provenance is retained. Names and robot-local track IDs do not
+        trigger automatic cross-task identity merges.
+        """
+        visibility = repr((
+            include_restricted,
+            sorted(allowed_mission_ids) if allowed_mission_ids is not None else None,
+        ))
+        key = world_scope.key + ":" + hashlib.sha256(visibility.encode()).hexdigest()
+        token = self._store.evidence_store.snapshot_token()
+        with self._projection_lock:
+            cached = self._world_projection_cache.get(key)
+            if source_events is None and cached is not None and cached[0] == token:
+                return list(cached[1])
+        candidates = [
+            event for event in (self._store.list_events(
+                event_types=frozenset({"observation", "entity_mention", "entity_resolution"}),
+                world_scope=world_scope, runtime_mode=self._runtime_mode,
+            ) if source_events is None else source_events)
+            if event.world_scope == world_scope
+            and event.runtime_mode == self._runtime_mode
+            and (include_restricted or event.sensitivity != "restricted")
+            and (allowed_mission_ids is None or event.mission_id in allowed_mission_ids)
+        ]
+        observations = {
+            event.event_id: event for event in candidates
+            if event.event_type == "observation"
+        }
+        mentions = [
+            event for event in candidates
+            if event.event_type == "entity_mention"
+            and event.payload.get("observation_event_id") in observations
+            and observations[event.payload["observation_event_id"]].mission_id == event.mission_id
+            and (event.pose is None or event.pose.frame_id == world_scope.frame_id)
+        ]
+        entity_ids = {event.payload.get("entity_id") for event in mentions}
+        mention_ids = {event.event_id for event in mentions}
+        safe_mentions = [
+            replace(event, payload={
+                **event.payload,
+                "merge_proposal_entity_ids": [
+                    value for value in event.payload.get("merge_proposal_entity_ids", [])
+                    if value in entity_ids
+                ],
+            }) for event in mentions
+        ]
+        resolutions = [
+            event for event in candidates
+            if event.event_type == "entity_resolution"
+            and set(event.payload.get("entity_ids") or ()).issubset(entity_ids)
+            and set(event.payload.get("mention_event_ids") or ()).issubset(mention_ids)
+            and (event.payload.get("target_entity_id") is None
+                 or event.payload.get("target_entity_id") in entity_ids)
+        ]
+        source_events = [*observations.values(), *safe_mentions, *resolutions]
+        entities = self._rebuild_entities("", source_events=source_events, world_scope=world_scope)
+        entities.sort(key=lambda entity: (entity.last_seen_at, entity.entity_id), reverse=True)
+        if source_events is None:
+            with self._projection_lock:
+                if len(self._world_projection_cache) >= 32:
+                    self._world_projection_cache.clear()
+                self._world_projection_cache[key] = (token, tuple(entities))
+        return entities
 
     def record_mention(
         self,
@@ -265,6 +344,9 @@ class EntityMemoryService:
             mission_id=mission_id,
             event_id=mention.observation_event_id,
         )
+        configured_world = self._resolver_producer.store.world_scope
+        if configured_world is not None and observation.world_scope != configured_world:
+            raise ValueError("Entity observation world scope does not match the configured world.")
         if (
             robot_id is not None
             and observation.robot_id is not None
@@ -809,11 +891,15 @@ class EntityMemoryService:
             )
         return f"authority-v1:{self._store.evidence_store.snapshot_token()}"
 
-    def _rebuild_entities(self, mission_id: str) -> list[FireClawEntity]:
+    def _rebuild_entities(
+        self, mission_id: str, *, source_events: list[EmbodiedMemoryEvent] | None = None,
+        world_scope: WorldMemoryScope | None = None,
+    ) -> list[FireClawEntity]:
+        source = self._store.list_events(mission_id=mission_id) if source_events is None else source_events
         events = sorted(
             [
                 event
-                for event in self._store.list_events(mission_id=mission_id)
+                for event in source
                 if event.runtime_mode == self._runtime_mode
                 and event.event_type in {"entity_mention", "entity_resolution"}
             ],
@@ -877,8 +963,8 @@ class EntityMemoryService:
             grouped.setdefault(find(assigned), []).append(event)
         observations = {
             event.event_id: event
-            for event in self._store.list_events(mission_id=mission_id, event_type="observation")
-            if event.runtime_mode == self._runtime_mode
+            for event in source
+            if event.event_type == "observation" and event.runtime_mode == self._runtime_mode
         }
         projected: list[FireClawEntity] = []
         for entity_id, mentions in grouped.items():
@@ -957,7 +1043,7 @@ class EntityMemoryService:
             }))
             projected.append(FireClawEntity(
                 entity_id=entity_id,
-                mission_id=mission_id,
+                mission_id=mentions[-1].mission_id,
                 runtime_mode=self._runtime_mode,
                 entity_kind=str(mentions[-1].payload.get("entity_kind") or "unknown"),
                 canonical_name=aliases[-1],
@@ -984,6 +1070,8 @@ class EntityMemoryService:
                 source_robot_ids=source_robot_ids,
                 spatial_frame_scopes=spatial_frame_scopes,
                 rejected_merge_entity_ids=rejected_entity_ids,
+                source_mission_ids=tuple(sorted({event.mission_id for event in mentions})),
+                world_scope=world_scope,
             ))
         return projected
 
@@ -1296,6 +1384,9 @@ def _entity_from_projection_payload(payload: dict[str, Any]) -> FireClawEntity:
         source_robot_ids=string_tuple("source_robot_ids"),
         spatial_frame_scopes=string_tuple("spatial_frame_scopes"),
         rejected_merge_entity_ids=string_tuple("rejected_merge_entity_ids"),
+        source_mission_ids=string_tuple("source_mission_ids"),
+        world_scope=(WorldMemoryScope.from_dict(payload["world_scope"])
+                     if payload.get("world_scope") is not None else None),
     )
 
 

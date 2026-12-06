@@ -33,7 +33,7 @@ write an event type; `producer_type` does.
 | Evidence kind | Meaning | Additional requirements |
 |---|---|---|
 | `operator_assertion` | Operator command, correction, or approval assertion | Opaque `source_id` |
-| `cognitive_artifact` | Planner/LLM/deterministic reasoning output | `method_id`; never treated as sensor fact |
+| `cognitive_artifact` | Planner/LLM/deterministic reasoning output, including VLM-derived observations | `method_id`; never treated as sensor fact |
 | `runtime_evidence` | State transition or result emitted by executing code | Runtime producer identity |
 | `sensor_evidence` | Sensor or perception observation | `sensor_id` and `confidence`; spatial observations use explicit `frame_id` and uncertainty |
 | `derived_summary` | Gist or lesson derived from retained evidence | `method_id`, `confidence`, and non-empty `derived_from` |
@@ -56,8 +56,11 @@ write an event type; `producer_type` does.
 | `memory_consolidator` | `gist`, `lesson` |
 
 Authority and evidence-kind checks are both required. For example, a
-`mission_agent` may write a `plan` as `cognitive_artifact`, but it cannot write
-an `observation` or label a plan as `sensor_evidence`.
+`mission_agent` may write a `plan` as `cognitive_artifact`, but cannot label a
+plan as `sensor_evidence`. The RGB VLM path distinguishes a `robot_adapter`
+image-acquisition Observation (`runtime_evidence`) from a `perception` derived
+Observation (`cognitive_artifact`, `method_id`, and `derived_from` referencing
+the image event). Thus model descriptions are never relabeled as measurements.
 
 ## Entity Memory
 
@@ -116,6 +119,223 @@ batch co-occurrence, semantic-name automatic merge, coordinate overwrite, or
 maximum-confidence update.
 
 ### Entity Memory Agent Tools
+
+#### Shared-world entity scope
+
+Task provenance and world ownership are separate. An event keeps its original
+`mission_id`. A complete `[world_memory]` identity enables sharing by default
+(no `enabled=true` switch is required). The trusted host also writes a
+`WorldMemoryScope` under `_embodied.world_scope` (event metadata schema v3):
+`environment_id`, `map_id`, `map_revision`, `frame_id`, and `access_group`.
+Mission and Robot hosts must configure the same values for one deployment.
+The runtime mode must also match; simulation and real observations never mix.
+The string `map` alone is not an environment identity. Increment the revision
+after a layout/frame change, not after every task or process restart.
+
+Existing task-local queries retain their isolation. The optional read-only
+`query_world_memory_entities` Tool reads an independent shared entity projection
+over matching Observation, entity-mention, and entity-resolution evidence. Its
+arguments are `name`, `entity_id`, `entity_kind`, `limit`, `offset`, `snapshot_id`,
+and `view` (`auto` or `summary`); the LLM cannot
+choose another environment, task, permission group, or runtime mode. Read scope,
+restricted evidence, and source mission lifecycle are checked before projection.
+Private task commands/plans/chat are not added to this shared object corpus.
+
+The planner receives a bounded `shared_world_entities` advisory shortlist
+(normally up to 5 cards), and can query by name/ID/kind for additional entities.
+Cards retain source task/robot/evidence references, confidence, freshness, and
+`last_observed_pose`. They are excerpts, not lossless event-history dumps.
+Queried results take precedence over the automatic shortlist under model
+budgets, and omissions remain visible in context manifests. This does not
+truncate the stored evidence. Robot-side context queries expose the same Tool.
+
+Explicit world queries prefer complete values when they fit the read budget.
+Repeated fields can use reversible `entity_encoding="table-v1"`: combine
+`entity_table.shared`, the corresponding `columns`/`rows`, and each row's
+`extras`. Missing values remain missing; null, false, zero and empty strings
+remain distinct. The accompanying `entities` are convenient headers. When full
+details do not fit, headers carry `detail_ref` and `available_fields` instead of
+silently making the omitted attributes inaccessible. `details_complete=false`
+marks that directory projection; original events are unchanged.
+
+`read_world_memory_evidence` follows a `detail_ref`. It requires `snapshot_id`
+and exactly one `entity_id` or `event_id`. Optional `field` is an exact JSON
+pointer (for example `/attributes/0/description`); an empty pointer selects the
+complete record. The result's `text` is either the original string or canonical
+JSON, with `encoding`, source/field SHA256, character offsets and `next_read`.
+Concatenating consecutive text chunks recovers the selected value without a
+model summary. `record_complete` applies only to complete root-record delivery;
+a complete selected field is not a complete record. Returned evidence still
+passes normal secret redaction. Event reads admit supporting Observation,
+entity-mention and resolution lineage, never private task commands/plans/chat
+or arbitrary filesystem paths. Every read rechecks principal, runtime, world,
+restricted access and source mission lifecycle.
+
+`snapshot_id` binds the authorized filters to an immutable, hash-verified prefix
+of matching world/runtime Observation, mention and resolution events. Unrelated
+task logs are filtered before event hydration and do not enter this snapshot.
+Follow `next_query` to enumerate that snapshot; new arrivals
+do not shift offsets. `next_offset` advances by the number of returned records,
+not the requested `limit`. `resume_query` and `resume_read` identify the first
+unread range if earlier ranges were skipped or a job stopped. Snapshot
+descriptors and delivered ranges are a rebuildable cache in the evidence
+file's sibling `*.reads.sqlite3`; source payloads are not copied into that
+cache. It retains up to 128 snapshots; one snapshot admits at most 200,000
+matching source events. Exceeding that scan bound is an explicit error, never a
+false complete result. A pruned descriptor, changed source prefix, changed
+projection/freshness policy, or changed visibility produces an explicit requery
+error. Restarting a
+Gateway alone preserves valid continuation. Snapshot cursors grant no access
+outside the current permission checks.
+
+Completeness has separate meanings:
+
+- `structured_scan` deterministically checks every authorized matching entity
+  in the snapshot for the named structured properties (record count and
+  presence/absence of a historical pose). It is not a semantic scene audit or
+  a count of distinct physical objects.
+- `catalog_coverage` and `field_coverage` track actual host-returned ranges,
+  including gaps. They do not assert that the model received, understood or
+  retained every value.
+- Context manifests record model admission/omission separately.
+  `memory_read_index` preserves snapshot/recovery entry points when older pages
+  leave the working context; evicted evidence may be read again. Repeating a
+  page still present in context is rejected without I/O.
+
+The default facade response budget is 5,500 JSON characters. Mission planning
+coordinates page/detail sizes with the existing model token manager: larger
+models can use up to 64,000 characters per item and 256,000 dynamic characters;
+small models retain conservative bounds and smaller exact-read chunks. Exact
+token admission still uses the configured counter and its reported precision,
+with unchanged output/safety reserves. Explicit custom assembler bounds remain
+authoritative. These are resource caps with recoverable original references,
+not a guarantee that arbitrary data fits one prompt or that model inference is
+perfect. Empty poses cannot be replaced with robot poses. Memory IDs identify
+records, not verified cross-frame physical identities.
+
+All shared poses are historical, even if their freshness label is `fresh`.
+They cannot authorize motion or bypass current sensing, target binding, sealed
+plan confirmation, or SafetyGate. Name matches and reused robot-local tracker
+IDs do not automatically merge identities across tasks; conservative duplicate
+cards are preferable to silently conflating two people or hazards.
+
+Configure the mode-specific example TOML's `[world_memory]` identity once, and
+keep it active during normal use. Both hosts must be reloaded for future writes
+and reads to use it. A nonempty but incomplete/invalid table fails validation.
+For legacy compatibility an absent/empty identity remains task-local, but
+Mission and Robot startup explicitly warn that world sharing is unavailable and
+new events will be unscoped. Explicit `enabled=false` is reserved for diagnostics
+or control experiments and has the same warning; enabling it later does not
+retroactively attribute those events. Generated simulation setup profiles bind
+the known bundle identity and use its immutable digest for the map revision;
+different scenes still need distinct environment IDs. Real site identifiers
+must be supplied by the deployment owner, never activated as placeholders.
+Imported events retain their source scope; an unscoped legacy event is **not** relabeled merely
+because the receiving host has a configured world. Any migration of old site
+records requires explicit world attribution and a separate reviewed operation.
+No migration is performed by this change. The projection currently uses the
+local evidence store with snapshot-token caching; it is not a new global vector
+index or a learned cross-task identity resolver.
+
+#### Unified original-source access across context sections
+
+The three trust layers are unchanged: current authoritative facts and execution
+continuity remain mandatory, while conversations, historical task evidence,
+retrieved records, corrections and knowledge are advisory. Their **read
+mechanism**, not their permissions or physical authority, is now shared.
+
+Production Mission and Robot context bindings expose the atomic read-only
+`read_context_source` Tool. Parameters are an opaque `source_ref`, optional JSON
+pointer `field` (empty means the entire record), and character `offset`.
+The caller, conversation/task, runtime/world identity, grants and response
+budget are host-bound, never model arguments. Existing world Tools remain
+compatible and use the same `bounded_evidence_read` implementation; this does
+not expose private records through the world reader.
+
+Sources are retained before prompt projections. Short content stays intact
+when it fits; long content becomes a marked navigation view with an exact
+original reference. A small `context_source_index` points to the complete
+**current candidate set**, including candidates removed by later character,
+count or token limits. It is not a claim to list all records in a corpus.
+Original strings/JSON fields can be recovered with `next_read`/`resume_read`,
+source/field hashes and the same field/range coverage used for world evidence.
+Field-name lists are bounded metadata; omitted names remain in the root JSON.
+
+Specific adapters retain their own boundaries:
+
+- Conversation originals remain operator+conversation scoped. The recent tail
+  and chronological message replay remain bounded; a long message's excerpt
+  no longer has to be its only accessible representation. Answered question
+  previews stay out of the physical-task catalog but do not revoke already
+  authorized source references in that conversation.
+- Task-history pages retain links to full locally available command, plan,
+  observation and execution records before visual cards or excerpts are made.
+  Existing participant-only authenticated Robot memory synchronization is
+  unchanged. Restricted, unlinked, wrong-runtime or non-operational task
+  sources remain unavailable; old evidence never becomes current state.
+- Shared-world projections retain world-snapshot authorization rather than
+  requiring private source-task history grants. Cached world projections and
+  embedded world Tool receipts revalidate that snapshot on every expansion;
+  source removal, lifecycle/visibility changes or policy changes fail closed.
+- Retrieved memory IDs resolve back to canonical original records, including
+  provenance. Approved reusable knowledge is checked again by ID on every
+  read; revocation also invalidates derived excerpts and catalogs.
+- Source-aware external RAG retains the complete **admitted chunk record** and
+  its metadata, not just the former 1,800-character excerpt. This neither
+  grants arbitrary file/URL reads nor promises the complete parent document,
+  unreturned chunks, or current physical facts.
+- Robot query/history evidence uses the same original-reader mechanism, bound
+  to its robot/task/contract/runtime-world scope. Current execution receipts
+  and task constraints are never replaced by advisory source references.
+- Final reports keep terminal task/status facts mandatory and make bulky trace
+  details exactly readable. Reports remain downstream of execution and cannot
+  change outcomes or dispatch physical Tools.
+
+Source-aware fitting no longer invokes whitelist summaries merely because a
+section contains more than four records. It first tries intact content, then
+source-linked views when necessary. Beneficial reversible world table packing
+remains available. Whole-request model-token fitting includes messages and
+Tool schemas, reserves final manifest overhead, and never silently truncates
+critical layers. Low-level callers that deliberately omit the new source
+binding retain legacy compaction compatibility; `StructuredSemanticCompactor`
+is still an explicit derived-summary utility, not a substitute for originals.
+
+Some RAG/Tool backends have no durable get-by-ID API. Their admitted sanitized
+originals are therefore retained once by content-derived reference in a
+rebuildable `*.sources.sqlite3` cache (not merged into shared-world memory).
+Files are owner-only and symlink cache targets are refused. Each reference is
+principal-bound and hash-verified; access checks follow dependency references
+so a cached excerpt cannot bypass a revoked parent. Defaults retain up to
+2,048 source snapshots, at most 16 MiB each, with bounded dependency validation.
+Pruning, unavailable authority or resource limits produce explicit errors
+requiring a new source query; retained canonical source stores are not deleted.
+Ephemeral callers without a configured store have process-local references.
+Secret/action-grant/private-reasoning redaction is intentional and remains
+part of the source-read contract.
+
+Mission source reads share its existing eight charged memory reads and up to
+64 audited progress credits. Robot source progress has a separate default
+64-read allowance; ordinary iterations, physical executions, other Tool/query
+limits, cancellation and task deadlines are not increased. Source counters
+survive checkpoint restart; new checkpoints also bind runtime/world source
+scope. Legacy standalone plan/report expansion is bounded by 64 progress reads,
+eight charged repeats/errors, a 60-second read phase and one no-read finishing
+attempt. Output reserves remain Mission 3,072 and Robot 2,048 tokens.
+
+Coverage means host delivery, not guaranteed model admission or understanding.
+Source references can remain stable across questions within the same authorized
+scope, but delivery ranges and progress credits are keyed by a host-bound read
+job. A new question receives fresh coverage; resuming the same checkpoint keeps
+its existing ranges and counters. Re-reading an old source in a new question
+therefore does not consume ordinary retries simply because another question
+already delivered those bytes.
+These changes improve engineering recoverability and auditability; they do not
+prove exhaustive semantic recall, physical identity/localization, online model
+quality, or a publication-level new memory method. The reused OpenClaw shapes
+are exact `memory_get`, scoped `sessions_history`, and full-output references
+when reducing a Tool result's prompt view.
+
+#### Task-local compatibility APIs
 
 `EntityMemoryTools` exposes four read-only functions: entity query, entity
 detail, supporting Observation lookup, and exact co-observation lookup. The
@@ -183,8 +403,9 @@ validation and conservative resolver.
 
 FireClaw uses the existing hierarchical Gateway transport rather than an A2A
 protocol. Each Robot Gateway remains local-first and exports immutable embodied
-records through `GET /memory/replication`. The Mission Gateway explicitly pulls
-and reconciles them through `POST /missions/{id}/memory/sync`.
+records through `GET /memory/replication`. The Mission Gateway pulls and
+reconciles them through `POST /missions/{id}/memory/sync`, or on demand behind
+the authenticated conversation's `read_task_history` Tool.
 
 Every envelope contains stable source Store/robot identity, absolute source
 sequence, source record ID, mission and runtime identity, event/relation kind,
@@ -206,10 +427,83 @@ Store can interleave multiple missions, so a global robot cursor would skip old
 records for a mission synchronized later. Batch limits are bounded, backward or
 non-progressing cursors are rejected, and runtime modes cannot cross streams.
 
-This first path is an explicit pull operation, not a background scheduler.
-Production deployment still requires TLS/mTLS, device credentials, signed
-envelopes, sensitivity-aware replication, and retry scheduling. Cross-robot
-entity merge remains conservative follow-up work.
+This is a bounded pull operation, not a fleet-wide background scheduler.
+Production deployment still requires TLS/mTLS, provisioned device credentials,
+and appropriate peer policies. Cross-robot entity merge remains conservative.
+
+### On-demand historical evidence
+
+`read_task_history` validates the authenticated operator, conversation link,
+`mission.read`, runtime and operational lifecycle before any Robot fetch.
+It discovers participants from host-recorded plans, task lineage and evidence;
+the model cannot supply robot endpoints, permissions or replication cursors.
+Each deliberation synchronizes a selected task once (up to four participants,
+four 200-record batches per participant, a 12-second admission window and at
+most five seconds of network I/O budget per participant). Existing incremental
+checkpoints are reused. A new question can fetch later-completed observations.
+Automatic recent-context assembly and the task-candidate catalog stay local:
+they never poll robots. All signature and reconciliation checks remain active.
+Transport timeouts are I/O limits, not a strict end-to-end CPU/wall-clock bound.
+
+Tool views are `all` (ordinary chronological task evidence), `observations`
+(sensor/perception records), and `visual` (only records containing image
+references, with analyses/failures before raw frame receipts). Pages retain the
+existing eight-record/approximately 5,500-character bound and `next_offset`.
+In `visual`, a capture receipt is folded into its analysis only when an explicit
+source reference or matching image hash, capture time and robot proves the link.
+Unanalysed captures and failed analyses remain visible. `visual_counts` reports
+successful/failed analyses, captured frames and folded/unanalysed receipts
+separately; `observation_counts` still counts the original visible records.
+Observation cards preserve capture time, source Mission/robot, record ID,
+provenance, world scope, analysis/failure status and image hash/reference before
+projecting entity details. Original events are not rewritten. Explicit query
+results have context priority over automatic chat/entity history, but remain
+budgeted advisory evidence, never current physical authority. Repeated identical
+page reads receive no-progress feedback rather than causing more Robot I/O.
+
+History, shared-world entity queries and exact evidence reads share one
+independent default allowance of eight ordinary queries, including rejected or
+repeated requests. The compatibility field name is `max_history_queries`.
+Successful new pages/fields in a known snapshot can additionally use up to 64
+read continuations (`max_memory_continuations`); repeats and rehydration do not
+earn continuation credit. These memory reads do not consume the
+four-operation physical-planning allowance or current-state observation quota.
+After the memory allowance is spent, one final turn exposes only
+`answer_operator`; the host also refuses any other decision in that turn.
+The shared deadline and cancellation checks still apply, and checkpoint resume
+restores ordinary/continuation/planning budgets from audited attempts. Exhaustion
+preserves snapshot/recovery references in the bounded evidence receipt. This
+follows OpenClaw's bounded
+settled-tool finalization pattern with a robotics-specific no-action boundary.
+The same isolated answer turn is available before query exhaustion when a
+memory-only run already has settled history/entity evidence but the next model response is
+truncated or has invalid Tool arguments. This continuation is recorded as the
+host-only `finalize_history` operation and survives checkpoint resume. It cannot
+repeat reads or submit physical actions. A second output failure returns the
+host evidence receipt without another continuation. Authentication, network,
+rate-limit or context failures use the receipt directly, without provider retry;
+explicit safety escalation and non-memory planning failures remain failures.
+If finalization fails, or a memory-only run reaches its deadline/context limit,
+the host returns a bounded, explicitly incomplete evidence receipt with task,
+time and image references where available. It does not invent unread scenes,
+claim a complete summary, or call the model again beyond the deadline.
+The receipt also handles entity-only and mixed reads, preserving unknown
+positions and warning about unread pages instead of inferring absent evidence
+or confirmed object identity.
+
+Provider HTTP success does not imply complete generation: `length` in either
+the standard or native finish reason is rejected as
+`provider_response_truncated`. Invalid outer JSON, response structure and Tool
+arguments are distinguished without echoing the raw body, private reasoning or
+unfinished arguments. Only safe status/model/finish/usage metadata is audited;
+partial Tool calls are never repaired into executable calls.
+
+Responses expose synchronization status (`synced`, `partial`, `unavailable`,
+`not_configured` or `not_applicable`) separately from local paging/completeness.
+Unavailable, unauthorized or untransferred evidence is not proof that no action
+or observation occurred. Retrieval does not move, recapture, re-run a VLM,
+refresh a live task trace, or transfer image bytes; image references remain
+Robot-owned evidence, not an assertion that the files exist on Mission's host.
 
 ## Integration Rules
 
@@ -670,6 +964,49 @@ HMAC proves possession of a configured pairwise secret; it is not a substitute
 for transport encryption or third-party-verifiable signatures. For stronger
 authentication, integrate with a PKI or mTLS layer.
 
+### Startup configuration
+
+The shared `[memory_replication]` table now wires the existing signer, peer
+policies and key provider into both Gateways and the Mission's Robot client.
+Only `standard` evidence in the configured runtime is exported by this loader;
+restricted memory is not implicitly granted by replication.
+
+```toml
+[memory_replication]
+mission_peer_id = "mission-gateway"
+auto_create_local_keys = false
+
+[[memory_replication.peers]]
+peer_id = "mission-gateway"
+key_id = "mission-v1"
+key_env = "FIRECLAW_MEMORY_MISSION_KEY"
+
+[[memory_replication.peers]]
+peer_id = "robot-1"
+key_id = "robot-1-v1"
+key_env = "FIRECLAW_MEMORY_ROBOT_1_KEY"
+```
+
+Each peer uses a distinct key ID and at least 32 bytes of provisioned secret.
+`key_file` can replace `key_env`; files must be owner-only regular files owned by
+the running user. Keys and signatures never enter model context. No fixed secret
+is embedded in examples. Real/remote deployments must provision keys and HTTPS
+explicitly; automatic provisioning is rejected there.
+
+The same-host simulation template instead specifies owner-only files under
+the ignored `.fireclaw/replication/` directory and
+`auto_create_local_keys = true`. First startup atomically creates independent
+random keys without overwriting existing ones. This option requires simulation
+and loopback listeners/Robot endpoints. Reopening the operator CLI alone is not
+enough after enabling it: restart Mission and Robot Gateways after current tasks
+finish. ROS/Gazebo do not need to restart for this memory-path change.
+
+The retrieval shape follows OpenClaw Memory Core's `tools.ts` and
+`memory/manager.ts:search`: the host admits synchronization behind a bounded
+memory read, retains citations, and reports unavailable evidence. FireClaw adds
+signed robot/task/runtime policy boundaries; this is an engineering integration
+repair, not a new learned memory or localization method.
+
 ## Content-Free Diagnostics
 
 Status and log records never contain event payloads, secrets, signatures, or
@@ -685,8 +1022,14 @@ raw exception messages. Exposed fields:
 
 ## OpenClaw Analogue Status
 
-The required OpenClaw-first comparison could not be completed because this
-workspace has no `openclaw/`, no `.codegraph/`, and no exposed CodeGraph
-tools. This contract therefore extends the existing FireClaw embodied-memory
-boundary and must be reviewed against OpenClaw session/local-persistence patterns
-when that reference becomes available.
+The local OpenClaw reference was inspected before the exact-read extension:
+`extensions/memory-core/src/tools.ts:createMemoryGetTool` and
+`tools.shared.ts:MemoryGetSchema` pair bounded exact source reads with explicit
+continuation. The embedded runner's tool-result context guard/truncation code
+also retains accessible original-output references when projecting prompt
+content. FireClaw reuses that retrieval shape, adapted to trusted event/entity
+IDs, world/runtime/access/lifecycle boundaries, hash-verified snapshots and
+auditable delivery ranges. CodeGraph surfaced the Python boundaries; its
+upstream TypeScript results were incomplete, so those known reference files
+were inspected directly. This is an evidence-access engineering change, not a
+new learned retrieval, localization or physical identity method.

@@ -2,7 +2,19 @@
 from __future__ import annotations
 
 from dataclasses import asdict
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+from fireclaw_core.memory.mission_memory_tools import (
+    QUERY_WORLD_ENTITIES_TOOL,
+    READ_WORLD_EVIDENCE_TOOL,
+    MissionMemoryTools,
+    world_entity_tool_schema,
+    world_evidence_tool_schema,
+)
+from fireclaw_core.memory.mission_memory_facade import MemoryAccessContext
+
+if TYPE_CHECKING:
+    from fireclaw_core.memory.mission_memory_facade import MissionMemoryFacade
 
 from fireclaw_core.memory.entity_memory import (
     ENTITY_KINDS,
@@ -17,6 +29,8 @@ GET_ENTITY_TOOL = "get_firefighting_entity"
 GET_OBSERVATIONS_TOOL = "get_entity_observations"
 GET_CO_OBSERVED_TOOL = "get_co_observed_entities"
 ENTITY_MEMORY_TOOL_NAMES = frozenset({
+    QUERY_WORLD_ENTITIES_TOOL,
+    READ_WORLD_EVIDENCE_TOOL,
     QUERY_ENTITIES_TOOL,
     GET_ENTITY_TOOL,
     GET_OBSERVATIONS_TOOL,
@@ -25,16 +39,24 @@ ENTITY_MEMORY_TOOL_NAMES = frozenset({
 
 
 class EntityMemoryTools:
-    """Mission-bound, read-only facade suitable for LLM and HTTP callers."""
+    """Task-bound reads plus an optional host-bound shared-world entity read."""
 
-    def __init__(self, service: EntityMemoryService, *, max_results: int = 50) -> None:
+    def __init__(
+        self, service: EntityMemoryService, *, max_results: int = 50,
+        world_facade: MissionMemoryFacade | None = None,
+    ) -> None:
         if max_results <= 0:
             raise ValueError("max_results must be positive")
         self._service = service
         self.max_results = max_results
+        self._world_facade = world_facade
 
     def tool_schemas(self) -> list[dict[str, Any]]:
-        return entity_memory_tool_schemas(max_results=self.max_results)
+        schemas = entity_memory_tool_schemas(max_results=self.max_results)
+        if self._world_facade is not None and self._world_facade.world_scope is not None:
+            schemas.append(world_entity_tool_schema(self.max_results))
+            schemas.append(world_evidence_tool_schema())
+        return schemas
 
     def execute(
         self,
@@ -50,6 +72,24 @@ class EntityMemoryTools:
             raise ValueError("mission_id must not be empty")
         if not isinstance(arguments, dict):
             raise ValueError("entity memory tool arguments must be an object")
+
+        if name in {QUERY_WORLD_ENTITIES_TOOL, READ_WORLD_EVIDENCE_TOOL}:
+            if self._world_facade is None:
+                raise ValueError("Shared world memory is not configured.")
+            if name == QUERY_WORLD_ENTITIES_TOOL:
+                limit = _optional_int(arguments, "limit", default=min(5, self.max_results))
+                if not 1 <= limit <= self.max_results:
+                    raise ValueError(f"limit must be between 1 and {self.max_results}")
+                arguments = {**arguments, "limit": limit}
+            return MissionMemoryTools(self._world_facade).execute(
+                name, arguments,
+                access=MemoryAccessContext(
+                    mission_id=mission_id,
+                    runtime_mode=self._service.runtime_mode,
+                    requester_id="robot-agent",
+                    scopes=frozenset({"state.read"}),
+                ),
+            )
 
         if name == QUERY_ENTITIES_TOOL:
             return self._query_entities(mission_id, arguments)

@@ -8,6 +8,7 @@ import re
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Protocol, Sequence, Tuple
 
 from fireclaw_core.provider.model_catalog import ModelDescriptor
+from fireclaw_core.memory.context_sources import ContextSourceReader, SOURCE_INDEX_SECTION, source_card
 
 
 RequestBuilder = Callable[
@@ -313,6 +314,13 @@ class ModelAwareContextManager:
         self.compactor = compactor or StructuredSemanticCompactor()
         self._resolved: tuple[ModelDescriptor, TokenCounter] | None = None
 
+    def input_token_budget(self) -> int:
+        descriptor, _counter = self._resolve()
+        reserve = min(self.policy.output_reserve_tokens, max(1, descriptor.max_tokens))
+        margin = max(self.policy.minimum_safety_margin_tokens,
+                     math.ceil(descriptor.context_window * self.policy.safety_margin_ratio))
+        return max(0, descriptor.context_window - reserve - margin)
+
     def fit(
         self,
         *,
@@ -323,6 +331,7 @@ class ModelAwareContextManager:
         advisory: dict[str, Iterable[dict[str, Any]]],
         build_request: RequestBuilder,
         compact_sections: Iterable[str] = (),
+        source_reader: ContextSourceReader | None = None,
     ) -> ManagedContextResult:
         descriptor, counter = self._resolve()
         output_reserve = min(
@@ -351,13 +360,15 @@ class ModelAwareContextManager:
         compact_names = set(compact_sections)
         prepared: dict[str, list[dict[str, Any]]] = {}
         compactions: list[SemanticCompactionRecord] = []
-        for name, raw_items in advisory.items():
+        source_advisory = source_reader.prepare(advisory) if source_reader is not None else advisory
+        for name, raw_items in source_advisory.items():
             items = [
                 dict(item) for item in raw_items
                 if isinstance(item, dict)
             ]
             if (
-                name in compact_names
+                source_reader is None
+                and name in compact_names
                 and len(items) > self.policy.keep_recent_items
             ):
                 split = len(items) - self.policy.keep_recent_items
@@ -378,6 +389,11 @@ class ModelAwareContextManager:
             max_input=max_input,
             compaction_count=len(compactions),
         )
+        if source_reader is not None:
+            # Reserve the final omission receipt BEFORE filling the window.
+            # Previously a late extra JSON key could push an otherwise valid
+            # long-read turn over budget after several successful chunks.
+            policy_value["omitted_advisory_items"] = sum(len(items) for items in prepared.values())
         messages, tools = build_request(
             authoritative,
             continuity_value,
@@ -415,10 +431,11 @@ class ModelAwareContextManager:
                     ),
                 )
                 admitted_indexes: set[int] = set()
+                admitted_values: dict[int, dict[str, Any]] = {}
                 for index in admission_order:
                     candidate_indexes = admitted_indexes | {index}
                     candidate_items = [
-                        item for item_index, item in enumerate(items)
+                        admitted_values.get(item_index, item) for item_index, item in enumerate(items)
                         if item_index in candidate_indexes
                     ]
                     candidate = {
@@ -439,6 +456,21 @@ class ModelAwareContextManager:
                         selected = candidate
                         admitted_indexes = candidate_indexes
                     else:
+                        if source_reader is not None and isinstance(items[index].get("source_ref"), str):
+                            card = source_card(items[index])
+                            candidate_items = [
+                                card if item_index == index else admitted_values.get(item_index, item)
+                                for item_index, item in enumerate(items) if item_index in candidate_indexes
+                            ]
+                            card_candidate = {**selected, name: candidate_items}
+                            card_messages, card_tools = build_request(
+                                authoritative, continuity_value, card_candidate, policy_value,
+                            )
+                            if counter.count_request(card_messages, card_tools) <= max_input:
+                                selected = card_candidate
+                                admitted_indexes = candidate_indexes
+                                admitted_values[index] = card
+                                continue
                         omitted.append((
                             name,
                             _item_ref(items[index], index=index),
@@ -452,6 +484,9 @@ class ModelAwareContextManager:
             )
             used = counter.count_request(messages, tools)
 
+        if source_reader is not None and prepared.get(SOURCE_INDEX_SECTION) and not selected.get(SOURCE_INDEX_SECTION):
+            raise ContextBudgetExceeded("Model input budget cannot admit the original-source recovery index; no critical context was truncated.")
+
         final_policy = {
             **policy_value,
             "omitted_advisory_items": len(omitted),
@@ -463,6 +498,17 @@ class ModelAwareContextManager:
             final_policy,
         )
         used = counter.count_request(messages, tools)
+        if used > max_input and source_reader is not None:
+            for name in reversed(list(selected)):
+                if name == SOURCE_INDEX_SECTION:
+                    continue
+                while selected[name] and used > max_input:
+                    removed = selected[name][-1]
+                    selected = {**selected, name: selected[name][:-1]}
+                    omitted.append((name, _item_ref(removed, index=0), "model_manifest_budget"))
+                    final_policy["omitted_advisory_items"] = len(omitted)
+                    messages, tools = build_request(authoritative, continuity_value, selected, final_policy)
+                    used = counter.count_request(messages, tools)
         if used > max_input:
             raise ContextBudgetExceeded(
                 "Final context manifest pushed the request over the model "

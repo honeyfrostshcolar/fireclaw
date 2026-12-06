@@ -321,6 +321,7 @@ class _GateBlockingMissionAgent:
     ) -> None:
         self.registry = registry
         self.mission_registry = None
+        self.mission_plan_revision_coordinator = None
         self._graph = graph
         self._dispatch_snapshot = dispatch_snapshot
         self.submit_calls = 0
