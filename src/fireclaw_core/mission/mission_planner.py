@@ -3,10 +3,11 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 import re
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Callable, Protocol
 
 if TYPE_CHECKING:
     from fireclaw_core.mission.graph_proposal import MissionGraphProposal
+    from fireclaw_core.memory.context_sources import ContextSourceReader
 from fireclaw_core.agent.robot_registry import RobotRegistryEntry
 from fireclaw_core.mission.mission_planning_audit import MissionPlanningAuditRecord
 
@@ -86,6 +87,7 @@ class MissionPlanningResult:
     plan: MissionPlan | None = None
     audit_record: MissionPlanningAuditRecord | None = None
     graph_proposal: MissionGraphProposal | None = None
+    robot_assignments: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -100,6 +102,20 @@ class MissionPlannerContext:
     # Current-dialogue answers are authenticated operator input, not advisory
     # memory. The Gateway bounds and owns this list before it reaches a model.
     operator_clarifications: list[dict[str, Any]] = field(default_factory=list)
+    # Historical conversation/evidence is never current intent or live state.
+    conversation_history: list[dict[str, Any]] = field(default_factory=list)
+    historical_execution: list[dict[str, Any]] = field(default_factory=list)
+    shared_world_entities: list[dict[str, Any]] = field(default_factory=list)
+    world_memory_reader: Callable[..., dict[str, Any]] | None = field(
+        default=None, repr=False, compare=False,
+    )
+    world_evidence_reader: Callable[..., dict[str, Any]] | None = field(
+        default=None, repr=False, compare=False,
+    )
+    history_reader: Callable[..., dict[str, Any]] | None = field(
+        default=None, repr=False, compare=False,
+    )
+    source_reader: ContextSourceReader | None = field(default=None, repr=False, compare=False)
 
 
 # --- Protocol ---

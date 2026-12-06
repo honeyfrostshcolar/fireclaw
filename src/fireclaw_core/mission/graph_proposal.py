@@ -5,7 +5,7 @@ from datetime import datetime
 import re
 from typing import Any
 
-from fireclaw_core.agent.robot_registry import RobotRegistry
+from fireclaw_core.agent.robot_registry import RobotRegistry, RobotRegistryEntry
 from fireclaw_core.mission.completion_contract import (
     CompletionContractCompiler,
     CompletionContractError,
@@ -96,9 +96,10 @@ class MissionGraphProposalNode:
     depends_on: tuple[str, ...] = ()
     execution_mode: str = "parallel"
     belief_assumptions: tuple[MissionGraphBeliefAssumption, ...] = ()
+    robot_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        result = {
             "node_id": self.node_id,
             "task_type": self.task_type,
             "command": self.command,
@@ -111,11 +112,17 @@ class MissionGraphProposalNode:
                 item.to_dict() for item in self.belief_assumptions
             ],
         }
+        if self.robot_id is not None:
+            result["robot_id"] = self.robot_id
+        return result
 
     @classmethod
     def from_dict(cls, value: dict[str, Any]) -> MissionGraphProposalNode:
         if not isinstance(value, dict):
             raise ValueError("Mission graph proposal node must be an object.")
+        robot_id = value.get("robot_id")
+        if robot_id is not None and (not isinstance(robot_id, str) or not robot_id.strip()):
+            raise ValueError("Mission graph proposal node robot_id must be a non-empty string when provided.")
         target = value.get("target")
         if not isinstance(target, dict):
             raise ValueError("Mission graph proposal node target must be an object.")
@@ -147,6 +154,7 @@ class MissionGraphProposalNode:
                 MissionGraphBeliefAssumption.from_dict(item)
                 for item in raw_assumptions
             ),
+            robot_id=robot_id.strip() if robot_id is not None else None,
         )
 
 
@@ -217,6 +225,11 @@ class MissionGraphProposalValidator:
 
         positions: dict[str, int] = {}
         for index, node in enumerate(proposal.nodes):
+            if node.robot_id is not None and (
+                not isinstance(node.robot_id, str) or not node.robot_id.strip()
+                or len(node.robot_id) > _MAX_TEXT_LENGTH
+            ):
+                errors.append("Mission graph proposal node robot_id must be a bounded non-empty string.")
             if not _NODE_ID_PATTERN.fullmatch(node.node_id):
                 errors.append(
                     f"Mission graph proposal node_id {node.node_id!r} must match "
@@ -269,10 +282,11 @@ class MissionGraphProposalValidator:
                 and target.area_id is None
                 and target.entity_id is None
                 and target.pose is None
+                and not target.parameters
             ):
                 errors.append(
                     f"Mission graph proposal node {node.node_id!r} requires a "
-                    "floor, area_id, entity_id, or pose target."
+                    "floor, area_id, entity_id, pose, or nonempty parameters target."
                 )
             if target.floor is not None and target.floor <= 0:
                 errors.append(
@@ -348,6 +362,7 @@ class MissionGraphCompiler:
         revision: int = 1,
         supersedes_plan_id: str | None = None,
         invalidation_evidence_ids: tuple[str, ...] = (),
+        robot_assignments: dict[str, str] | None = None,
     ) -> CompiledMissionGraph:
         errors = MissionGraphProposalValidator().validate(proposal)
         if state_snapshot.mission_id != mission_id:
@@ -356,6 +371,19 @@ class MissionGraphCompiler:
             )
         if errors:
             raise MissionGraphCompilationError(errors)
+
+        assignments = dict(robot_assignments or {})
+        for node in proposal.nodes:
+            if node.robot_id is None:
+                continue
+            if node.node_id in assignments and assignments[node.node_id] != node.robot_id:
+                raise MissionGraphCompilationError([
+                    f"Mission graph proposal node {node.node_id!r} has conflicting explicit robot assignments."
+                ])
+            assignments[node.node_id] = node.robot_id
+        node_ids = {node.node_id for node in proposal.nodes}
+        if (set(assignments) - node_ids or any(not isinstance(robot, str) or not robot for robot in assignments.values())):
+            raise MissionGraphCompilationError(['Invalid explicit robot assignments.'])
 
         state_by_robot = {
             state.robot_id: state for state in state_snapshot.robots
@@ -404,7 +432,7 @@ class MissionGraphCompiler:
                     for error in exc.errors
                 ]) from exc
             dependencies = list(dict.fromkeys(proposal_node.depends_on))
-            if proposal_node.execution_mode == "sequential" and index > 0:
+            if proposal_node.execution_mode == 'sequential' and index > 0:
                 previous_id = proposal.nodes[index - 1].node_id
                 if previous_id not in dependencies:
                     dependencies.append(previous_id)
@@ -414,10 +442,21 @@ class MissionGraphCompiler:
                 state_by_robot,
                 reserved_resources,
             )
+            required_robot = assignments.get(proposal_node.node_id)
+            if required_robot is not None:
+                candidates = [candidate for candidate in candidates if candidate.robot_id == required_robot]
             if not candidates:
+                blockers = ()
+                if required_robot is not None:
+                    entry = self.registry.get(required_robot)
+                    blockers = (self._candidate_rejections(proposal_node, entry,
+                        state_by_robot.get(required_robot), reserved_resources)
+                        if entry is not None else ("robot_not_registered",))
                 raise MissionGraphCompilationError([
                     f"Mission graph proposal node {proposal_node.node_id!r} has "
                     "no online, safe, capable robot with available task capacity."
+                    + (f" Requested robot: {required_robot!r}." if required_robot else "")
+                    + (f" Eligibility blockers: {', '.join(blockers)}." if blockers else "")
                 ])
             selected = min(
                 candidates,
@@ -704,30 +743,39 @@ class MissionGraphCompiler:
         candidates: list[MissionRobotState] = []
         for entry in self.registry.enabled_entries():
             state = state_by_robot.get(entry.robot_id)
-            if state is None:
-                continue
-            if (
-                not state.online
-                or state.stale
-                or state.emergency_stop_active
-                or node.capability_required not in entry.capabilities
-                or node.capability_required not in state.capabilities
-                or f"robot:{entry.robot_id}" in reserved_resources
-            ):
-                continue
-            if (
-                state.task_capacity is not None
-                and state.task_capacity.available_execution_slots <= 0
-            ):
-                continue
-            if (
-                node.target.floor is not None
-                and state.reachable_floors
-                and node.target.floor not in state.reachable_floors
-            ):
-                continue
-            candidates.append(state)
+            if not self._candidate_rejections(node, entry, state, reserved_resources):
+                assert state is not None
+                candidates.append(state)
         return candidates
+
+    @staticmethod
+    def _candidate_rejections(
+        node: MissionGraphProposalNode,
+        entry: RobotRegistryEntry,
+        state: MissionRobotState | None,
+        reserved_resources: set[str],
+    ) -> tuple[str, ...]:
+        """Share the actual eligibility checks with rejection diagnostics."""
+        reasons = []
+        if not entry.enabled:
+            reasons.append("robot_disabled")
+        if state is None:
+            return (*reasons, "robot_state_unavailable")
+        if not state.online:
+            reasons.append("robot_offline (online=false)")
+        if state.stale:
+            reasons.append("robot_state_stale")
+        if state.emergency_stop_active:
+            reasons.append("emergency_stop_active")
+        if node.capability_required not in entry.capabilities or node.capability_required not in state.capabilities:
+            reasons.append("required_capability_unavailable")
+        if f"robot:{entry.robot_id}" in reserved_resources:
+            reasons.append("robot_resource_reserved")
+        if state.task_capacity is not None and state.task_capacity.available_execution_slots <= 0:
+            reasons.append("task_capacity_exhausted")
+        if node.target.floor is not None and state.reachable_floors and node.target.floor not in state.reachable_floors:
+            reasons.append("target_floor_unreachable")
+        return tuple(reasons)
 
     @staticmethod
     def _allocation_score(

@@ -1,4 +1,9 @@
+from types import SimpleNamespace
+
+import pytest
+
 from fireclaw_core.mission.mission_agent import MissionAgent
+from fireclaw_core.mission.mission_plan_revision import MissionPlanInvalidationPolicy
 from fireclaw_core.mission.mission_planner import MissionPlan, MissionSubtask
 from fireclaw_core.mission.mission_registry import JsonlMissionRegistry
 from fireclaw_core.mission.mission_scheduler import MissionFailurePolicy, MissionScheduler, MissionSchedulerConfig
@@ -58,6 +63,94 @@ class FakeSubagentClient:
             "last_seen_at": "2026-06-08T00:00:00+00:00",
             "state": {},
         }
+
+
+def test_direct_robot_task_cancellation_is_not_mission_success(tmp_path):
+    class ChildCancelledClient(FakeSubagentClient):
+        def get_task_trace(self, entry, task_id):
+            return {
+                'task_id': task_id, 'robot_id': entry.robot_id, 'status': 'cancelled',
+                'queue_record': {'status': 'cancelled'},
+                'result': {'status': 'cancelled', 'runtime_stopped': True,
+                           'cancellation_acknowledged': True, 'resource_release_safe': True},
+                'events': [{'type': 'action.cancelled'}, {'type': 'task.cancelled'}],
+            }
+    client = ChildCancelledClient()
+    registry = RobotRegistry([RobotRegistryEntry(robot_id='r1', base_url='http://r1', capabilities=('navigation',))])
+    mission = MissionAgent(registry=registry, subagent_client=client,
+                           mission_registry=JsonlMissionRegistry(tmp_path / 'missions.jsonl'))
+    plan = MissionPlan(intent='navigate', command='Visit the entrance', subtasks=[
+        MissionSubtask(robot_id='r1', command='Visit the entrance', floor=1, capability_required='navigation')])
+    output = MissionScheduler(mission_agent=mission,
+        config=MissionSchedulerConfig(poll_interval_seconds=.001)).schedule(plan, mission_id='child-cancel')
+    assert output['status'] == 'cancelled'
+
+
+@pytest.mark.parametrize('event_type', ['transient_failure', 'progress_update', 'route_blocked'])
+@pytest.mark.parametrize('terminal_status', ['failed', 'completed', None])
+def test_execution_events_preserve_terminal_wait_or_plan_invalidation(
+    tmp_path, event_type, terminal_status,
+):
+    class EventBeforeTerminalClient(FakeSubagentClient):
+        def __init__(self):
+            super().__init__()
+            self.reads = 0
+
+        def get_task_trace(self, entry, task_id):
+            self.reads += 1
+            status = terminal_status if self.reads >= 4 and terminal_status else 'running'
+            return {
+                'robot_id': entry.robot_id, 'task_id': task_id, 'status': status,
+                'queue_record': {'status': status},
+                'result': {'status': status},
+                'invalidation_event': {
+                    'event_id': 'early-runtime-event', 'mission_id': 'event-before-terminal',
+                    'event_type': event_type, 'evidence_id': 'runtime-evidence',
+                    'source_type': 'execution_monitor',
+                    'observed_at': '2026-11-03T00:00:00+00:00',
+                    'robot_id': entry.robot_id, 'task_id': task_id,
+                },
+            }
+
+    client = EventBeforeTerminalClient()
+    registry = RobotRegistry([RobotRegistryEntry(
+        robot_id='r1', base_url='http://r1', capabilities=('navigation',),
+    )])
+    mission = MissionAgent(
+        registry=registry, subagent_client=client,
+        mission_registry=JsonlMissionRegistry(tmp_path / 'missions.jsonl'),
+    )
+    mission.mission_plan_revision_coordinator = SimpleNamespace(
+        invalidation_policy=MissionPlanInvalidationPolicy(),
+    )
+    mission.handle_execution_event = lambda event: {
+        'status': {'transient_failure': 'retry_allowed', 'progress_update': 'retained',
+                   'route_blocked': 'blocked'}[event.event_type],
+    }
+    plan = MissionPlan(intent='navigate', command='Visit the entrance', subtasks=[
+        MissionSubtask(robot_id='r1', command='Visit the entrance', floor=1,
+                       capability_required='navigation'),
+        MissionSubtask(robot_id='r1', command='Report at the entrance', floor=1,
+                       capability_required='navigation', execution_group=1),
+    ])
+    output = MissionScheduler(
+        mission_agent=mission,
+        config=MissionSchedulerConfig(
+            poll_interval_seconds=.001, group_timeout_seconds=.03,
+            failure_policy=MissionFailurePolicy(on_failed='abort'),
+        ),
+    ).schedule(plan, mission_id='event-before-terminal')
+    expected = {None: 'timed_out', 'failed': 'failed', 'completed': 'succeeded'}
+    assert output['status'] == ('blocked' if event_type == 'route_blocked' else expected[terminal_status])
+    if event_type == 'route_blocked':
+        # Actual plan invalidation must still interrupt active siblings promptly.
+        assert client.reads < 4
+        assert len(client.calls) == 1
+    else:
+        assert client.reads >= 4
+        assert len(client.calls) == (2 if terminal_status == 'completed' else 1)
+    if event_type != 'route_blocked' and terminal_status == 'failed':
+        assert output['failure_decisions'][0]['decision'] == 'abort'
 
 
 class WaitingThenCompletedSubagentClient(FakeSubagentClient):
@@ -1319,6 +1412,28 @@ def test_scheduler_relays_robot_progress_events():
         run_control=run_control,
     )
     assert len(emitted) == 5
+
+
+def test_task_terminal_projects_bounded_safe_policy_error():
+    from fireclaw_core.mission.mission_scheduler import _task_terminal_trace_payload
+
+    payload = _task_terminal_trace_payload({
+        "status": "failed", "message": "任务执行失败。",
+        "result": {"error": {
+            "code": "provider_api_error", "http_status": 429,
+            "message": "Rate limit sk-or-v1-dummy-secret-for-test " + "x" * 5000,
+            "stage": "decision", "iteration": 1, "model": "fake-model",
+            "causes": [{"frames": ["internal stack"]}],
+            "request": {"sensitive": "not-for-operator"},
+        }},
+    })
+    assert payload["error"]["code"] == "provider_api_error"
+    assert payload["error"]["http_status"] == 429
+    assert payload["error"]["stage"] == "decision"
+    assert len(payload["error"]["message"]) <= 1000
+    assert "dummy-secret-for-test" not in payload["error"]["message"]
+    assert "causes" not in payload["error"]
+    assert "request" not in payload["error"]
 
 
 def test_scheduler_relays_bounded_success_and_task_terminal_evidence():

@@ -1,3 +1,5 @@
+import pytest
+
 from fireclaw_core.task.task_state import project_task_state
 
 
@@ -123,6 +125,25 @@ def test_project_task_state_tracks_final_cancelled_result():
     assert state["task"]["status"] == "cancelled"
     assert state["skills"][0]["status"] == "cancelled"
     assert state["actions"][0]["status"] == "cancelled"
+
+
+@pytest.mark.parametrize("stopped", [True, False])
+def test_cancelled_action_preserves_native_receipt_and_error_without_inventing_stop(stopped):
+    output = {"runtime_stopped": stopped, "resource_release_safe": stopped, "reason_code": "cancel_requested"}
+    events = [_event("action.started", {"action_id": "action-1"}),
+        _event("action.cancelled", {"action_id": "action-1", "output": output, "error": "Native cancellation result."}),
+        _event("task.cancelled", {"status": "cancelled", "result": {"status": "cancelled"}})]
+    action = project_task_state(events)["actions"][0]
+    assert action["status"] == "cancelled"
+    assert action["output"] == output and action["error"] == "Native cancellation result."
+    assert action["ended_at"] == events[1]["timestamp"]
+
+
+def test_task_cancelled_without_action_receipt_does_not_create_stop_evidence():
+    events = [_event("action.started", {"action_id": "action-1"}),
+        _event("task.cancelled", {"status": "cancelled", "result": {"status": "cancelled"}})]
+    action = project_task_state(events)["actions"][0]
+    assert action["status"] == "cancelled" and action["output"] is None
 
 
 def test_project_task_state_records_action_feedback():

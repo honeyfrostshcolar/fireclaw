@@ -14,6 +14,7 @@ from fireclaw_core.memory.memory_retrieval import MemoryRetriever, RagMemoryRetr
 from fireclaw_core.memory.rag_index_lifecycle import MemoryRagIndexLifecycleManager
 from fireclaw_core.memory.embodied_memory import EmbodiedMemoryProducer, EmbodiedMemoryStore
 from fireclaw_core.memory.entity_memory import EntityMemoryService
+from fireclaw_core.memory.world_scope import WorldMemoryScope, report_world_memory_status
 from fireclaw_core.memory.mission_memory_facade import MissionMemoryFacade
 from fireclaw_core.memory.mission_memory_tools import MissionMemoryTools
 from fireclaw_core.memory.memory_lifecycle import MissionMemoryLifecycleStore
@@ -64,6 +65,7 @@ class MissionRuntimePaths:
     consolidation_lock: Path | None = None
     memory_rag: RagRuntimeConfig | None = None
     external_knowledge_rag: RagRuntimeConfig | None = None
+    world_scope: WorldMemoryScope | None = None
 
 
 def build_operator_context(
@@ -104,12 +106,16 @@ def build_mission_agent_from_paths(
     embodied_working_memory = None
     embodied_store = None
     facade = None
+    if paths.world_scope is not None and paths.embodied_runtime_mode is None:
+        raise ValueError("world_scope requires embodied_runtime_mode")
     if paths.embodied_runtime_mode is not None:
         if paths.mission_memory is None:
             raise ValueError("embodied_runtime_mode requires mission_memory")
+        report_world_memory_status(paths.world_scope, component="Mission Agent")
         embodied_store = EmbodiedMemoryStore(
             paths.mission_memory,
             index_path=paths.memory_index,
+            world_scope=paths.world_scope,
         )
         memory_store = embodied_store.evidence_store
         embodied_working_memory = EmbodiedWorkingMemory()

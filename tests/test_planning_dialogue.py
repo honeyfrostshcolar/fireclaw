@@ -81,6 +81,16 @@ def test_new_command_supersedes_prior_pending_dialogue():
     assert store.get(second.session_id, operator_id="operator-1") == second
 
 
+def test_new_command_in_another_conversation_preserves_pending_question():
+    store = PlanningDialogueStore()
+    first = store.begin(operator_id="operator-1", command="去检查点", target_robot=None, conversation_id="first")
+    second = store.begin(operator_id="operator-1", command="总结任务", target_robot=None, conversation_id="second")
+    assert store.get(first.session_id, operator_id="operator-1") == first
+    assert store.get(second.session_id, operator_id="operator-1") == second
+    store.finish(first.session_id, operator_id="operator-1")
+    assert store.get(second.session_id, operator_id="operator-1") == second
+
+
 def test_dialogue_expires_fail_closed():
     now = [datetime(2026, 8, 22, tzinfo=timezone.utc)]
     store = PlanningDialogueStore(

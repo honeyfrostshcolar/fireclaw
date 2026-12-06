@@ -7,9 +7,12 @@ from the authenticated connection, never from client-provided headers.
 from __future__ import annotations
 
 import json
+import logging
+import time
+from datetime import datetime, timezone
 from io import BytesIO
 from collections.abc import Iterable, Iterator, Mapping
-from typing import Any
+from typing import Any, Callable
 from urllib import request
 from urllib.error import HTTPError
 
@@ -92,13 +95,16 @@ class MissionGatewayClient:
         allow_plaintext_loopback: bool = True,
         max_response_bytes: int = DEFAULT_GATEWAY_RESPONSE_BYTES,
         max_sse_event_bytes: int = 256 * 1024,
+        conversation_id: str | None = None,
     ) -> None:
         self._base_url = base_url.rstrip("/")
+        self._timing_sink: Callable[[dict[str, Any]], None] | None = None
         validate_gateway_url(
             self._base_url,
             allow_plaintext_loopback=allow_plaintext_loopback,
         )
         self._api_token = api_token
+        self._conversation_id = conversation_id
         self._timeout = timeout
         self._max_response_bytes = validate_gateway_response_limit(
             max_response_bytes
@@ -121,6 +127,18 @@ class MissionGatewayClient:
     # Public API
     # ------------------------------------------------------------------
 
+    def set_timing_sink(self, sink: Callable[[dict[str, Any]], None]) -> None:
+        self._timing_sink = sink
+
+    def record_timing(self, event: str, **fields: Any) -> None:
+        if self._timing_sink is not None:
+            try:
+                self._timing_sink({**fields, 'event': event,
+                    'timestamp': datetime.now(timezone.utc).isoformat(),
+                    'monotonic_seconds': time.monotonic()})
+            except Exception:
+                logging.getLogger(__name__).warning('Console timing could not be recorded')
+
     def get_health(self) -> dict[str, Any]:
         """GET /health for Mission Gateway process readiness."""
 
@@ -140,6 +158,8 @@ class MissionGatewayClient:
         """Create a server-owned immutable preview without dispatching it."""
 
         body: dict[str, Any] = {"command": command}
+        if self._conversation_id is not None:
+            body["conversation_id"] = self._conversation_id
         if target_robot is not None:
             body["target_robot"] = target_robot
         return self._post("/plan-mission", body)
@@ -153,6 +173,8 @@ class MissionGatewayClient:
         """Stream one Mission Agent preview run and its final result."""
 
         body: dict[str, Any] = {"command": command}
+        if self._conversation_id is not None:
+            body["conversation_id"] = self._conversation_id
         if target_robot is not None:
             body["target_robot"] = target_robot
         return self._stream_post("/plan-mission/stream", body)
@@ -211,7 +233,14 @@ class MissionGatewayClient:
             )
         body = {field: preview[field] for field in fields}
         body["operator_confirmed"] = operator_confirmed
-        return self._post("/plan-mission/confirm", body)
+        self.record_timing('confirmation_request_sent', artifact_id=preview['artifact_id'], session_id=preview['session_id'])
+        started = time.monotonic()
+        result = self._post("/plan-mission/confirm", body)
+        self.record_timing('confirmation_response_received', artifact_id=preview['artifact_id'],
+            session_id=preview['session_id'], mission_id=result.get('mission_id'),
+            duration_ms=round((time.monotonic() - started) * 1000, 3),
+            server_timing=result.get('confirmation_timing'), status=result.get('status'))
+        return result
 
     def submit_mission(self, command: str, **kwargs: Any) -> dict[str, Any]:
         """Reject the removed direct-dispatch API before any network request."""
@@ -235,9 +264,16 @@ class MissionGatewayClient:
 
         return self._get(f"/missions/{mission_id}/run?view=status")
 
-    def get_mission_report(self, mission_id: str) -> dict[str, Any]:
-        """GET /missions/{id}/report"""
-        return self._get(f"/missions/{mission_id}/report")
+    def get_mission_report(self, mission_id: str, *, view: str = "summary") -> dict[str, Any]:
+        """Read the operator report with bounded task receipts by default.
+
+        ``view='full'`` retains the original report, including raw task traces,
+        subject to the client's configured response byte limit.
+        """
+        if view not in {"summary", "full"}:
+            raise ValueError("Mission report view must be summary or full.")
+        suffix = "?view=summary" if view == "summary" else ""
+        return self._get(f"/missions/{mission_id}/report{suffix}")
 
     def get_mission_events(self, mission_id: str) -> dict[str, Any]:
         """GET /missions/{id}/events"""
@@ -562,10 +598,13 @@ class MissionGatewayClient:
                         url=req.full_url,
                         content_type=content_type,
                     )
-                yield from _iter_sse_events(
-                    resp,
-                    max_event_bytes=self._max_sse_event_bytes,
-                )
+                for event in _iter_sse_events(resp, max_event_bytes=self._max_sse_event_bytes):
+                    if event.get('event_type') == 'planning.result':
+                        payload = event.get('payload')
+                        payload = payload if isinstance(payload, dict) else {}
+                        self.record_timing('preview_result_received', artifact_id=payload.get('artifact_id'),
+                                           session_id=payload.get('session_id'))
+                    yield event
         except HTTPError as exc:
             try:
                 raw = read_bounded_gateway_response(

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from copy import deepcopy
+import json
 from typing import TYPE_CHECKING, Any
 
 from fireclaw_core.agent.robot_registry import RobotRegistry
@@ -28,6 +30,29 @@ class MissionTarget:
     area_id: str | None = None
     entity_id: str | None = None
     pose: dict[str, float] | None = None
+    parameters: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        def validate(value, depth=0):
+            if depth > 16:
+                raise ValueError('Mission target parameters exceed maximum depth')
+            if isinstance(value, dict):
+                if any(not isinstance(key, str) for key in value):
+                    raise ValueError('Mission target parameter keys must be strings')
+                for child in value.values():
+                    validate(child, depth + 1)
+            elif isinstance(value, list):
+                for child in value:
+                    validate(child, depth + 1)
+            elif value is not None and type(value) not in (str, int, float, bool):
+                raise ValueError('Mission target parameters must be JSON data')
+        if not isinstance(self.parameters, dict):
+            raise ValueError('Mission target parameters must be an object')
+        validate(self.parameters)
+        raw = json.dumps(self.parameters, allow_nan=False, separators=(',', ':'))
+        if len(raw.encode()) > 65536:
+            raise ValueError('Mission target parameters exceed size limit')
+        object.__setattr__(self, 'parameters', json.loads(raw))
 
     def to_dict(self) -> dict[str, Any]:
         result: dict[str, Any] = {"frame_id": self.frame_id}
@@ -39,6 +64,8 @@ class MissionTarget:
             result["entity_id"] = self.entity_id
         if self.pose is not None:
             result["pose"] = dict(self.pose)
+        if self.parameters:
+            result['parameters'] = deepcopy(self.parameters)
         return result
 
     @classmethod
@@ -75,6 +102,7 @@ class MissionTarget:
             area_id=_optional_string(value.get("area_id"), "area_id"),
             entity_id=_optional_string(value.get("entity_id"), "entity_id"),
             pose=pose,
+            parameters=value.get('parameters', {}),
         )
 
 

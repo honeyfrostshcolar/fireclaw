@@ -10,6 +10,8 @@ from fireclaw_core.mission.mission_planner import (
     MissionPlanningResult,
 )
 from fireclaw_core.mission.mission_state import MissionStateSnapshot
+from fireclaw_core.mission.history_evidence import memory_read_index
+from fireclaw_core.memory.context_sources import SOURCE_INDEX_SECTION, source_card
 
 
 @dataclass(frozen=True)
@@ -22,6 +24,9 @@ class MissionPlanningContextBudget:
     max_memories: int = 8
     max_external_knowledge: int = 8
     max_agent_tool_observations: int = 6
+    max_conversation_messages: int = 12
+    max_historical_execution_records: int = 16
+    max_shared_world_entities: int = 8
 
     def __post_init__(self) -> None:
         for name, value in (
@@ -30,6 +35,9 @@ class MissionPlanningContextBudget:
             ("max_operator_corrections", self.max_operator_corrections),
             ("max_memories", self.max_memories),
             ("max_external_knowledge", self.max_external_knowledge),
+            ("max_conversation_messages", self.max_conversation_messages),
+            ("max_historical_execution_records", self.max_historical_execution_records),
+            ("max_shared_world_entities", self.max_shared_world_entities),
             (
                 "max_agent_tool_observations",
                 self.max_agent_tool_observations,
@@ -145,6 +153,10 @@ class MissionPlanningContextEnvelope:
             omitted = model_context.get("omitted_refs")
             if isinstance(omitted, list):
                 context_policy["omitted_advisory_items"] += len(omitted)
+            else:
+                # During model-budget admission the builder has only the
+                # policy counter, not the final manifest's omission refs yet.
+                context_policy["omitted_advisory_items"] += model_context.get("omitted_advisory_items", 0)
         return {
             "context_id": self.context_id,
             "authoritative": dict(self.authoritative),
@@ -247,11 +259,20 @@ class MissionPlanningContextAssembler:
             "last_plan_proposal": self._last_plan(last_planning_result),
         }
         advisory: dict[str, list[dict[str, Any]]] = {
+            "conversation_history": [],
+            "historical_execution": [],
+            "shared_world_entities": [],
             "operator_corrections": [],
             "retrieved_memories": [],
             "external_knowledge": [],
             "agent_tool_observations": [],
         }
+        current_tool_feedback = bool(agent_tool_observations)
+        if current_tool_feedback:
+            # Current Tool output must reach the next decision before automatic
+            # history consumes the budget. It keeps its advisory authority.
+            # Both remain advisory and subject to the same context budgets.
+            advisory = {"agent_tool_observations": [], **advisory}
         critical_payload = {
             "authoritative": authoritative,
             "continuity": continuity,
@@ -313,10 +334,28 @@ class MissionPlanningContextAssembler:
 
         section_specs = (
             (
+                "conversation_history", "authenticated_conversation",
+                "historical_not_current_authority",
+                planner_context.conversation_history,
+                self.budget.max_conversation_messages,
+            ),
+            (
+                "historical_execution", "linked_mission_evidence",
+                "historical_not_current_authority",
+                planner_context.historical_execution,
+                self.budget.max_historical_execution_records,
+            ),
+            (
+                "shared_world_entities", "world_scoped_entity_memory",
+                "world_evidence_requires_revalidation",
+                planner_context.shared_world_entities,
+                self.budget.max_shared_world_entities,
+            ),
+            (
                 "agent_tool_observations",
                 "agent_tool_runtime",
                 "tool_advisory",
-                agent_tool_observations,
+                list(reversed(agent_tool_observations)),
                 self.budget.max_agent_tool_observations,
             ),
             (
@@ -341,6 +380,39 @@ class MissionPlanningContextAssembler:
                 self.budget.max_external_knowledge,
             ),
         )
+        read_index = memory_read_index(agent_tool_observations)
+        if read_index is not None:
+            # Newest exact evidence gets admission first. The separate index
+            # preserves snapshot entry points when older pages leave context.
+            seen_refs: set[str] = set()
+            working_set = []
+            for item in reversed(agent_tool_observations):
+                reference = _item_reference(item, index=0)
+                if reference not in seen_refs:
+                    working_set.append(item)
+                    seen_refs.add(reference)
+            advisory = {"memory_read_index": [], **advisory}
+            section_specs = tuple(
+                (name, source, trust, working_set if name == "agent_tool_observations" else items, maximum)
+                for name, source, trust, items, maximum in section_specs
+            )
+            section_specs = (("memory_read_index", "memory_read_runtime", "historical_not_current_authority", [read_index], 1), *section_specs)
+        if current_tool_feedback:
+            section_specs = tuple(sorted(
+                section_specs, key=lambda spec: 0 if spec[0] == "memory_read_index" else 1 if spec[0] == "agent_tool_observations" else 2,
+            ))
+        if planner_context.source_reader is not None:
+            prepared_sources = planner_context.source_reader.prepare({
+                name: list(items) for name, _source, _trust, items, _maximum in section_specs
+            })
+            section_specs = tuple(
+                (name, source, trust, prepared_sources[name], maximum)
+                for name, source, trust, _items, maximum in section_specs
+            )
+            if SOURCE_INDEX_SECTION in prepared_sources:
+                section_specs = ((SOURCE_INDEX_SECTION, "context_source_runtime", "advisory",
+                                  prepared_sources[SOURCE_INDEX_SECTION], 1), *section_specs)
+                advisory = {SOURCE_INDEX_SECTION: [], **advisory}
         for name, source, trust, items, max_items in section_specs:
             included, manifest = self._select_advisory_items(
                 name=name,
@@ -351,9 +423,13 @@ class MissionPlanningContextAssembler:
                 authoritative=authoritative,
                 continuity=continuity,
                 advisory=advisory,
+                source_aware=planner_context.source_reader is not None,
             )
             advisory[name] = included
             section_manifests.append(manifest)
+
+        if planner_context.source_reader is not None and SOURCE_INDEX_SECTION in advisory and not advisory[SOURCE_INDEX_SECTION]:
+            raise MissionPlanningContextAssemblyError("Original-source recovery index exceeds the context budget; no critical content was truncated.")
 
         prompt_content = {
             "authoritative": authoritative,
@@ -390,6 +466,9 @@ class MissionPlanningContextAssembler:
         )
         projected_context = replace(
             planner_context,
+            conversation_history=list(frozen_advisory["conversation_history"]),
+            historical_execution=list(frozen_advisory["historical_execution"]),
+            shared_world_entities=list(frozen_advisory["shared_world_entities"]),
             retrieved_memories=list(
                 frozen_advisory["retrieved_memories"]
             ),
@@ -417,6 +496,7 @@ class MissionPlanningContextAssembler:
         authoritative: dict[str, Any],
         continuity: dict[str, Any],
         advisory: dict[str, list[dict[str, Any]]],
+        source_aware: bool = False,
     ) -> tuple[list[dict[str, Any]], MissionContextSectionManifest]:
         included: list[dict[str, Any]] = []
         omission_reasons: dict[str, int] = {}
@@ -448,8 +528,12 @@ class MissionPlanningContextAssembler:
                 omit(reference, "item_limit")
                 continue
             if len(canonical) > self.budget.max_item_chars:
-                omit(reference, "item_too_large")
-                continue
+                if source_aware and isinstance(item.get("source_ref"), str):
+                    item = source_card(item)
+                    canonical = _json_text(item)
+                if len(canonical) > self.budget.max_item_chars:
+                    omit(reference, "item_too_large")
+                    continue
             candidate = [*included, dict(item)]
             candidate_advisory = {
                 **advisory,
@@ -461,8 +545,14 @@ class MissionPlanningContextAssembler:
                 "advisory": candidate_advisory,
             })
             if candidate_chars > self.budget.max_dynamic_chars:
-                omit(reference, "dynamic_budget")
-                continue
+                if source_aware and isinstance(item.get("source_ref"), str):
+                    item = source_card(item)
+                    candidate = [*included, dict(item)]
+                    candidate_chars = _json_chars({"authoritative": authoritative, "continuity": continuity,
+                                                   "advisory": {**advisory, name: candidate}})
+                if candidate_chars > self.budget.max_dynamic_chars:
+                    omit(reference, "dynamic_budget")
+                    continue
             included = candidate
             included_refs.append(reference)
 

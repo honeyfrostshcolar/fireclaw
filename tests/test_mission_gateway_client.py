@@ -534,6 +534,24 @@ def test_client_approval_pending_and_resolve_token_requests() -> None:
     ]
 
 
+def test_client_preserves_conversation_id_in_both_preview_transports():
+    sent = []
+
+    class Client(MissionGatewayClient):
+        def _post(self, path, body):
+            sent.append((path, body))
+            return {"status": "answered"}
+
+        def _stream_post(self, path, body):
+            sent.append((path, body))
+            return iter(())
+
+    client = Client("http://127.0.0.1", conversation_id="demo-session")
+    client.preview_mission("为什么失败？")
+    list(client.stream_preview_mission("总结任务"))
+    assert [body["conversation_id"] for _, body in sent] == ["demo-session", "demo-session"]
+
+
 class TestSSECursorReplayGateway:
     def test_sse_includes_event_id(self) -> None:
         """Verify SSE output includes id: field via cursor replay."""

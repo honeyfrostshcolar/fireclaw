@@ -3,11 +3,14 @@ from __future__ import annotations
 import json
 import time
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from math import isfinite
 from pathlib import Path
 from typing import Any
+
+from fireclaw_core.infra.log_redaction import redact_secrets
 
 from fireclaw_core.mission.mission_agent import MissionAgent
 from fireclaw_core.mission.belief_contract import MissionBeliefGate
@@ -38,7 +41,7 @@ from fireclaw_core.mission.task_graph import (
     MissionTaskNode,
     task_graph_from_mission_plan,
 )
-from fireclaw_core.agent.robot_registry import RobotRegistry
+from fireclaw_core.agent.robot_registry import RobotRegistry, RobotRegistryEntry
 from fireclaw_core.task.terminal_outcome import (
     ROBOT_TASK_TERMINAL_EVENT_TYPES,
     normalize_robot_task_terminal_status,
@@ -195,6 +198,22 @@ def _task_terminal_trace_payload(payload: dict[str, Any]) -> dict[str, Any]:
 
     task_result = payload.get("result")
     task_result = task_result if isinstance(task_result, dict) else {}
+    error = task_result.get("error")
+    if isinstance(error, dict):
+        public_error: dict[str, Any] = {}
+        for key in ("code", "message", "error_type", "model", "stage"):
+            value = error.get(key)
+            if isinstance(value, str):
+                public_error[key] = redact_secrets(value)[:(1000 if key == "message" else 200)]
+        for key in ("iteration", "http_status", "tool_call_count"):
+            value = error.get(key)
+            if isinstance(value, int) and not isinstance(value, bool):
+                public_error[key] = value
+        finish_reason = error.get("finish_reason")
+        if isinstance(finish_reason, str):
+            public_error["finish_reason"] = redact_secrets(finish_reason)[:100]
+        if public_error:
+            result["error"] = public_error
     execution = task_result.get("execution")
     execution = execution if isinstance(execution, dict) else {}
     steps = execution.get("steps")
@@ -481,6 +500,7 @@ class MissionScheduler:
             polled_terminal = self._poll_group_terminal(
                 mission_id,
                 current_attempts,
+                task_graph=current_graph,
                 run_control=run_control,
                 relay_confirmed_plan_authorizations=(
                     relay_confirmed_plan_authorizations
@@ -491,6 +511,9 @@ class MissionScheduler:
             if _has_nonterminal_states(
                 polled_terminal,
                 expected_count=len(current_attempts),
+                invalidation_pending=self._pending_plan_invalidation(
+                    mission_id, polled_terminal, current_graph,
+                ),
             ):
                 timeout_states = _timeout_attempt_states(
                     current_attempts,
@@ -870,12 +893,16 @@ class MissionScheduler:
                 group_terminal = self._poll_group_terminal(
                     mission_id,
                     current_attempts,
+                    task_graph=current_graph,
                     run_control=run_control,
                 )
                 terminal_states.extend(group_terminal)
                 if _has_nonterminal_states(
                     group_terminal,
                     expected_count=len(current_attempts),
+                    invalidation_pending=self._pending_plan_invalidation(
+                        mission_id, group_terminal, current_graph,
+                    ),
                 ):
                     timeout_states = _timeout_attempt_states(
                         current_attempts,
@@ -1004,6 +1031,12 @@ class MissionScheduler:
             has_escalated = any(d.get("decision") == "escalated" for d in failure_decisions)
             if has_escalated:
                 final_status = "escalated"
+        if final_status == 'succeeded' and any(
+            execution.status == 'cancelled' for execution in node_executions.values()
+        ):
+            # A child can be cancelled directly at its Robot Gateway without
+            # setting Mission run_control. Terminal cancellation is not success.
+            final_status = 'cancelled'
 
         return {
             "status": final_status,
@@ -2943,11 +2976,44 @@ class MissionScheduler:
             except (KeyError, OSError, ValueError):
                 continue
 
+    def _pending_plan_invalidation(
+        self,
+        mission_id: str,
+        states: list[dict[str, Any]],
+        task_graph: MissionTaskGraph | None,
+    ) -> bool:
+        """Only interrupt active tasks for events needing plan/safety handling.
+
+        A retry/retain decision is not a Robot terminal outcome. Wait for the
+        authoritative task status before failure policy or dependent dispatch.
+        Malformed events and missing policy context still interrupt fail closed.
+        """
+        coordinator = self.mission_agent.mission_plan_revision_coordinator
+        for state in states:
+            if not _contains_invalidation_event(state):
+                continue
+            if task_graph is None or coordinator is None:
+                return True
+            try:
+                raw_event = _invalidation_event_payload(state)
+                event = MissionExecutionEvent.from_dict(raw_event)
+                if event.mission_id != mission_id:
+                    return True
+                decision = coordinator.invalidation_policy.evaluate(
+                    event, task_graph,
+                )
+            except (TypeError, ValueError):
+                return True
+            if decision.action not in {"retain", "retry"}:
+                return True
+        return False
+
     def _poll_group_terminal(
         self,
         mission_id: str,
         attempts: list[_SubmittedAttempt],
         *,
+        task_graph: MissionTaskGraph | None = None,
         run_control: Any | None = None,
         relay_confirmed_plan_authorizations: bool = False,
     ) -> list[dict[str, Any]]:
@@ -2994,6 +3060,7 @@ class MissionScheduler:
                     execution_keys=execution_keys,
                     terminal_relays=relay_terminal,
                     last_attempts=relay_last_attempt,
+                    run_control=run_control,
                 )
             terminal = [
                 s for s in observed
@@ -3024,9 +3091,8 @@ class MissionScheduler:
                     return lost_states
                 time.sleep(self.config.poll_interval_seconds)
                 continue
-            if any(
-                _contains_invalidation_event(item)
-                for item in observed
+            if self._pending_plan_invalidation(
+                mission_id, observed, task_graph,
             ):
                 return observed
             if len(terminal) >= len(execution_keys):
@@ -3296,6 +3362,7 @@ class MissionScheduler:
         execution_keys: set[tuple[str, str]],
         terminal_relays: set[tuple[str, str]],
         last_attempts: dict[tuple[str, str], float],
+        run_control: Any | None = None,
     ) -> None:
         """Resume exact Robot actions covered by an operator-confirmed plan.
 
@@ -3310,14 +3377,29 @@ class MissionScheduler:
             "confirm_task",
             None,
         )
-        if not callable(confirm):
+        if not callable(confirm) or _run_control_cancelled(run_control):
             return
+
+        observed_by_key = {
+            (str(item.get("robot_id") or ""), str(item.get("task_id") or "")): item
+            for item in observed
+        }
+        # Robot planning runs independently and may take very different times.
+        # Hold initial action approvals until the entire group has prepared;
+        # otherwise a short navigation can finish before its peer even plans.
+        # Terminal tasks retain their outcomes and cannot hold independent
+        # peers indefinitely. Already-relayed tasks may now be executing.
+        ready_statuses = TERMINAL_SUBTASK_STATUSES | {"awaiting_confirmation"}
+        if any(
+            key not in terminal_relays
+            and observed_by_key.get(key, {}).get("status") not in ready_statuses
+            for key in execution_keys
+        ):
+            return
+
         now = time.monotonic()
-        for item in observed:
-            key = (
-                str(item.get("robot_id") or ""),
-                str(item.get("task_id") or ""),
-            )
+        pending: list[tuple[tuple[str, str], RobotRegistryEntry]] = []
+        for key, item in observed_by_key.items():
             if (
                 key not in execution_keys
                 or key in terminal_relays
@@ -3333,6 +3415,14 @@ class MissionScheduler:
             if entry is None:
                 terminal_relays.add(key)
                 continue
+            pending.append((key, entry))
+
+        def approve(
+            pending_item: tuple[tuple[str, str], RobotRegistryEntry],
+        ) -> tuple[tuple[str, str], dict[str, Any] | None]:
+            key, entry = pending_item
+            if _run_control_cancelled(run_control):
+                return key, None
             try:
                 result = confirm(
                     entry,
@@ -3340,6 +3430,19 @@ class MissionScheduler:
                     session_id=mission_id,
                 )
             except (KeyError, OSError, ValueError):
+                return key, None
+            return key, result
+
+        if len(pending) > 1:
+            # One slow approval RPC must not serialize the group's release.
+            # Workers only perform exact task/session RPCs; scheduler-owned
+            # backoff and deduplication state stays on the calling thread.
+            with ThreadPoolExecutor(max_workers=min(8, len(pending))) as pool:
+                results = list(pool.map(approve, pending))
+        else:
+            results = [approve(item) for item in pending]
+        for key, result in results:
+            if result is None:
                 continue
             status = str(result.get("status") or "error")
             if status not in {"busy", "error"}:
@@ -3483,11 +3586,12 @@ def _has_nonterminal_states(
     states: list[dict[str, Any]],
     *,
     expected_count: int,
+    invalidation_pending: bool,
 ) -> bool:
     # An invalidation observation intentionally returns active sibling nodes
     # so the revision dispatcher can fence them before replanning.  Those
     # active siblings are not a timeout.
-    if any(_contains_invalidation_event(item) for item in states):
+    if invalidation_pending:
         return False
     return len(states) < expected_count or any(
         item.get("status") not in TERMINAL_SUBTASK_STATUSES

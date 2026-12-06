@@ -246,17 +246,8 @@ def _apply_action_event(
         action.last_feedback = dict(payload)
     elif event_type == "action.cancel_requested":
         action.status = "cancel_requested"
-    elif event_type == "action.cancelled":
-        action.status = "cancelled"
-        action.ended_at = timestamp
-    elif event_type == "action.succeeded":
-        action.status = "succeeded"
-        action.ended_at = timestamp
-        output = payload.get("output")
-        action.output = dict(output) if isinstance(output, dict) else None
-        action.error = _string_or_none(payload.get("error"))
-    elif event_type == "action.failed":
-        action.status = "failed"
+    elif event_type in {"action.cancelled", "action.succeeded", "action.failed"}:
+        action.status = event_type.split(".", 1)[1]
         action.ended_at = timestamp
         output = payload.get("output")
         action.output = dict(output) if isinstance(output, dict) else None

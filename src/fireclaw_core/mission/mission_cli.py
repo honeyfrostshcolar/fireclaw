@@ -16,6 +16,7 @@ from fireclaw_core.errors.friendly_errors import (
 from fireclaw_core.mission.mission_agent import MissionAgent
 from fireclaw_core.mission.mission_memory import MissionMemoryRecord, MissionMemoryStore
 from fireclaw_core.mission.mission_runtime import MissionRuntimePaths, build_mission_agent_from_paths
+from fireclaw_core.memory.world_scope import WorldMemoryScope
 from fireclaw_core.planner.planner_builder import build_planner as _build_planner_shared
 from fireclaw_core.rag.runtime_retrieval import RagRuntimeConfig
 
@@ -724,6 +725,8 @@ def build_parser(show_all: bool = False, prog: str = "fireclaw") -> FireClawArgu
     _add_memory_rag_options(serve, optional_defaults=True)
     _add_external_knowledge_rag_options(serve, optional_defaults=True)
     serve.add_argument("--planner", choices=["deterministic", "llm"], default=None, help="Planner backend.")
+    serve.add_argument("--planner-max-output-tokens", type=int, default=None,
+                       help="Mission output token budget, capped by the model catalog.")
     serve.add_argument("--provider-base-url", default=None, help="LLM provider base URL.")
     serve.add_argument("--provider-api-key", default=None, help="LLM provider API key.")
     serve.add_argument(
@@ -1417,6 +1420,7 @@ def main(argv: list[str] | None = None) -> int:
             ),
             "data_dir": str(args.data_dir) if args.data_dir else None,
             "planner_type": args.planner,
+            "planner_max_output_tokens": args.planner_max_output_tokens,
             "provider_base_url": args.provider_base_url,
             "provider_api_key": args.provider_api_key,
             "provider_timeout_seconds": args.provider_timeout_seconds,
@@ -1547,6 +1551,13 @@ def main(argv: list[str] | None = None) -> int:
                 planner_type=str(
                     merged.get("planner_type", "deterministic")
                 ),
+                planner_max_output_tokens=(
+                    merged["planner_max_output_tokens"]
+                    if merged.get("planner_max_output_tokens") is not None else 3072
+                ),
+                plugin_paths=((merged['plugin_paths'],) if isinstance(merged.get('plugin_paths'), str)
+                              else tuple(merged.get('plugin_paths') or ('extensions',))),
+                plugin_configs=merged.get('plugin_configs') or {},
                 provider_base_url=merged.get("provider_base_url"),
                 provider_api_key=merged.get("provider_api_key"),
                 provider_timeout_seconds=float(
@@ -1609,6 +1620,8 @@ def main(argv: list[str] | None = None) -> int:
                     else None
                 ),
                 memory_rag=memory_rag,
+                world_scope=WorldMemoryScope.from_config(merged.get("world_memory")),
+                memory_replication=merged.get("memory_replication"),
                 external_knowledge_rag=external_knowledge_rag,
                 deployment_config=(
                     dict(merged["deployment"])
@@ -1951,6 +1964,7 @@ def _handle_robot_profile(args: argparse.Namespace) -> int:
             extra_rules=profile.sensor_discovery.rules,
             timeout_seconds=profile.sensor_discovery.message_timeout_seconds,
             profile_fingerprint=profile.discovery_fingerprint,
+            topic_namespace=profile.sensor_discovery.topic_namespace,
         )
         report = discovery.discover()
 
@@ -1992,6 +2006,10 @@ def _handle_robot_profile(args: argparse.Namespace) -> int:
             return "\n".join(result).rstrip() + "\n"
 
         fingerprint_lines = _fingerprint_lines()
+        namespace_lines = (
+            [f'topic_namespace = "{_toml_escape(profile.sensor_discovery.topic_namespace)}"']
+            if profile.sensor_discovery.topic_namespace is not None else []
+        )
         header_lines: list[str] = [
             "# Suggested FireClaw sensor discovery rules.",
             "# Review before copying into the robot profile.",
@@ -2002,6 +2020,7 @@ def _handle_robot_profile(args: argparse.Namespace) -> int:
             "[robot.sensor_discovery]",
             "enabled = true",
             f"message_timeout_seconds = {profile.sensor_discovery.message_timeout_seconds:.1f}",
+            *namespace_lines,
             "",
         ])
         rule_lines: list[str] = []
@@ -2032,6 +2051,7 @@ def _handle_robot_profile(args: argparse.Namespace) -> int:
                     "[robot.sensor_discovery]",
                     "enabled = true",
                     f"message_timeout_seconds = {profile.sensor_discovery.message_timeout_seconds:.1f}",
+                    *namespace_lines,
                     "",
                     *rule_lines,
                 ])
@@ -2059,6 +2079,7 @@ def _handle_robot_profile(args: argparse.Namespace) -> int:
             extra_rules=profile.sensor_discovery.rules,
             timeout_seconds=profile.sensor_discovery.message_timeout_seconds,
             profile_fingerprint=profile.discovery_fingerprint,
+            topic_namespace=profile.sensor_discovery.topic_namespace,
         )
         report = discovery.discover()
         diff = build_discovery_diff(report, profile.sensor_discovery.rules)
@@ -2088,6 +2109,7 @@ def _handle_robot_profile(args: argparse.Namespace) -> int:
             extra_rules=profile.sensor_discovery.rules,
             timeout_seconds=profile.sensor_discovery.message_timeout_seconds,
             profile_fingerprint=profile.discovery_fingerprint,
+            topic_namespace=profile.sensor_discovery.topic_namespace,
         )
         report = discovery.discover()
         if report.runtime_fingerprint is None:
@@ -2110,6 +2132,7 @@ def _handle_robot_profile(args: argparse.Namespace) -> int:
             message_timeout_seconds=profile.sensor_discovery.message_timeout_seconds,
             confirmed_by=args.confirmed_by,
             confirmed_at=confirmed_at,
+            topic_namespace=profile.sensor_discovery.topic_namespace,
         )
         replacement_lines = block_text.splitlines()
         profile_path = Path(args.profile)
@@ -2422,6 +2445,7 @@ def _build_mission_runtime_paths(args: argparse.Namespace) -> MissionRuntimePath
         mission_memory=getattr(args, "memory_path", None),
         memory_index=getattr(args, "memory_index", None),
         embodied_runtime_mode=getattr(args, "embodied_runtime_mode", None),
+        world_scope=WorldMemoryScope.from_config(getattr(args, "world_memory", None)),
         task_registry=getattr(args, "task_registry", None),
         subagent_registry=getattr(args, "subagent_registry", None),
         session_lineage=getattr(args, "session_lineage", None),

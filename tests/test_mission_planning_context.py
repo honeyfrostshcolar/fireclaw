@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 
 from fireclaw_core.agent.robot_registry import (
@@ -21,6 +23,33 @@ from fireclaw_core.mission.planning_context import (
 from fireclaw_core.planner.llm_planner import (
     build_constrained_graph_proposal_tool,
 )
+from fireclaw_core.memory.context_sources import ContextSourceReader
+
+
+@pytest.mark.parametrize('source_aware', [False, True])
+def test_current_agent_tool_output_survives_dense_automatic_history(source_aware):
+    _, snapshot = _snapshot()
+    context = _context(snapshot,
+        conversation_history=[{'record_id': f'chat-{i}', 'text': 'h' * 1550} for i in range(12)],
+        historical_execution=[{'mission_id': f'old-{i}', 'summary': 'e' * 2200} for i in range(3)],
+        shared_world_entities=[{'record_id': 'old-entity', 'description': 's' * 2500}],
+        source_reader=ContextSourceReader(principal={'actor': 'operator', 'scope': 'test'})
+            if source_aware else None)
+    observation = MissionStateObservation(kind='agent_tool:assess_fixture', iteration=1,
+        authoritative=False, data={'status': 'executed', 'tool_name': 'assess_fixture',
+            'decision': {'policy_audit': 'p' * 4000},
+            'output': {'eligible': True, 'reason_code': 'ready_for_proposal', 'runtime': 'not_started'}})
+    assembly = MissionPlanningContextAssembler().assemble(mission_id='mission-1',
+        command='Prepare the shared operation at (2, 1)', state_snapshot=snapshot,
+        planner_context=context, iteration=2, observations=[observation])
+    envelope = assembly.envelope
+    feedback = envelope.advisory['agent_tool_observations']
+    assert feedback and feedback[0].get('data', {}).get('output', {}).get('eligible') is True
+    assert not feedback[0]['authoritative']
+    assert envelope.authoritative['observations'] == []
+    assert envelope.manifest.used_dynamic_chars <= envelope.manifest.max_dynamic_chars == 32000
+    assert any(section.omitted_count or section.included_chars < 2400
+        for section in envelope.manifest.sections if section.name == 'shared_world_entities')
 
 
 def _registry() -> RobotRegistry:
@@ -142,6 +171,45 @@ def test_assembler_preserves_critical_context_and_provenance() -> None:
     assert sections["external_knowledge"].trust == (
         "untrusted_advisory"
     )
+
+
+@pytest.mark.parametrize("model_context", [
+    {"omitted_advisory_items": 2},
+    {"omitted_advisory_items": 2, "omitted_refs": [{"ref": "page-1"}, {"ref": "page-2"}]},
+])
+def test_prompt_policy_reports_model_budget_omissions_once(model_context):
+    _, snapshot = _snapshot()
+    envelope = MissionPlanningContextAssembler().assemble(
+        mission_id="mission-1", command="总结历史", state_snapshot=snapshot,
+        planner_context=_context(snapshot), iteration=1,
+    ).envelope
+    envelope = replace(envelope, manifest=replace(envelope.manifest, model_context=model_context))
+    assert envelope.to_prompt_dict()["context_policy"]["omitted_advisory_items"] == 2
+
+
+def test_explicit_history_retrieval_wins_over_automatic_chat_under_budget():
+    _, snapshot = _snapshot()
+    observation = MissionStateObservation(
+        kind="task_history", iteration=1, authoritative=False, subject_id="mission-old",
+        data={"mission_id": "mission-old", "records": [{"record_id": "visual-1", "image": {"sha256": "a" * 64}}]},
+    )
+    base = MissionPlanningContextAssembler().assemble(
+        mission_id="mission-1", command="刚才相机看到了什么", state_snapshot=snapshot,
+        planner_context=_context(snapshot), iteration=2, observations=[observation],
+    )
+    assembler = MissionPlanningContextAssembler(MissionPlanningContextBudget(
+        max_dynamic_chars=base.envelope.manifest.used_dynamic_chars,
+    ))
+    result = assembler.assemble(
+        mission_id="mission-1", command="刚才相机看到了什么", state_snapshot=snapshot,
+        planner_context=_context(snapshot, conversation_history=[{"message": "old conversation " * 200}],
+                                 historical_execution=[{"message": "automatic history " * 200}]),
+        iteration=2, observations=[observation],
+    )
+    evidence = result.envelope.advisory["agent_tool_observations"]
+    assert evidence[0]["data"]["records"][0]["record_id"] == "visual-1"
+    assert not result.envelope.advisory["conversation_history"]
+    assert not result.envelope.authoritative["observations"]
 
 
 def test_assembler_prioritizes_advisory_sections_under_budget() -> None:
@@ -377,3 +445,22 @@ def test_runtime_blocks_before_policy_when_critical_context_exceeds_budget(
     assert attempt.outcome == "rejected"
     assert attempt.context_id is None
     assert attempt.context_manifest is None
+
+
+def test_conversation_budget_reports_omissions_without_promoting_old_state():
+    _, snapshot = _snapshot()
+    context = _context(snapshot, conversation_history=[
+        {"record_id": "too-large", "content": {"role": "assistant", "content": "x" * 12000}},
+        {"record_id": "recent", "content": {"role": "user", "content": "总结上一任务"}},
+    ], historical_execution=[{"record_id": "old-outcome", "mission_id": "mission-old", "status": "failed"}])
+    assembly = MissionPlanningContextAssembler().assemble(
+        mission_id="mission-1", command="为什么失败？", state_snapshot=snapshot,
+        planner_context=context, iteration=1,
+    )
+    sections = {section.name: section for section in assembly.envelope.manifest.sections}
+    assert sections["conversation_history"].omitted_count == 1
+    assert dict(sections["conversation_history"].omission_reasons) == {"item_too_large": 1}
+    assert assembly.envelope.authoritative["operator_command"] == "为什么失败？"
+    assert "historical_execution" not in assembly.envelope.authoritative
+    assert assembly.envelope.advisory["historical_execution"][0]["status"] == "failed"
+    assert assembly.envelope.manifest.safety_critical_context_preserved is True

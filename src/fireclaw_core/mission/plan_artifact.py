@@ -12,10 +12,14 @@ from pathlib import Path
 import re
 import secrets
 import threading
-from typing import Any, Callable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
 from uuid import uuid4
 
 from fireclaw_core.mission.mission_planner import MissionPlan, MissionSubtask
+from fireclaw_core.execution.skill_plugin import validate_object_schema
+
+if TYPE_CHECKING:
+    from fireclaw_core.mission.completion_contract import TaskTypeRegistry
 
 
 PLAN_ARTIFACT_SCHEMA_VERSION = 1
@@ -767,7 +771,31 @@ def mission_plan_from_dict(raw: Mapping[str, Any]) -> MissionPlan:
     return plan
 
 
-def validate_plan_2d(plan: MissionPlan) -> list[str]:
+def _plan_validation_pose(
+    subtask: MissionSubtask,
+    task_type_registry: TaskTypeRegistry | None,
+) -> tuple[Mapping[str, Any] | None, bool]:
+    """Read a physical pose using only trusted task-type declarations.
+
+    A shared reference is an input to the operation, not every participant's
+    final axle pose. Keep it in parameters and out of pose completion evidence.
+    """
+    target = subtask.target
+    definition = task_type_registry.get(subtask.task_type) if task_type_registry else None
+    reference = definition.reference_pose_parameter if definition else None
+    if reference:
+        parameters = target.get('parameters', {}) if isinstance(target, Mapping) else {}
+        pose = parameters.get(reference) if isinstance(parameters, Mapping) else None
+        return (pose if isinstance(pose, Mapping) else None), True
+    pose = target.get('pose') if isinstance(target, Mapping) else None
+    return (pose if isinstance(pose, Mapping) else None), False
+
+
+def validate_plan_2d(
+    plan: MissionPlan,
+    *,
+    task_type_registry: TaskTypeRegistry | None = None,
+) -> list[str]:
     """Validate the current product boundary: one flat ``map`` frame only."""
 
     errors: list[str] = []
@@ -778,13 +806,21 @@ def validate_plan_2d(plan: MissionPlan) -> list[str]:
                 f"Subtask {label} uses a floor target; only 2D map poses are supported."
             )
         target = subtask.target
-        pose = target.get("pose") if isinstance(target, Mapping) else None
+        definition = task_type_registry.get(subtask.task_type) if task_type_registry else None
+        if definition is not None and definition.parameters_schema is not None:
+            parameters = target.get('parameters', {}) if isinstance(target, Mapping) else {}
+            errors.extend(validate_object_schema(
+                definition.parameters_schema, parameters, path=f'Subtask {label} target.parameters',
+            ))
+        pose, shared_reference = _plan_validation_pose(subtask, task_type_registry)
         if not isinstance(target, Mapping) or target.get("frame_id") != "map":
             errors.append(f"Subtask {label} target frame must be 'map'.")
             continue
         if not isinstance(pose, Mapping):
             errors.append(f"Subtask {label} target must contain a 2D pose.")
             continue
+        if shared_reference and pose.get('frame_id') != 'map':
+            errors.append(f"Subtask {label} reference pose frame must be 'map'.")
         for axis in ("x", "y"):
             value = pose.get(axis)
             if (
@@ -800,6 +836,8 @@ def validate_plan_2d(plan: MissionPlan) -> list[str]:
             or not math.isfinite(float(yaw))
         ):
             errors.append(f"Subtask {label} pose.yaw must be finite when provided.")
+    if task_type_registry is not None:
+        errors.extend(task_type_registry.validate_plan(plan.to_dict()))
     return list(dict.fromkeys(errors))
 
 
@@ -938,6 +976,8 @@ def bind_relative_target_yaws(
 def validate_plan_target_binding(
     plan: MissionPlan,
     state_snapshot: Any | None = None,
+    *,
+    task_type_registry: TaskTypeRegistry | None = None,
 ) -> list[str]:
     """Reject map poses that were not explicitly grounded by the operator or live evidence.
 
@@ -969,7 +1009,7 @@ def validate_plan_target_binding(
     for index, subtask in enumerate(plan.subtasks, start=1):
         label = subtask.node_id or f"task-{index}"
         target = subtask.target
-        pose = target.get("pose") if isinstance(target, Mapping) else None
+        pose, shared_reference = _plan_validation_pose(subtask, task_type_registry)
         if not isinstance(pose, Mapping):
             continue
         x = pose.get("x")
@@ -983,7 +1023,7 @@ def validate_plan_target_binding(
             (
                 point_index
                 for point_index, (command_x, command_y) in enumerate(
-                    unmatched_points
+                    command_points if shared_reference else unmatched_points
                 )
                 if _same_bound_number(float(x), command_x)
                 and _same_bound_number(float(y), command_y)
@@ -991,7 +1031,8 @@ def validate_plan_target_binding(
             None,
         )
         if matching_point is not None:
-            unmatched_points.pop(matching_point)
+            if not shared_reference:
+                unmatched_points.pop(matching_point)
         elif has_relative_keyword:
             grounded_evidence_pose = next(
                 (
@@ -1013,6 +1054,12 @@ def validate_plan_target_binding(
                 "is not bound to an explicit coordinate in the operator command."
             )
 
+        if command_yaws and "yaw" not in pose:
+            errors.append(
+                f"Subtask {label} must include pose.yaw because the operator "
+                "explicitly specified a heading; preserve the requested yaw, including 0."
+            )
+            continue
         if not _finite_number(yaw):
             continue
         numeric_yaw = float(yaw)

@@ -7,7 +7,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
+import sys
 from typing import Any
 
 _HISTORY_LENGTH = 500
@@ -26,6 +29,7 @@ class ConsoleInput:
 
     def __init__(self, history_path: str | Path | None = None) -> None:
         self._readline = _load_readline()
+        self._prompt_session: Any | None = None
         self.history_path = (
             Path(history_path) if history_path is not None else None
         )
@@ -46,9 +50,43 @@ class ConsoleInput:
             self._readline.add_history(text)
 
     def prompt(self, text: str) -> str:
-        raw = input(text)
+        if self._prompt_session is not None:
+            from prompt_toolkit.formatted_text import ANSI
+
+            raw = self._prompt_session.prompt(ANSI(text))
+        else:
+            raw = input(text)
         self.add(raw)
         return raw
+
+    @contextmanager
+    def background_output(self) -> Iterator[None]:
+        """Keep typed text/cursor intact while a Mission report prints above it.
+
+        Other consoles keep their readline input. Pipes/tests keep plain input;
+        only a live Mission terminal needs an asynchronous redraw-capable editor.
+        """
+        if not (sys.stdin.isatty() and sys.stdout.isatty()):
+            yield
+            return
+
+        from prompt_toolkit import PromptSession
+        from prompt_toolkit.history import InMemoryHistory
+        from prompt_toolkit.patch_stdout import patch_stdout
+
+        history = InMemoryHistory()
+        if self._readline is not None:
+            for index in range(1, self._readline.get_current_history_length() + 1):
+                item = self._readline.get_history_item(index)
+                if item:
+                    history.append_string(item)
+        session = PromptSession(history=history)
+        self._prompt_session = session
+        try:
+            with patch_stdout(raw=True):
+                yield
+        finally:
+            self._prompt_session = None
 
     def save(self) -> None:
         if self._readline is None or self.history_path is None:
