@@ -14,6 +14,7 @@ from fireclaw_core.provider.provider import (
     ProviderAPIError,
     ProviderAuthError,
     ProviderError,
+    ProviderResponseError,
     ProviderTimeoutError,
     TokenUsage,
     ToolCall,
@@ -84,6 +85,7 @@ def _make_provider(
     raw_body: bytes | None = None,
     error: Exception | None = None,
     thinking: bool | None = None,
+    parallel_tool_calls: bool | None = None,
     trust_env: bool = False,
     max_response_bytes: int = 4 * 1024 * 1024,
 ) -> tuple[OpenAICompatProvider, list[httpx.Request]]:
@@ -108,6 +110,7 @@ def _make_provider(
         base_url="http://localhost:8080",
         api_key="sk-test",
         thinking=thinking,
+        parallel_tool_calls=parallel_tool_calls,
         trust_env=trust_env,
         max_response_bytes=max_response_bytes,
         transport=httpx.MockTransport(_handler),
@@ -193,6 +196,35 @@ def test_openai_compat_provider_sends_tools():
     assert body["tools"] == tools
 
 
+@pytest.mark.parametrize("parallel_tool_calls", [False, True, None])
+def test_provider_parallel_tool_control_reaches_http_body(parallel_tool_calls):
+    provider, requests = _make_provider(
+        json_body=_sample_openai_response(), parallel_tool_calls=parallel_tool_calls,
+    )
+    provider.chat_completion(
+        messages=[{"role": "user", "content": "plan"}], model="test-model",
+        tools=[{"type": "function", "function": {"name": "inspect"}}],
+    )
+    body = json.loads(requests[0].content)
+    if parallel_tool_calls is None:
+        assert "parallel_tool_calls" not in body
+    else:
+        assert body["parallel_tool_calls"] is parallel_tool_calls
+
+
+def test_provider_omits_parallel_control_without_tools():
+    provider, requests = _make_provider(
+        json_body=_sample_openai_response(), parallel_tool_calls=False,
+    )
+    provider.chat_completion(messages=[], model="test-model", tools=[])
+    assert "parallel_tool_calls" not in json.loads(requests[0].content)
+
+
+def test_provider_rejects_invalid_parallel_control():
+    with pytest.raises(ValueError, match="parallel_tool_calls"):
+        _make_provider(parallel_tool_calls="false")
+
+
 def test_openai_compat_provider_forwards_optional_seed():
     provider, requests = _make_provider(
         json_body=_sample_openai_response()
@@ -239,6 +271,66 @@ def test_openai_compat_provider_omits_unspecified_thinking():
 
     body = json.loads(requests[0].content.decode("utf-8"))
     assert "thinking" not in body
+
+
+@pytest.mark.parametrize("base_url,name", [
+    ("https://openrouter.ai/api/v1",None),
+    ("http://127.0.0.1:12345/r1","openrouter"),
+])
+@pytest.mark.parametrize("thinking", [False,True,None])
+def test_openrouter_reasoning_control_survives_named_proxy_without_changing_budget(base_url,name,thinking):
+    captured=[]
+    def handler(request):
+        captured.append(json.loads(request.content))
+        return httpx.Response(200,json=_sample_openai_response())
+    provider=OpenAICompatProvider(base_url=base_url,api_key="fixture",thinking=thinking,
+        provider_name=name,transport=httpx.MockTransport(handler))
+    provider.chat_completion(messages=[{"role":"user","content":"describe"}],model="fixed",max_tokens=4096)
+    assert "thinking" not in captured[0]
+    if thinking is None:
+        assert "reasoning" not in captured[0]
+    else:
+        assert captured[0]["reasoning"]=={"enabled":thinking}
+    assert captured[0]["max_tokens"]==4096
+
+
+def test_native_json_output_is_explicit_and_keeps_the_existing_budget():
+    provider,requests=_make_provider(json_body=_sample_openai_response())
+    provider.chat_completion(messages=[{"role":"user","content":"describe"}],model="fixed",json_output=True,max_tokens=4096)
+    body=json.loads(requests[0].content)
+    assert body["response_format"]=={"type":"json_object"} and body["max_tokens"]==4096
+    provider,requests=_make_provider(json_body=_sample_openai_response())
+    provider.chat_completion(messages=[],model="fixed")
+    assert "response_format" not in json.loads(requests[0].content)
+
+
+def test_native_json_output_rejects_non_boolean_settings():
+    provider,requests=_make_provider(json_body=_sample_openai_response())
+    with pytest.raises(ValueError,match="json_output"):
+        provider.chat_completion(messages=[],model="fixed",json_output="yes")
+    assert not requests
+
+
+@pytest.mark.parametrize("choice", ["auto", "none", "required"])
+def test_provider_preserves_explicit_native_tool_choice(choice):
+    provider, requests = _make_provider(json_body=_sample_openai_response())
+    provider.chat_completion(messages=[{"role": "user", "content": "plan"}], model="test-model",
+                             tools=[{"type": "function", "function": {"name": "propose", "parameters": {"type": "object"}}}],
+                             tool_choice=choice)
+    assert json.loads(requests[0].content)["tool_choice"] == choice
+
+
+def test_required_tool_choice_without_tools_is_rejected_before_request():
+    provider, requests = _make_provider(json_body=_sample_openai_response())
+    with pytest.raises(ValueError, match="non-empty tools"):
+        provider.chat_completion(messages=[], model="test-model", tools=[], tool_choice="required")
+    assert requests == []
+
+
+def test_unspecified_tool_choice_preserves_legacy_request_shape():
+    provider, requests = _make_provider(json_body=_sample_openai_response())
+    provider.chat_completion(messages=[], model="test-model", tools=[])
+    assert "tool_choice" not in json.loads(requests[0].content)
 
 
 def test_openai_compat_provider_rejects_invalid_thinking_value():
@@ -320,6 +412,51 @@ def test_openai_compat_provider_raises_on_invalid_json_response():
             messages=[{"role": "user", "content": "Hi"}],
             model="gpt-4",
         )
+
+
+@pytest.mark.parametrize("finish,native,arguments", [
+    ("tool_calls", "length", '{"message":"unfinished'),
+    ("tool_calls", "length", '{"message":"syntactically complete"}'),
+    ("length", None, '{"message":"unfinished'),
+])
+def test_provider_rejects_length_truncation_without_leaking_body(finish, native, arguments):
+    body = _sample_openai_response(tool_calls=[{
+        "id": "answer", "function": {"name": "answer_operator", "arguments": arguments},
+    }])
+    body["choices"][0].update(finish_reason=finish, native_finish_reason=native)
+    body["choices"][0]["message"]["reasoning"] = "private-provider-reasoning-sentinel"
+    # OpenRouter's legal leading whitespace is not the parsing problem.
+    provider, requests = _make_provider(raw_body=(" \n\n" + json.dumps(body)).encode())
+    with pytest.raises(ProviderResponseError) as caught:
+        provider.chat_completion(messages=[{"role": "user", "content": "summarize"}], model="test-model")
+    assert caught.value.code == "provider_response_truncated" and caught.value.status_code == 200
+    assert caught.value.diagnostics["finish_reason"] == finish
+    assert "private-provider-reasoning-sentinel" not in str(caught.value)
+    assert "unfinished" not in str(caught.value) and "syntactically complete" not in str(caught.value)
+    assert len(requests) == 1
+
+
+@pytest.mark.parametrize("arguments", ['{"message":"private-argument-sentinel', '[]'])
+def test_provider_distinguishes_bad_tool_arguments_from_outer_json(arguments):
+    body = _sample_openai_response(tool_calls=[{
+        "id": "bad", "function": {"name": "answer_operator", "arguments": arguments},
+    }])
+    body["choices"][0]["message"]["reasoning"] = "private-reasoning-sentinel"
+    provider, _ = _make_provider(json_body=body)
+    with pytest.raises(ProviderResponseError) as caught:
+        provider.chat_completion(messages=[], model="test-model")
+    assert caught.value.code == "malformed_tool_arguments"
+    assert "private-argument-sentinel" not in str(caught.value)
+    assert "private-reasoning-sentinel" not in str(caught.value)
+
+
+def test_provider_invalid_response_never_echoes_raw_body():
+    for raw in (b'{"reasoning":"private-json-sentinel"', b'{"reasoning":"private-json-sentinel"}'):
+        provider, _ = _make_provider(raw_body=raw)
+        with pytest.raises(ProviderResponseError) as caught:
+            provider.chat_completion(messages=[], model="test-model")
+        assert caught.value.code == "provider_response_invalid"
+        assert "private-json-sentinel" not in str(caught.value)
 
 
 def test_openai_compat_provider_raises_on_connection_error():

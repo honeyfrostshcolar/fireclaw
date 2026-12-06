@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from fireclaw_core.planner.planner_builder import build_planner
+from fireclaw_core.planner.planner_builder import build_planner, build_provider_runtime
 from fireclaw_core.policy.deployment import DeploymentProfile, SandboxProfile
 
 _TEST_IMAGE_ID = "sha256:" + ("a" * 64)
@@ -31,6 +31,15 @@ def test_build_planner_llm_with_params():
         model="gpt-4o",
     )
     assert planner is not None
+    assert planner._provider_runtime._provider.parallel_tool_calls is False
+
+
+def test_robot_provider_factory_disables_parallel_tool_calls():
+    runtime = build_provider_runtime(
+        provider_base_url="https://api.example.com/v1",
+        provider_api_key="test-key", model="test-model",
+    )
+    assert runtime._provider.parallel_tool_calls is False
 
 
 def test_build_planner_passes_explicit_provider_timeout():

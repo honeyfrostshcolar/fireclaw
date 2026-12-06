@@ -55,6 +55,12 @@ def _make_provider(response: ChatCompletion | None = None, side_effect: Exceptio
 
 
 class TestSimpleProviderRuntime:
+    def test_native_tool_choice_reaches_provider(self):
+        provider = _make_provider(response=_make_completion())
+        runtime = SimpleProviderRuntime(provider, "test-model")
+        runtime.chat_completion(messages=[], tools=[], tool_choice="required")
+        assert provider.chat_completion.call_args.kwargs["tool_choice"] == "required"
+
     def test_chat_completion_delegates_to_provider(self):
         completion = _make_completion()
         provider = _make_provider(response=completion)
@@ -134,6 +140,15 @@ class TestSimpleProviderRuntime:
 
 
 class TestFallbackProviderRuntime:
+    def test_native_tool_requirement_is_preserved_for_every_fallback(self):
+        first = _make_provider(side_effect=ProviderTimeoutError("timeout"))
+        second = _make_provider(response=_make_completion("backup"))
+        runtime = FallbackProviderRuntime(provider_registry={"first": first, "second": second},
+            candidates=[ModelCandidate("first", "initial"), ModelCandidate("second", "backup")])
+        runtime.chat_completion(messages=[], tools=[], tool_choice="required")
+        assert first.chat_completion.call_args.kwargs["tool_choice"] == "required"
+        assert second.chat_completion.call_args.kwargs["tool_choice"] == "required"
+
     def test_first_candidate_succeeds(self):
         completion = _make_completion("gpt-4")
         p1 = _make_provider(response=completion)

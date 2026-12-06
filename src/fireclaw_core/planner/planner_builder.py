@@ -27,6 +27,9 @@ def build_planner(
     llm_trace_path: str | None = None,
     model_catalog_path: str | None = None,
     deployment_profile: DeploymentProfile | None = None,
+    max_output_tokens: int = 3072,
+    plugin_paths: tuple[str, ...] | None = None,
+    plugin_configs: dict[str, dict[str, Any]] | None = None,
 ) -> Any:
     if planner_type == "llm":
         if not provider_base_url:
@@ -40,6 +43,9 @@ def build_planner(
             api_key=provider_api_key,
             timeout=provider_timeout_seconds,
             thinking=provider_thinking,
+            # FireClaw decisions select one operation; do not rely on prose
+            # alone while the provider defaults to parallel Tool calls.
+            parallel_tool_calls=False,
         )
         catalog = (
             ModelCatalog(model_catalog_path)
@@ -54,20 +60,17 @@ def build_planner(
         trace_store = LLMTraceStore(llm_trace_path) if llm_trace_path else None
         plugin_host = FireClawPluginHost()
         agent_tool_runtime = None
-        if (
-            deployment_profile is not None
-            and deployment_profile.sandbox.enabled
-        ):
+        if deployment_profile is not None:
+            services = {}
+            if deployment_profile.sandbox.enabled:
+                services['fireclaw.agent-tools.computer.sandbox'] = ComputerSandbox(deployment_profile.sandbox)
             load_fireclaw_extensions(
                 plugin_host,
-                ("extensions",),
+                plugin_paths or ("extensions",),
                 mode=deployment_profile.mode,
                 role=deployment_profile.role,
-                services={
-                    "fireclaw.agent-tools.computer.sandbox": ComputerSandbox(
-                        deployment_profile.sandbox
-                    )
-                },
+                plugin_configs=plugin_configs,
+                services=services,
             )
             agent_tool_runtime = AgentToolRuntime(
                 plugin_host=plugin_host,
@@ -78,6 +81,7 @@ def build_planner(
             trace_store=trace_store,
             plugin_host=plugin_host,
             agent_tool_runtime=agent_tool_runtime,
+            max_output_tokens=max_output_tokens,
         )
     return MissionPlanner()
 
@@ -102,6 +106,7 @@ def build_provider_runtime(
         api_key=provider_api_key,
         timeout=provider_timeout_seconds,
         thinking=provider_thinking,
+        parallel_tool_calls=False,
     )
     catalog = (
         ModelCatalog(model_catalog_path)
