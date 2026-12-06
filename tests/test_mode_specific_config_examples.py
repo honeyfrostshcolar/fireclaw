@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from fireclaw_core.gateway.config import load_config
+from fireclaw_core.memory.world_scope import WorldMemoryScope
 from fireclaw_core.infra import tomllib_compat as tomllib
 
 
@@ -28,8 +29,13 @@ def test_simulation_template_is_explicit_and_live_gazebo_only() -> None:
     assert raw["robot_gateway"]["embodied_runtime_mode"] == "simulation"
     assert "gazebo_turtlebot3" in raw["robot_gateway"]["embodied_memory_path"]
     assert config["robot_gateway_embodied_runtime_mode"] == "simulation"
+    assert "enabled" not in raw["world_memory"]
+    assert WorldMemoryScope.from_config(config["world_memory"]) is not None
     assert "emergency_stop" in raw["robot"]["capabilities"]
     assert "emergency_stop" not in raw["robot"]["llm_exposed_skills"]
+    assert config["memory_replication"] == raw["memory_replication"]
+    assert raw["memory_replication"]["auto_create_local_keys"] is True
+    assert {peer["peer_id"] for peer in raw["memory_replication"]["peers"]} == {"mission-gateway", "gazebo_turtlebot3"}
     assert raw["plugins"]["config"]["fireclaw.navigation.move-base"][
         "navigate_timeout_seconds"
     ] == 360
@@ -48,6 +54,8 @@ def test_real_template_is_distinct_and_fails_closed() -> None:
     assert "fireclaw.safety.ros1-hardware" in raw["plugins"]["selected"]
     assert "api_key" not in raw["provider"]
     assert config["robot_gateway_embodied_runtime_mode"] == "real"
+    # Do not enable shared memory with placeholder site/map identity.
+    assert "world_memory" not in raw
 
 
 def test_private_mode_specific_configs_are_ignored() -> None:

@@ -1,0 +1,15 @@
+{
+  "default_model": "openrouter/free",
+  "models": [
+    {
+      "id": "openrouter/free",
+      "name": "OpenRouter Free Models Router",
+      "provider": "openrouter",
+      "context_window": 200000,
+      "max_tokens": 8192,
+      "supports_tools": true,
+      "cost_input": 0.0,
+      "cost_output": 0.0
+    }
+  ]
+}

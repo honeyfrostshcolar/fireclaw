@@ -1,0 +1,16 @@
+{
+  "default_model": "particle-ai/particle-1:free",
+  "models": [
+    {
+      "id": "particle-ai/particle-1:free",
+      "name": "Particle AI: Particle-1 (free)",
+      "provider": "openrouter",
+      "context_window": 1048576,
+      "max_tokens": 8192,
+      "supports_tools": true,
+      "input_modalities": ["text", "image"],
+      "cost_input": 0.0,
+      "cost_output": 0.0
+    }
+  ]
+}

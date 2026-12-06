@@ -187,6 +187,7 @@ docs/                       架构、部署、评测与安全文档
 - [导航 Tool 调用链](docs/architecture/navigation-tool-flow.zh-CN.md)
 - [ROS1 部署](docs/deployment/ros1-deployment-guide.md)
 - [Gazebo 调试](docs/deployment/ros1-gazebo-debugging-guide.md)
+- [Gazebo 双机器人规划与并行执行](docs/deployment/two-robot-gazebo.zh-CN.md)
 - [具身评测协议](docs/evaluation/embodied-evaluation.md)
 - [安全审计](docs/architecture/security-audit.md)
 
