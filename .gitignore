@@ -21,7 +21,7 @@ openclaw/
 emem-main/
 
 # Agent/session working notes are useful locally but are not release sources.
-memory/
+/memory/
 docs/superpowers/
 
 # Runtime logs and generated local traces.
@@ -49,6 +49,7 @@ robots/**/ros_ws/src/CMakeLists.txt
 # Private FireClaw configs (may contain secrets). Mode-specific names are
 # deliberate: never reuse a simulation config for a real robot.
 /fireclaw.sim.toml
+/fireclaw.sim.robot2.toml
 /fireclaw.real.toml
 # Legacy local name; retained only so an old credential-bearing file cannot be
 # committed accidentally. New commands and docs must not use it.
@@ -65,6 +66,12 @@ data/robots/**/embodied-memory-index.sqlite3
 data/robots/**/embodied-memory-index.sqlite3-*
 data/robots/**/memory-runtime.sqlite3
 data/robots/**/memory-runtime.sqlite3-*
+# Newer runtime indexes and captured camera evidence (also local site data).
+data/mission/*.sqlite3
+data/mission/*.sqlite3-*
+data/robots/**/*.sqlite3
+data/robots/**/*.sqlite3-*
+data/robots/**/vision-evidence/
 
 # Release artifacts, packages and superpowers scratch
 .superpowers/
