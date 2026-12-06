@@ -894,18 +894,15 @@ class Ros1MoveBaseBackend:
             "stationary_samples": 0,
         }
         try:
-            if not client.wait_for_server(
-                timeout=rospy.Duration(self.timeout_seconds)
-            ):
-                return _runtime_stop_evidence(
-                    provider_id=self.provider_id,
-                    robot_id=robot_id,
-                    status="unknown",
-                    details={
-                        **details,
-                        "error_code": "move_base_unavailable",
-                    },
-                )
+            absent, graph = _navigation_absence_evidence(self, rospy)
+            details.update(graph)
+            server_available = bool(graph.get("action_server_nodes"))
+            if not server_available:
+                if not absent:
+                    return _runtime_stop_evidence(provider_id=self.provider_id,
+                        robot_id=robot_id, status="unknown",
+                        details={**details, "error_code": "move_base_unavailable"})
+                details["runtime_presence"] = "absent"
 
             twist_type = import_module("geometry_msgs.msg").Twist
             odometry_type = import_module("nav_msgs.msg").Odometry
@@ -925,6 +922,8 @@ class Ros1MoveBaseBackend:
                 "angular_speed": None,
                 "status_wall_time": None,
                 "active_goal_count": None,
+                "odom_stamp": None,
+                "odom_child_frame": None,
             }
 
             def on_odom(message: Any) -> None:
@@ -933,16 +932,16 @@ class Ros1MoveBaseBackend:
                 with observation_lock:
                     observation["odom_sequence"] += 1
                     observation["odom_wall_time"] = monotonic()
-                    observation["linear_speed"] = max(
-                        abs(float(linear.x)),
-                        abs(float(linear.y)),
-                        abs(float(linear.z)),
-                    )
-                    observation["angular_speed"] = max(
-                        abs(float(angular.x)),
-                        abs(float(angular.y)),
-                        abs(float(angular.z)),
-                    )
+                    speeds = tuple(float(value) for value in (
+                        linear.x, linear.y, linear.z, angular.x, angular.y, angular.z))
+                    valid = all(isfinite(value) for value in speeds)
+                    observation["linear_speed"] = max(abs(value) for value in speeds[:3]) if valid else None
+                    observation["angular_speed"] = max(abs(value) for value in speeds[3:]) if valid else None
+                    try:
+                        observation["odom_stamp"] = message.header.stamp.to_sec()
+                        observation["odom_child_frame"] = message.child_frame_id.lstrip("/")
+                    except AttributeError:
+                        observation["odom_stamp"] = None
 
             def on_status(message: Any) -> None:
                 active_count = sum(
@@ -965,9 +964,10 @@ class Ros1MoveBaseBackend:
                 status_array_type,
                 on_status,
                 queue_size=10,
-            )
+            ) if server_available else None
             try:
-                client.cancel_all_goals()
+                if server_available:
+                    client.cancel_all_goals()
                 details["stop_reasserted"] = True
                 deadline = monotonic() + max(
                     0.1,
@@ -976,16 +976,34 @@ class Ros1MoveBaseBackend:
                 stationary_since: float | None = None
                 stationary_samples = 0
                 last_odom_sequence = 0
+                last_odom_stamp = None
+                graph_checked_at = None
                 saw_motion = False
                 while monotonic() < deadline:
                     publisher.publish(twist_type())
                     now = monotonic()
                     with observation_lock:
                         current = dict(observation)
+                    if not server_available:
+                        if graph_checked_at is None or now - graph_checked_at >= .15:
+                            absent, graph = _navigation_absence_evidence(self, rospy)
+                            details.update(graph)
+                            if not absent:
+                                return _runtime_stop_evidence(provider_id=self.provider_id,
+                                    robot_id=robot_id, status="unknown",
+                                    details={**details, "error_code": "navigation_runtime_changed"})
+                            graph_checked_at = now
+                        current["status_wall_time"] = graph_checked_at
+                        current["active_goal_count"] = 0
                     odom_fresh = (
                         isinstance(current["odom_wall_time"], (int, float))
                         and now - float(current["odom_wall_time"]) <= 0.5
                     )
+                    stamp = current["odom_stamp"]
+                    odom_fresh = (odom_fresh and isinstance(stamp, (int, float))
+                        and isfinite(stamp) and stamp > 0
+                        and -.1 <= rospy.get_time() - stamp <= .5
+                        and current["odom_child_frame"] == self.pose_base_frame.lstrip("/"))
                     status_fresh = (
                         isinstance(current["status_wall_time"], (int, float))
                         and now - float(current["status_wall_time"]) <= 0.5
@@ -1005,8 +1023,10 @@ class Ros1MoveBaseBackend:
                         is_stationary
                         and int(current["odom_sequence"])
                         > last_odom_sequence
+                        and (last_odom_stamp is None or current["odom_stamp"] > last_odom_stamp)
                     ):
                         last_odom_sequence = int(current["odom_sequence"])
+                        last_odom_stamp = current["odom_stamp"]
                         stationary_samples += 1
                         stationary_since = (
                             now if stationary_since is None else stationary_since
@@ -1044,6 +1064,17 @@ class Ros1MoveBaseBackend:
                         saw_motion = True
                         stationary_since = None
                         stationary_samples = 0
+                    elif (
+                        not is_stationary or (
+                            int(current["odom_sequence"]) > last_odom_sequence
+                            and last_odom_stamp is not None
+                            and current["odom_stamp"] <= last_odom_stamp
+                        )
+                    ):
+                        stationary_since = None
+                        stationary_samples = 0
+                        last_odom_sequence = int(current["odom_sequence"])
+                        last_odom_stamp = None
                     sleep(min(0.05, max(0.0, deadline - monotonic())))
 
                 with observation_lock:
@@ -1069,7 +1100,8 @@ class Ros1MoveBaseBackend:
                 )
             finally:
                 odom_subscription.unregister()
-                status_subscription.unregister()
+                if status_subscription is not None:
+                    status_subscription.unregister()
                 publisher.unregister()
         except Exception as exc:
             return _runtime_stop_evidence(
@@ -1097,6 +1129,26 @@ _ACTION_STATE_NAMES = {
     9: "lost",
 }
 _ACTION_STOP_CONFIRMED_STATES = frozenset({2, 3, 4, 5, 8})
+def _navigation_absence_evidence(backend: Ros1MoveBaseBackend, rospy: Any) -> tuple[bool, dict[str, Any]]:
+    """Prove absence from the ROS graph, never from an action timeout alone."""
+    try:
+        code, _, state = rospy.get_master().getSystemState()
+        if code != 1:
+            raise ValueError("ROS master state unavailable")
+        publishers, subscribers = dict(state[0]), dict(state[1])
+        action = backend.action_name.rstrip("/")
+        action_nodes = set(subscribers.get(action + "/goal", ()))
+        for suffix in ("/status", "/feedback", "/result"):
+            action_nodes.update(publishers.get(action + suffix, ()))
+        foreign = set(publishers.get(backend.stop_evidence_cmd_vel_topic, ())) - {rospy.get_name()}
+        return not action_nodes and not foreign, {
+            "action_server_nodes": sorted(action_nodes),
+            "other_command_publishers": sorted(foreign),
+        }
+    except Exception as exc:
+        return False, {"graph_error": type(exc).__name__}
+
+
 _ACTION_ACTIVE_STATES = frozenset({0, 1, 6, 7})
 _ACTION_FAILURE_CODES = {
     4: "move_base_aborted",

@@ -22,7 +22,7 @@ topic_pattern = "/camera/image_raw"
 message_type = "sensor_msgs/Image"
 sensor = "rgb_camera"
 confidence = 0.9
-confirmed = false
+confirmed = false  # Camera is usable only after a live Image message, not just topic discovery.
 
 [[robot.sensor_discovery.rules]]
 topic_pattern = "/scan"
