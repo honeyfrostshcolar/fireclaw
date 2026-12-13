@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from threading import RLock
+from typing import TYPE_CHECKING, Any, Callable, Sequence
 
 from fireclaw_core.agent.robot_registry import RobotRegistry
 from fireclaw_core.mission.execution_event import (
@@ -23,6 +24,9 @@ from fireclaw_core.mission.mission_state import (
     MissionStateSnapshotValidator,
 )
 from fireclaw_core.mission.task_graph import MissionTaskGraph
+
+if TYPE_CHECKING:
+    from fireclaw_core.mission.mission_planner import MissionPlan
 
 
 @dataclass(frozen=True)
@@ -174,6 +178,8 @@ class MissionPlanRevisionCoordinator:
         planner_context: MissionPlannerContext,
         snapshot_version: int,
         previous_snapshot_id: str | None,
+        proposal_validators: Sequence[Callable[[MissionPlan], list[str]]] = (),
+        proposal_validators_factory: Callable[[MissionStateSnapshot], Sequence[Callable[[MissionPlan], list[str]]]] | None = None,
     ) -> MissionPlanRevisionResult:
         key = (event.mission_id, event.event_id)
         with self._lock:
@@ -187,6 +193,8 @@ class MissionPlanRevisionCoordinator:
                 planner_context=planner_context,
                 snapshot_version=snapshot_version,
                 previous_snapshot_id=previous_snapshot_id,
+                proposal_validators=proposal_validators,
+                proposal_validators_factory=proposal_validators_factory,
             )
             self._results_by_event[key] = result
             return result
@@ -200,6 +208,8 @@ class MissionPlanRevisionCoordinator:
         planner_context: MissionPlannerContext,
         snapshot_version: int,
         previous_snapshot_id: str | None,
+        proposal_validators: Sequence[Callable[[MissionPlan], list[str]]] = (),
+        proposal_validators_factory: Callable[[MissionStateSnapshot], Sequence[Callable[[MissionPlan], list[str]]]] | None = None,
     ) -> MissionPlanRevisionResult:
         if event.mission_id != current_graph.mission_id:
             decision = MissionPlanInvalidationDecision(
@@ -324,6 +334,11 @@ class MissionPlanRevisionCoordinator:
             ],
             state_snapshot=snapshot.to_dict(),
         )
+        revision_validators = tuple(proposal_validators) + (
+            tuple(proposal_validators_factory(snapshot))
+            if proposal_validators_factory is not None
+            else ()
+        )
         deliberation = self.deliberation_runtime.deliberate(
             mission_id=event.mission_id,
             command=current_graph.command,
@@ -332,6 +347,7 @@ class MissionPlanRevisionCoordinator:
             plan_revision=current_graph.revision + 1,
             supersedes_plan_id=current_graph.plan_id,
             invalidation_evidence_ids=(event.evidence_id,),
+            proposal_validators=revision_validators,
         )
         if deliberation.status == "proposed" and deliberation.task_graph is not None:
             return self._result(

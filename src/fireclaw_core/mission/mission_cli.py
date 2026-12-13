@@ -41,6 +41,11 @@ CANCEL_SUCCESS_STATUSES = {"cancel_requested", "already_terminal", "empty"}
 
 CORE_COMMAND_NAMES: list[str] = [
     "setup",
+    "tui",
+    "ai",
+    "devices",
+    "diagnose",
+    "station",
     "start",
     "open",
     "status",
@@ -48,7 +53,8 @@ CORE_COMMAND_NAMES: list[str] = [
 ]
 
 CORE_COMMAND_DESCRIPTIONS: dict[str, str] = {
-    "setup": "首次配置向导 (仿真环境/实机预检) / Prepare a safe first-run Profile and remember it for later commands.",
+    "setup": "分步设置（上位机、车端或仿真） / Configure simulation, vehicle, or station.",
+    "station": "打开已连接车端的上位机控制台 / Open the operator station.",
     "start": "启动当前 Profile 的 Supervisor/Gateway 守护进程（不证明机器人 ready） / Start the FireClaw supervisor/gateway background daemon.",
     "open": "打开操作员控制台 / Gateway 界面 / Open or show the FireClaw operator web console URL.",
     "status": "检查当前机器人与服务就绪状态 / Show actionable robot readiness, not just process liveness.",
@@ -56,6 +62,7 @@ CORE_COMMAND_DESCRIPTIONS: dict[str, str] = {
 }
 
 ADVANCED_COMMAND_NAMES: list[str] = [
+    "onboard",
     "approval",
     "cancel",
     "corrections",
@@ -364,13 +371,30 @@ def build_parser(show_all: bool = False, prog: str = "fireclaw") -> FireClawArgu
     )
     parser._subparsers_action = subparsers
 
+    for action, description in (
+        ("onboard", "按角色引导首次使用 / Guided setup."),
+        ("tui", "打开上位机对话界面，无需配对 / Open the station chat."),
+        ("ai", "配置模型、文字问答与虚拟车规划预览 / Configure and test AI."),
+        ("devices", "管理上位机的只读配对 / Manage paired vehicles."),
+        ("diagnose", "检查本机与接入条件 / Check local setup."),
+    ):
+        guided = subparsers.add_parser(action, help=description, description=description)
+        guided.add_argument("--runtime-root", type=Path, default=None)
+        if action == "onboard":
+            guided.add_argument("--resume", action="store_true", help="Resume the last device role.")
+        if action == "tui":
+            guided.add_argument("--plain", action="store_true", help="Use a line-based terminal.")
+        if action in {"onboard", "tui", "devices"}:
+            guided.add_argument("--no-browser", action="store_true")
+            guided.add_argument("--local-only", action="store_true", help="Use loopback pairing only.")
+
     setup = subparsers.add_parser(
         "setup",
-        help="Prepare a safe first-run Profile and remember it for later commands.",
+        help="Set up simulation, a vehicle, or an operator station.",
     )
     setup.add_argument(
         "--mode",
-        choices=["simulation", "real"],
+        choices=["simulation", "real", "station"],
         default=None,
         help="Setup mode; the interactive default is the safe simulation path.",
     )
@@ -379,6 +403,24 @@ def build_parser(show_all: bool = False, prog: str = "fireclaw") -> FireClawArgu
         type=Path,
         default=None,
         help="Validate and activate an existing Profile instead of generating one.",
+    )
+    setup.add_argument(
+        "--vehicle-link", action="store_true",
+        help="Open the interactive vehicle pairing and read-only status service.",
+    )
+    setup.add_argument(
+        "--local-only", action="store_true",
+        help="Restrict setup pairing and discovery to this computer for two-terminal tests.",
+    )
+    setup.add_argument(
+        "--auto-vehicle",
+        action="store_true",
+        help="Discover and connect read-only vehicle sensors without manual configuration.",
+    )
+    setup.add_argument(
+        "--hardware-only",
+        action="store_true",
+        help="Inspect vehicle hardware and read ROS1 evidence without activating a Profile.",
     )
     setup.add_argument(
         "--runtime-root",
@@ -409,12 +451,12 @@ def build_parser(show_all: bool = False, prog: str = "fireclaw") -> FireClawArgu
     setup.add_argument(
         "--no-start",
         action="store_true",
-        help="Prepare simulation releases and Profile without starting the Gateway.",
+        help="Do not start a vehicle, simulation or station service after setup.",
     )
     setup.add_argument(
         "--no-browser",
         action="store_true",
-        help="Complete simulation startup but print the Console URL without launching a browser.",
+        help="Print the Console URL without launching a browser.",
     )
     setup.add_argument(
         "--startup-timeout",
@@ -427,6 +469,14 @@ def build_parser(show_all: bool = False, prog: str = "fireclaw") -> FireClawArgu
         action="store_true",
         help="Emit machine-readable output and never prompt.",
     )
+
+    station = subparsers.add_parser(
+        "station",
+        help="Open the operator station using its verified vehicle connection.",
+    )
+    station.add_argument("--runtime-root", type=Path, default=None)
+    station.add_argument("--port", type=int, default=8766, help="Local Console port.")
+    station.add_argument("--no-browser", action="store_true")
 
     start = subparsers.add_parser(
         "start",
@@ -768,6 +818,7 @@ def build_parser(show_all: bool = False, prog: str = "fireclaw") -> FireClawArgu
 
     mission = subparsers.add_parser("mission", help="Open the interactive mission console.")
     mission.add_argument("--server", default="http://127.0.0.1:8766", help="MissionGateway base URL.")
+    mission.add_argument("--plain", action="store_true", help="Use the scrollback console instead of the full-screen TUI.")
     mission.add_argument(
         "--timeout",
         type=float,
@@ -1297,10 +1348,44 @@ def main(argv: list[str] | None = None) -> int:
                 parser.show_all = True
             parser.print_help()
             return 0
+    if args.command_name == "ai":
+        from fireclaw_core.infra.ai_setup import handle_ai
+
+        return handle_ai(args.runtime_root)
+    if args.command_name in {"onboard", "tui", "devices", "diagnose"}:
+        from fireclaw_core.infra.onboarding import handle_onboarding
+
+        return handle_onboarding(args)
     if args.command_name == "setup":
         from fireclaw_core.infra.user_setup import handle_setup
 
+        if (sys.stdin.isatty() and sys.stdout.isatty() and not any((
+            args.mode, args.profile, args.vehicle_link, args.auto_vehicle, args.hardware_only,
+            args.no_start, args.no_deploy, args.json, args.source_root, args.simulation_bundle,
+        ))):
+            from fireclaw_core.infra.onboarding import handle_onboarding
+
+            return handle_onboarding(args)
         return handle_setup(args)
+    station_connection = None
+    open_station_browser = False
+    if args.command_name == "station":
+        from fireclaw_core.infra.station_setup import load_station_connection
+
+        if not 0 <= args.port <= 65535:
+            parser.error("station --port must be between 0 and 65535")
+        try:
+            station_connection = load_station_connection(args.runtime_root)
+        except (OSError, ValueError) as exc:
+            print(f"上位机启动未完成。{exc}", file=sys.stderr)
+            return 2
+        open_station_browser = not args.no_browser
+        print(f"已核验车端 {station_connection.robot.robot_id}。", flush=True)
+        if station_connection.observer:
+            from fireclaw_core.infra.observer_console import serve_observer
+
+            return serve_observer(station_connection, port=args.port, browser=open_station_browser)
+        args = parser.parse_args(station_connection.serve_arguments(port=args.port))
     if args.command_name == "start":
         return handle_start(args)
     if args.command_name == "stop":
@@ -1517,8 +1602,12 @@ def main(argv: list[str] | None = None) -> int:
             configured=merged.get("runtime_root"),
             config_path=config_path,
         )
+        station_options = {}
+        if station_connection is not None:
+            station_options["station_browser"] = open_station_browser
+            merged["robot_gateway_client_api_token"] = station_connection.token
         with fireclaw_runtime_directory(runtime_root):
-            run_server_blocking(
+            return run_server_blocking(
                 adapter=str(merged.get("adapter", "simulator")),
                 ros1_config=merged.get("ros1_config"),
                 host=str(merged.get("host", "127.0.0.1")),
@@ -1549,7 +1638,7 @@ def main(argv: list[str] | None = None) -> int:
                     merged.get("network")
                 ),
                 planner_type=str(
-                    merged.get("planner_type", "deterministic")
+                    merged.get("planner_type") or "deterministic"
                 ),
                 planner_max_output_tokens=(
                     merged["planner_max_output_tokens"]
@@ -1558,6 +1647,7 @@ def main(argv: list[str] | None = None) -> int:
                 plugin_paths=((merged['plugin_paths'],) if isinstance(merged.get('plugin_paths'), str)
                               else tuple(merged.get('plugin_paths') or ('extensions',))),
                 plugin_configs=merged.get('plugin_configs') or {},
+                provider_name=merged.get("provider_name"),
                 provider_base_url=merged.get("provider_base_url"),
                 provider_api_key=merged.get("provider_api_key"),
                 provider_timeout_seconds=float(
@@ -1629,11 +1719,12 @@ def main(argv: list[str] | None = None) -> int:
                     else None
                 ),
                 active_profile_path=config_path,
-                deployment_receipt_path=os.environ.get(
-                    "FIRECLAW_DEPLOYMENT_RECEIPT"
+                deployment_receipt_path=(
+                    os.environ.get("FIRECLAW_DEPLOYMENT_RECEIPT")
+                    if station_connection is None else None
                 ),
-            )
-        return 0
+                **station_options,
+            ) or 0
     if args.command_name == "mission":
         from fireclaw_core.gateway.transport import GatewayTlsClientConfig
         from fireclaw_core.mission.interactive import run_interactive
@@ -1647,6 +1738,7 @@ def main(argv: list[str] | None = None) -> int:
                 key_file=args.tls_client_key_file,
             ),
             show_details=args.show_details,
+            plain=args.plain,
         )
         return 0
     if args.command_name == "status":
@@ -2561,8 +2653,10 @@ def _build_planner(args: argparse.Namespace) -> Any:
     try:
         return _build_planner_shared(
             planner_type=args.planner,
+            provider_name=getattr(args, "provider_name", None),
             provider_base_url=args.provider_base_url,
             provider_api_key=args.provider_api_key,
+            provider_thinking=getattr(args, "provider_thinking", None),
             model=args.model,
             llm_trace_path=args.llm_trace_path,
             model_catalog_path=getattr(args, "catalog", None),

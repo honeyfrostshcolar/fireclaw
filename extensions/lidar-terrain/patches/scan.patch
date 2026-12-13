@@ -1,0 +1,7 @@
+--- a/src/pointcloud_to_laserscan_nodelet.cpp
++++ b/src/pointcloud_to_laserscan_nodelet.cpp
+@@ -237,3 +237,3 @@
+     int index = (angle - output.angle_min) / output.angle_increment;
+-    if (range < output.ranges[index])
++    if (index >= 0 && static_cast<size_t>(index) < output.ranges.size() && range < output.ranges[index])
+     {

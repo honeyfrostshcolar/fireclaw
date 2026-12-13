@@ -27,7 +27,7 @@ class TestCliHelpGrouping(unittest.TestCase):
 
     def test_core_and_advanced_command_sets(self) -> None:
         """Verify the partition of core vs advanced commands."""
-        expected_core = {"setup", "start", "open", "status", "stop"}
+        expected_core = {"setup", "tui", "ai", "devices", "diagnose", "station", "start", "open", "status", "stop"}
         self.assertEqual(set(CORE_COMMAND_NAMES), expected_core)
 
         expected_advanced_subset = {

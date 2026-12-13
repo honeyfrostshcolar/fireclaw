@@ -1,6 +1,7 @@
 """Permission-aware mission memory reads for firefighting agents."""
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 import json
@@ -23,16 +24,175 @@ from fireclaw_core.memory.entity_memory import (
     EntityMemoryService,
     FireClawEntity,
 )
+from fireclaw_core.memory.exploration_scheduler import (
+    ExplorationValueConfig,
+    rank_revisit_targets,
+)
 from fireclaw_core.memory.evidence_reads import (
     EvidenceReadSnapshots, bounded_entity_page, bounded_evidence_read, canonical_json, content_hash,
 )
 from fireclaw_core.memory.memory_lifecycle import MissionMemoryLifecycleStore
+from fireclaw_core.memory.semantic_zone_graph import (
+    MAP_FRAME_ID,
+    SemanticZoneGraph,
+    _score_label_match,
+)
 from fireclaw_core.memory.working_memory import EmbodiedWorkingMemory, WorkingMemoryConfig
 from fireclaw_core.memory.world_scope import WorldMemoryScope
 
 
 MEMORY_RESTRICTED_READ_SCOPE = "memory.restricted.read"
 SPATIAL_MEMORY_TYPES = frozenset({"entity", "gist", "observation"})
+_SEMANTIC_RELATIVE_RELATIONS = frozenset({
+    "outside_entry",
+    "inside_entry",
+    "behind",
+    "beside",
+    "in_front_of",
+})
+
+
+def _entity_locate_sort_key(entity: FireClawEntity) -> tuple[bool, str, str]:
+    """Rank crisp grounded observations ahead of high-uncertainty motion outliers."""
+    unc = (
+        float(entity.current_pose.uncertainty_radius_m)
+        if entity.current_pose is not None
+        and entity.current_pose.uncertainty_radius_m is not None
+        else 1.0
+    )
+    return (unc <= 0.25, entity.last_seen_at, entity.entity_id)
+
+
+def _entity_searchable_labels(entity: FireClawEntity) -> list[str]:
+    """Collect deduplicated canonical names, aliases, and bilingual attribute descriptions."""
+    raw_prop_aliases = entity.properties.get("aliases")
+    prop_aliases = (
+        [str(a) for a in raw_prop_aliases if isinstance(a, str) and a.strip()]
+        if isinstance(raw_prop_aliases, (list, tuple))
+        else []
+    )
+    candidates: list[str] = []
+
+    def _add_label(value: Any) -> None:
+        if not isinstance(value, str) or not value.strip():
+            return
+        text = value.strip()
+        candidates.append(text)
+        if "/" in text:
+            for part in text.split("/"):
+                stripped = part.strip()
+                if stripped:
+                    candidates.append(stripped)
+
+    _add_label(entity.canonical_name)
+    for item in entity.aliases:
+        _add_label(item)
+    _add_label(entity.properties.get("model_id"))
+    for item in prop_aliases:
+        _add_label(item)
+    _add_label(entity.properties.get("description"))
+    for attr in entity.attributes:
+        if not isinstance(attr, Mapping):
+            continue
+        for key in ("description", "label", "name"):
+            _add_label(attr.get(key))
+        raw_attr_aliases = attr.get("aliases")
+        if isinstance(raw_attr_aliases, (list, tuple)):
+            for item in raw_attr_aliases:
+                _add_label(item)
+    return list(dict.fromkeys(candidates))
+
+
+def _entity_matches_locate_query(
+    entity: FireClawEntity,
+    *,
+    entity_id: str | None,
+    normalized_name: str | None,
+    entity_kind: str | None,
+) -> bool:
+    if entity_id is not None and entity.entity_id != entity_id:
+        return False
+    if entity_kind is not None and entity.entity_kind != entity_kind:
+        return False
+    if normalized_name is not None:
+        alias_pool = {
+            " ".join(label.strip().casefold().split())
+            for label in _entity_searchable_labels(entity)
+            if label.strip()
+        }
+        if normalized_name not in alias_pool:
+            return False
+    return True
+
+
+def compute_entity_standoff_pose(
+    entity: FireClawEntity,
+    events_by_id: Mapping[str, EmbodiedMemoryEvent],
+    *,
+    preferred_distance_m: float = 0.85,
+) -> dict[str, Any] | None:
+    """Derive a safe, auditable observation standoff pose from grounded entity evidence.
+
+    Stale entities and entities lacking an originating camera ray in ``map`` frame
+    never yield a standoff pose. When a robot already stood safely within [0.45, 1.25] m
+    along the sightline, reuses that camera pose; otherwise places the standoff point
+    along the verified unobstructed object->camera ray.
+    """
+    if entity.status == "stale" or entity.current_pose is None:
+        return None
+    if entity.current_pose.frame_id != "map":
+        return None
+    obj_x = float(entity.current_pose.x)
+    obj_y = float(entity.current_pose.y)
+    if not (math.isfinite(obj_x) and math.isfinite(obj_y)):
+        return None
+
+    for obs_id in reversed(entity.observation_event_ids):
+        obs_event = events_by_id.get(obs_id)
+        if obs_event is None:
+            continue
+        cam_pose: Mapping[str, Any] | None = None
+        if isinstance(obs_event.payload.get("camera_pose"), Mapping):
+            cam_pose = obs_event.payload["camera_pose"]
+        elif obs_event.pose is not None:
+            cam_pose = obs_event.pose.to_dict()
+        if cam_pose is None or cam_pose.get("frame_id") != "map":
+            continue
+        try:
+            cam_x = float(cam_pose["x"])
+            cam_y = float(cam_pose["y"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not (math.isfinite(cam_x) and math.isfinite(cam_y)):
+            continue
+        dist = math.hypot(cam_x - obj_x, cam_y - obj_y)
+        if dist < 0.40 or dist > 15.0:
+            continue
+        if dist <= 1.25:
+            sx, sy = cam_x, cam_y
+            source = "observation_camera_pose"
+        else:
+            step = max(0.70, min(dist, float(preferred_distance_m)))
+            ux = (cam_x - obj_x) / dist
+            uy = (cam_y - obj_y) / dist
+            sx = obj_x + ux * step
+            sy = obj_y + uy * step
+            source = "observation_ray_standoff"
+        yaw_to_obj = round(math.atan2(obj_y - sy, obj_x - sx), 4)
+        return {
+            "frame_id": "map",
+            "x": round(sx, 4),
+            "y": round(sy, 4),
+            "yaw": yaw_to_obj,
+            "source": source,
+            "entity_id": entity.entity_id,
+            "canonical_name": entity.canonical_name,
+            "observation_event_id": obs_event.event_id,
+            "distance_to_entity_m": round(math.hypot(sx - obj_x, sy - obj_y), 4),
+            "observed_at": entity.last_seen_at,
+            "advisory_only": True,
+        }
+    return None
 
 
 @dataclass(frozen=True)
@@ -140,6 +300,7 @@ class MissionMemoryFacade:
         robot_state_provider: Callable[[], dict[str, Any]] | None = None,
         lifecycle: MissionMemoryLifecycleStore | None = None,
         config: MissionMemoryFacadeConfig | None = None,
+        zone_graph: SemanticZoneGraph | None = None,
     ) -> None:
         if runtime_mode not in MEMORY_RUNTIME_MODES:
             raise ValueError(
@@ -159,6 +320,8 @@ class MissionMemoryFacade:
         self._freshness_config = (
             working_memory.config if working_memory is not None else self.config.working_memory
         )
+        self._zone_graph: SemanticZoneGraph | None = None
+        self.set_zone_graph(zone_graph)
 
     @property
     def runtime_mode(self) -> str:
@@ -168,11 +331,26 @@ class MissionMemoryFacade:
     def world_scope(self) -> WorldMemoryScope | None:
         return self._store.world_scope
 
+    @property
+    def zone_graph(self) -> SemanticZoneGraph | None:
+        """Return the attached 2D semantic zone graph, if configured."""
+        return self._zone_graph
+
+    def set_zone_graph(self, zone_graph: SemanticZoneGraph | None) -> None:
+        """Attach or clear the read-only SemanticZoneGraph after world-scope validation."""
+        if zone_graph is not None:
+            if not isinstance(zone_graph, SemanticZoneGraph):
+                raise ValueError("zone_graph must be a SemanticZoneGraph instance or None")
+            if self.world_scope is not None and zone_graph.world_scope != self.world_scope:
+                raise ValueError("zone_graph world_scope does not match facade world_scope")
+        self._zone_graph = zone_graph
+
     def query_world_entities(
         self, access: MemoryAccessContext, *, name: str | None = None,
         entity_id: str | None = None, entity_kind: str | None = None,
         limit: int | None = None, reference_at: str | None = None, offset: int = 0,
         snapshot_id: str | None = None, view: str = "auto", max_chars: int = 5500,
+        include_stale: bool = False,
     ) -> dict[str, Any]:
         """Read host-scoped world entities without admitting task logs as live state."""
         self._validate_world_access(access)
@@ -209,7 +387,7 @@ class MissionMemoryFacade:
             filters = descriptor["filters"]
         entities = self._require_entity_memory().list_world_entities(
             world_scope=scope, include_restricted=access.can_read_restricted,
-            source_events=visible,
+            source_events=visible, include_stale=include_stale,
         )
         name, entity_id, entity_kind = (filters.get(key) for key in ("name", "entity_id", "entity_kind"))
         if entity_id is not None:
@@ -398,8 +576,12 @@ class MissionMemoryFacade:
         payload = self._entity_payload(entity, reference)
         payload["evidence_event_ids"] = self._world_entity_evidence_ids(entity, events)
         payload.pop("current_pose", None)
+        events_by_id = {event.event_id: event for event in events}
+        standoff = compute_entity_standoff_pose(entity, events_by_id)
         payload.update(last_observed_pose=entity.current_pose.to_dict() if entity.current_pose else None,
                        memory_scope="shared_world", can_authorize_action=False)
+        if standoff is not None:
+            payload["standoff_pose"] = standoff
         # Normalize tuples before recursive secret redaction and JSON-pointer reads.
         return redact_dict(json.loads(canonical_json(payload)))
 
@@ -411,8 +593,13 @@ class MissionMemoryFacade:
         recent_minutes: float = 5.0,
         limit: int | None = None,
         reference_at: str | None = None,
+        include_nearby_context: bool = False,
+        nearby_radius_m: float = 10.0,
+        nearby_limit: int = 5,
     ) -> dict[str, Any]:
         self._validate_access(access)
+        if not isinstance(include_nearby_context, bool):
+            raise ValueError("include_nearby_context must be a boolean")
         if not 0 < recent_minutes <= self.config.max_context_minutes:
             raise ValueError(
                 f"recent_minutes must be between 0 and {self.config.max_context_minutes}"
@@ -451,6 +638,40 @@ class MissionMemoryFacade:
             (event.pose.to_dict() for event in reversed(events) if event.pose is not None),
             None,
         )
+        evidence_ids = [event.event_id for event in events]
+        extra_nearby: dict[str, Any] = {}
+        if include_nearby_context:
+            nearby_entities: list[dict[str, Any]] = []
+            nearby_gists: list[dict[str, Any]] = []
+            if current_pose is not None and current_pose.get("frame_id"):
+                if self._entity_memory is not None:
+                    ent_res = self.query_entities(
+                        access,
+                        frame_id=str(current_pose["frame_id"]),
+                        near_x=float(current_pose["x"]),
+                        near_y=float(current_pose["y"]),
+                        radius_m=float(nearby_radius_m),
+                        limit=nearby_limit,
+                        reference_at=reference.isoformat(),
+                        include_stale=False,
+                    )
+                    nearby_entities = ent_res["entities"]
+                    evidence_ids.extend(ent_res["evidence_event_ids"])
+                gist_res = self.query_gists(
+                    access,
+                    frame_id=str(current_pose["frame_id"]),
+                    near_x=float(current_pose["x"]),
+                    near_y=float(current_pose["y"]),
+                    radius_m=float(nearby_radius_m),
+                    limit=nearby_limit,
+                    reference_at=reference.isoformat(),
+                )
+                nearby_gists = gist_res["gists"]
+                evidence_ids.extend(gist_res["evidence_event_ids"])
+            extra_nearby = {
+                "nearby_entities": nearby_entities,
+                "nearby_gists": nearby_gists,
+            }
         return self._envelope(
             access,
             {
@@ -463,8 +684,9 @@ class MissionMemoryFacade:
                 "count": len(events),
                 "working_memory_event_ids": working_memory_event_ids,
                 "restricted_records_omitted": omitted,
+                **extra_nearby,
             },
-            evidence_ids=[event.event_id for event in events],
+            evidence_ids=evidence_ids,
             requires_revalidation=(
                 _is_cross_robot(events)
                 or any(self._requires_revalidation(event, reference) for event in events)
@@ -771,9 +993,12 @@ class MissionMemoryFacade:
         entity_statuses: list[str] | tuple[str, ...] | None = None,
         limit: int | None = None,
         reference_at: str | None = None,
+        include_stale: bool = False,
     ) -> dict[str, Any]:
         """Return nearest Observation, Gist, and Entity uncertainty regions."""
         self._validate_access(access)
+        if not isinstance(include_stale, bool):
+            raise ValueError("include_stale must be a boolean")
         search_radius = (
             self.config.max_spatial_radius_m
             if max_distance_m is None
@@ -814,10 +1039,19 @@ class MissionMemoryFacade:
         selected_event_types = frozenset(
             selected_memory_types & {"gist", "observation"}
         )
+        include_stale_entities = include_stale or (
+            selected_entity_statuses is not None and "stale" in selected_entity_statuses
+        )
+        effective_entity_statuses = selected_entity_statuses
+        if effective_entity_statuses is None and not include_stale_entities and "entity" in selected_memory_types:
+            effective_entity_statuses = frozenset(ENTITY_STATUSES - {"stale"})
         entities: list[FireClawEntity] = []
         if "entity" in selected_memory_types:
             service = self._require_entity_memory()
-            entities = service.list_entities(mission_id=access.mission_id)
+            entities = service.list_entities(
+                mission_id=access.mission_id,
+                include_stale=include_stale_entities,
+            )
             if selected_entity_kinds is not None:
                 entities = [
                     entity for entity in entities
@@ -840,7 +1074,7 @@ class MissionMemoryFacade:
             selected_memory_types=selected_memory_types,
             selected_event_types=selected_event_types,
             selected_entity_kinds=selected_entity_kinds,
-            selected_entity_statuses=selected_entity_statuses,
+            selected_entity_statuses=effective_entity_statuses,
             entities=entities,
         )
         if indexed is not None:
@@ -983,8 +1217,11 @@ class MissionMemoryFacade:
         last_seen_after: str | None = None,
         limit: int | None = None,
         reference_at: str | None = None,
+        include_stale: bool = False,
     ) -> dict[str, Any]:
         self._validate_access(access)
+        if not isinstance(include_stale, bool):
+            raise ValueError("include_stale must be a boolean")
         service = self._require_entity_memory()
         spatial_values = (frame_id, near_x, near_y, radius_m)
         spatial_query = any(value is not None for value in spatial_values)
@@ -1011,6 +1248,7 @@ class MissionMemoryFacade:
             status=status,
             name=name,
             last_seen_after=last_seen_after,
+            include_stale=include_stale,
         )
         positioned: list[tuple[_SpatialMatch | None, FireClawEntity]] = []
         for entity in entities:
@@ -1434,27 +1672,124 @@ class MissionMemoryFacade:
         entity_kind: str | None = None,
         limit: int | None = None,
         reference_at: str | None = None,
+        include_stale: bool = False,
     ) -> dict[str, Any]:
         self._validate_access(access)
+        if not isinstance(include_stale, bool):
+            raise ValueError("include_stale must be a boolean")
         if (entity_id is None) == (name is None):
             raise ValueError("provide exactly one of entity_id or name")
         service = self._require_entity_memory()
+        norm_query = (
+            " ".join(name.strip().casefold().split())
+            if name is not None
+            else None
+        )
+        stale_candidates: list[FireClawEntity] = []
         if entity_id is not None:
             entity = service.get_entity(mission_id=access.mission_id, entity_id=entity_id)
-            entities = [entity] if entity is not None else []
+            if entity is not None and entity_kind is not None and entity.entity_kind != entity_kind:
+                entity = None
+            if entity is not None and entity.status == "stale" and not include_stale:
+                entities = []
+                stale_candidates = [entity]
+            else:
+                entities = [entity] if entity is not None else []
         else:
-            entities = service.list_entities(
+            all_local = service.list_entities(
                 mission_id=access.mission_id,
-                name=name,
                 entity_kind=entity_kind,
+                include_stale=True,
             )
+            matched_local = [
+                item
+                for item in all_local
+                if _entity_matches_locate_query(
+                    item,
+                    entity_id=None,
+                    normalized_name=norm_query,
+                    entity_kind=entity_kind,
+                )
+            ]
+            if include_stale:
+                entities = matched_local
+            else:
+                entities = [item for item in matched_local if item.status != "stale"]
+                if not entities:
+                    stale_candidates = [item for item in matched_local if item.status == "stale"]
         visible, omitted = self._filter_entities(access, entities)
-        visible = visible[:self._bounded_limit(limit)]
+        world_obs_events: list[EmbodiedMemoryEvent] = []
+        if self.world_scope is not None:
+            source = self._world_snapshot_source()
+            world_visible = self._world_visible_events(access, source)
+            world_obs_events = [
+                ev for ev in world_visible if ev.event_type == "observation"
+            ]
+            world_entities = service.list_world_entities(
+                world_scope=self.world_scope,
+                include_restricted=access.can_read_restricted,
+                source_events=world_visible,
+                include_stale=True,
+            )
+            seen_ids = {item.entity_id for item in visible}
+            seen_stale_ids = {item.entity_id for item in stale_candidates}
+            for w_ent in world_entities:
+                if not _entity_matches_locate_query(
+                    w_ent,
+                    entity_id=entity_id,
+                    normalized_name=norm_query,
+                    entity_kind=entity_kind,
+                ):
+                    continue
+                if w_ent.status == "stale" and not include_stale:
+                    if w_ent.entity_id not in seen_stale_ids:
+                        stale_candidates.append(w_ent)
+                        seen_stale_ids.add(w_ent.entity_id)
+                elif w_ent.entity_id not in seen_ids:
+                    visible.append(w_ent)
+                    seen_ids.add(w_ent.entity_id)
+        visible.sort(
+            key=_entity_locate_sort_key,
+            reverse=True,
+        )
+        effective_limit = (
+            min(self._bounded_limit(None), 4)
+            if limit is None
+            else self._bounded_limit(limit)
+        )
+        visible = visible[:effective_limit]
+        abstained = False
+        abstention_reason: str | None = None
+        stale_match_count = 0
+        if not visible and not omitted and stale_candidates:
+            stale_visible, _ = self._filter_entities(access, stale_candidates)
+            if stale_visible:
+                abstained = True
+                abstention_reason = "only_stale_entity_matches"
+                stale_match_count = len(stale_visible)
         reference = _parse_timestamp(reference_at) if reference_at else datetime.now(timezone.utc)
-        locations = [
-            {
+        obs_ids = {
+            obs_id
+            for entity in visible
+            for obs_id in entity.observation_event_ids
+        }
+        events_by_id: dict[str, EmbodiedMemoryEvent] = {}
+        if obs_ids:
+            for event in self._store.list_events(
+                event_types=frozenset({"observation"}),
+                runtime_mode=access.runtime_mode,
+            ):
+                if event.event_id in obs_ids:
+                    events_by_id[event.event_id] = event
+            for event in world_obs_events:
+                if event.event_id in obs_ids and event.event_id not in events_by_id:
+                    events_by_id[event.event_id] = event
+        locations = []
+        for entity in visible:
+            loc: dict[str, Any] = {
                 "entity_id": entity.entity_id,
                 "canonical_name": entity.canonical_name,
+                "aliases": list(entity.aliases),
                 "entity_kind": entity.entity_kind,
                 "status": entity.status,
                 "current_pose": asdict(entity.current_pose) if entity.current_pose else None,
@@ -1464,18 +1799,530 @@ class MissionMemoryFacade:
                 "advisory_only": True,
                 "requires_current_state_revalidation": True,
             }
-            for entity in visible
-        ]
+            standoff = compute_entity_standoff_pose(entity, events_by_id)
+            if standoff is not None:
+                loc["standoff_pose"] = standoff
+            locations.append(loc)
         return self._envelope(
             access,
             {
                 "locations": locations,
                 "count": len(locations),
                 "restricted_entities_omitted": omitted,
+                "abstained": abstained,
+                "abstention_reason": abstention_reason,
+                "stale_match_count": stale_match_count,
                 "retrieval_mode": "exact_entity_identity_or_name",
             },
             evidence_ids=[event_id for item in locations for event_id in item["evidence_event_ids"]],
             requires_revalidation=bool(locations),
+        )
+
+    def _sync_zone_graph(
+        self,
+        access: MemoryAccessContext,
+        *,
+        include_world_memory: bool = True,
+    ) -> tuple[SemanticZoneGraph | None, list[str]]:
+        """Sync visible mission-local and optional shared-world entities into zone_graph."""
+        if not isinstance(include_world_memory, bool):
+            raise ValueError("include_world_memory must be a boolean")
+        graph = self._zone_graph
+        if graph is None:
+            return None, []
+        if self._entity_memory is None:
+            return graph, []
+
+        local_entities = self._entity_memory.list_entities(
+            mission_id=access.mission_id,
+            include_stale=True,
+        )
+        visible_local, _ = self._filter_entities(access, local_entities)
+        combined: list[FireClawEntity] = list(visible_local)
+        seen_ids = {entity.entity_id for entity in combined}
+
+        if include_world_memory and self.world_scope is not None and graph.world_scope == self.world_scope:
+            source = self._world_snapshot_source()
+            world_visible = self._world_visible_events(access, source)
+            world_entities = self._entity_memory.list_world_entities(
+                world_scope=self.world_scope,
+                include_restricted=access.can_read_restricted,
+                source_events=world_visible,
+                include_stale=True,
+            )
+            for world_entity in world_entities:
+                if world_entity.entity_id not in seen_ids:
+                    combined.append(world_entity)
+                    seen_ids.add(world_entity.entity_id)
+
+        synced_entities = [
+            entity
+            for entity in combined
+            if entity.world_scope is None or entity.world_scope == graph.world_scope
+        ]
+        graph.sync_entities(synced_entities)
+        evidence_ids = _unique_ids([
+            event_id
+            for entity in synced_entities
+            for event_id in self._entity_evidence_ids(entity)
+        ])
+        return graph, evidence_ids
+
+    def query_semantic_zones(
+        self,
+        access: MemoryAccessContext,
+        *,
+        zone_query: str | None = None,
+        portal_query: str | None = None,
+    ) -> dict[str, Any]:
+        """Query semantic zones and portals with current dynamic hazards and passability."""
+        self._validate_access(access)
+        clean_zone = _validate_optional_query_text(zone_query, "zone_query")
+        clean_portal = _validate_optional_query_text(portal_query, "portal_query")
+
+        graph, evidence_ids = self._sync_zone_graph(access)
+        if graph is None:
+            return self._envelope(
+                access,
+                {
+                    "abstained": True,
+                    "abstention_reason": "semantic_zone_graph_not_configured",
+                    "frame_id": MAP_FRAME_ID,
+                    "zones": [],
+                    "portals": [],
+                    "zone_count": 0,
+                    "portal_count": 0,
+                    "retrieval_mode": "semantic_zone_graph",
+                },
+                evidence_ids=[],
+                requires_revalidation=True,
+            )
+
+        all_zones = list(graph.zone_map.zones)
+        all_portals = list(graph.zone_map.portals)
+        matched_portals = _filter_semantic_portals(all_portals, portal_query=clean_portal)
+        if clean_zone is not None:
+            matched_zones = _filter_semantic_zones(all_zones, zone_query=clean_zone)
+            matched_zone_ids = {zone.zone_id for zone in matched_zones}
+            matched_portals = [
+                portal
+                for portal in matched_portals
+                if portal.zone_a in matched_zone_ids or portal.zone_b in matched_zone_ids
+            ]
+        elif clean_portal is not None:
+            endpoint_ids = {
+                endpoint
+                for portal in matched_portals
+                for endpoint in (portal.zone_a, portal.zone_b)
+            }
+            matched_zones = [
+                zone for zone in sorted(all_zones, key=lambda item: item.zone_id)
+                if zone.zone_id in endpoint_ids
+            ]
+        else:
+            matched_zones = sorted(all_zones, key=lambda item: item.zone_id)
+
+        connected_by_zone: dict[str, list[str]] = {}
+        for portal in all_portals:
+            connected_by_zone.setdefault(portal.zone_a, []).append(portal.portal_id)
+            connected_by_zone.setdefault(portal.zone_b, []).append(portal.portal_id)
+
+        zone_payloads = [
+            {
+                "zone_id": zone.zone_id,
+                "canonical_name": zone.canonical_name,
+                "aliases": list(zone.aliases),
+                "zone_kind": zone.zone_kind,
+                "frame_id": zone.frame_id,
+                "hazard_level": zone.hazard_level,
+                "hazard_entity_ids": list(zone.hazard_entity_ids),
+                "entry_standoff_pose": (
+                    dict(zone.entry_standoff_pose)
+                    if zone.entry_standoff_pose is not None
+                    else None
+                ),
+                "polygon_xy": [list(pt) for pt in zone.polygon_xy],
+                "connected_portal_ids": sorted(connected_by_zone.get(zone.zone_id, ())),
+                "last_updated_at": zone.last_updated_at,
+            }
+            for zone in matched_zones
+        ]
+        portal_payloads = [
+            {
+                "portal_id": portal.portal_id,
+                "aliases": list(portal.aliases),
+                "zone_a": portal.zone_a,
+                "zone_b": portal.zone_b,
+                "frame_id": portal.frame_id,
+                "status": portal.status,
+                "blocking_entity_ids": list(portal.blocking_entity_ids),
+                "center_xy": list(portal.center_xy),
+                "outside_standoff_poses": {
+                    zone_key: dict(pose)
+                    for zone_key, pose in portal.outside_standoff_poses.items()
+                },
+                "inside_standoff_poses": {
+                    zone_key: dict(pose)
+                    for zone_key, pose in portal.inside_standoff_poses.items()
+                },
+                "last_updated_at": portal.last_updated_at,
+            }
+            for portal in matched_portals
+        ]
+        return self._envelope(
+            access,
+            {
+                "abstained": False,
+                "abstention_reason": None,
+                "frame_id": MAP_FRAME_ID,
+                "world_scope": graph.world_scope.to_dict(),
+                "zones": zone_payloads,
+                "portals": portal_payloads,
+                "zone_count": len(zone_payloads),
+                "portal_count": len(portal_payloads),
+                "retrieval_mode": "semantic_zone_graph",
+            },
+            evidence_ids=evidence_ids,
+            requires_revalidation=True,
+        )
+
+    def resolve_semantic_spatial_target(
+        self,
+        access: MemoryAccessContext,
+        *,
+        portal_query: str | None = None,
+        zone_query: str | None = None,
+        anchor_name: str | None = None,
+        relative_relation: str | None = None,
+        target_description: str | None = None,
+        include_zone: str | Sequence[str] | None = None,
+        exclude_zone: str | Sequence[str] | None = None,
+        robot_pose: tuple[float, float] | tuple[float, float, float] | Mapping[str, Any] | None = None,
+        require_lateral_view: bool = False,
+        include_stale: bool = False,
+        entity_kind: str | None = None,
+    ) -> dict[str, Any]:
+        """Resolve a colloquial portal, zone, anchor-relative, or entity spatial target."""
+        self._validate_access(access)
+        clean_portal = _validate_optional_query_text(portal_query, "portal_query")
+        clean_zone = _validate_optional_query_text(zone_query, "zone_query")
+        clean_anchor = _validate_optional_query_text(anchor_name, "anchor_name")
+        clean_target = _validate_optional_query_text(target_description, "target_description")
+        if relative_relation is not None and (
+            not isinstance(relative_relation, str)
+            or relative_relation not in _SEMANTIC_RELATIVE_RELATIONS
+        ):
+            raise ValueError(
+                f"Invalid relative_relation: {relative_relation}. "
+                f"Must be one of: {sorted(_SEMANTIC_RELATIVE_RELATIONS)}"
+            )
+        if not isinstance(require_lateral_view, bool):
+            raise ValueError("require_lateral_view must be a boolean")
+        if not isinstance(include_stale, bool):
+            raise ValueError("include_stale must be a boolean")
+        if entity_kind is not None and (
+            not isinstance(entity_kind, str) or entity_kind not in ENTITY_KINDS
+        ):
+            raise ValueError(f"Invalid entity_kind: {entity_kind}")
+        clean_include = _validate_zone_filter_arg(include_zone, "include_zone")
+        clean_exclude = _validate_zone_filter_arg(exclude_zone, "exclude_zone")
+        if robot_pose is not None:
+            _validate_semantic_robot_pose(robot_pose)
+
+        graph, evidence_ids = self._sync_zone_graph(access)
+        if graph is None:
+            return self._envelope(
+                access,
+                {
+                    "abstained": True,
+                    "abstention_reason": "semantic_zone_graph_not_configured",
+                    "ambiguous": False,
+                    "candidates_summary": [],
+                    "frame_id": MAP_FRAME_ID,
+                    "standoff_pose": None,
+                    "retrieval_mode": "semantic_zone_graph",
+                },
+                evidence_ids=[],
+                requires_revalidation=True,
+            )
+
+        resolved = graph.resolve_spatial_target(
+            portal_query=clean_portal,
+            zone_query=clean_zone,
+            anchor_name=clean_anchor,
+            relative_relation=relative_relation,
+            target_description=clean_target,
+            include_zone=clean_include,
+            exclude_zone=clean_exclude,
+            robot_pose=robot_pose,
+            require_lateral_view=require_lateral_view,
+            include_stale=include_stale,
+            entity_kind=entity_kind,
+        )
+        payload = {**resolved, "retrieval_mode": "semantic_zone_graph"}
+        if resolved.get("abstained") and entity_kind is not None:
+            payload["hint"] = (
+                "VLM detections for victims, hazmat drums, and props are often stored with "
+                "entity_kind='unknown' or 'obstacle'; retry without entity_kind."
+            )
+        elif resolved.get("abstention_reason") == "target_not_found":
+            if resolved.get("observed_entities_in_zone"):
+                payload["hint"] = (
+                    "Retry with the matching canonical_name in observed_entities_in_zone "
+                    "and the same zone filters. Confirm identity and condition separately."
+                )
+            elif clean_include is None and clean_zone is None:
+                payload["hint"] = (
+                    "If the operator named an area for this target, retry with include_zone "
+                    "set to that area to see its observed names."
+                )
+        return self._envelope(
+            access,
+            payload,
+            evidence_ids=evidence_ids,
+            requires_revalidation=True,
+        )
+
+    def list_grounded_standoff_targets(
+        self,
+        access: MemoryAccessContext,
+        *,
+        include_world_memory: bool = True,
+        preferred_distance_m: float = 0.85,
+    ) -> list[dict[str, Any]]:
+        """Collect active, non-blocked entities with auditable observation standoff poses.
+
+        Excludes stale and hard-blocked entities so downstream plan target binding
+        never unlocks navigation toward invalidated memories.
+        """
+        self._validate_access(access)
+        if not isinstance(include_world_memory, bool):
+            raise ValueError("include_world_memory must be a boolean")
+        if self._entity_memory is None and self._zone_graph is None:
+            raise RuntimeError("Entity Memory is not configured")
+
+        results: list[dict[str, Any]] = []
+        if self._entity_memory is not None:
+            service = self._entity_memory
+            events = self._store.list_events(
+                event_types=frozenset({"observation"}),
+                runtime_mode=access.runtime_mode,
+            )
+            events_by_id = {event.event_id: event for event in events}
+            candidates: list[tuple[str, FireClawEntity]] = []
+            mission_entities = service.list_entities(mission_id=access.mission_id, include_stale=False)
+            visible_local, _ = self._filter_entities(access, mission_entities)
+            for entity in visible_local:
+                candidates.append(("mission_local", entity))
+            if include_world_memory and self.world_scope is not None:
+                source = self._world_snapshot_source()
+                world_visible = self._world_visible_events(access, source)
+                events_by_id.update({ev.event_id: ev for ev in world_visible if ev.event_type == "observation"})
+                world_entities = service.list_world_entities(
+                    world_scope=self.world_scope,
+                    include_restricted=access.can_read_restricted,
+                    source_events=world_visible,
+                    include_stale=False,
+                )
+                for entity in world_entities:
+                    candidates.append(("shared_world", entity))
+
+            seen_ids: set[str] = set()
+            for scope_label, entity in candidates:
+                if entity.entity_id in seen_ids or entity.status in {"stale", "contradicted"}:
+                    continue
+                blocked_prop = entity.properties.get("blocked")
+                blocked_val = blocked_prop.get("value") if isinstance(blocked_prop, Mapping) else blocked_prop
+                latest_attr_blocked = (
+                    isinstance(entity.attributes[-1], Mapping)
+                    and entity.attributes[-1].get("blocked") is True
+                    if entity.attributes
+                    else False
+                )
+                if blocked_val is True or latest_attr_blocked:
+                    continue
+                standoff = compute_entity_standoff_pose(
+                    entity, events_by_id, preferred_distance_m=preferred_distance_m,
+                )
+                if standoff is None:
+                    continue
+                seen_ids.add(entity.entity_id)
+                aliases = _entity_searchable_labels(entity)
+                results.append({
+                    "entity_id": entity.entity_id,
+                    "canonical_name": entity.canonical_name,
+                    "aliases": aliases,
+                    "entity_kind": entity.entity_kind,
+                    "entity_status": entity.status,
+                    "memory_scope": scope_label,
+                    "entity_pose": asdict(entity.current_pose) if entity.current_pose else None,
+                    "uncertainty_radius_m": (
+                        float(entity.current_pose.uncertainty_radius_m)
+                        if entity.current_pose is not None and entity.current_pose.uncertainty_radius_m is not None
+                        else None
+                    ),
+                    "standoff_pose": standoff,
+                    "observation_event_id": standoff["observation_event_id"],
+                    "observed_at": entity.last_seen_at,
+                })
+            results.sort(
+                key=lambda item: (
+                    item.get("uncertainty_radius_m") is not None and float(item["uncertainty_radius_m"]) <= 0.25,
+                    str(item.get("observed_at") or ""),
+                    str(item.get("entity_id") or ""),
+                ),
+                reverse=True,
+            )
+
+        if self._zone_graph is not None:
+            self._sync_zone_graph(access, include_world_memory=include_world_memory)
+            seen_keys = {
+                key
+                for item in results
+                if (key := _standoff_dedup_key(item)) is not None
+            }
+            for item in self._zone_graph.list_standoff_targets():
+                if (
+                    item.get("entity_status") in {"stale", "contradicted"}
+                    or item.get("portal_status") == "blocked"
+                    or item.get("blocked") is True
+                ):
+                    continue
+                key = _standoff_dedup_key(item)
+                if key is None or key in seen_keys:
+                    continue
+                seen_keys.add(key)
+                results.append(item)
+        return results
+
+    def suggest_revisit_targets(
+        self,
+        access: MemoryAccessContext,
+        *,
+        frame_id: str = "map",
+        robot_x: float | None = None,
+        robot_y: float | None = None,
+        floor: str | None = None,
+        max_distance_m: float | None = None,
+        query: str | None = None,
+        reference_at: str | None = None,
+        include_stale: bool = True,
+        include_blocked: bool = False,
+        w_temporal: float = 0.5,
+        w_semantic: float = 0.5,
+        stale_decay_seconds: float = 120.0,
+        distance_scale_m: float = 10.0,
+        limit: int | None = 5,
+    ) -> dict[str, Any]:
+        """Rank candidate revisit targets using DynaMem-inspired V_T + V_S scoring."""
+        self._validate_access(access)
+        if not isinstance(frame_id, str) or not frame_id.strip():
+            raise ValueError("frame_id must not be empty")
+        if (robot_x is None) != (robot_y is None):
+            raise ValueError("robot_x and robot_y must be provided together")
+        if robot_x is not None and robot_y is not None:
+            self._validate_spatial_point(
+                frame_id=frame_id,
+                x=robot_x,
+                y=robot_y,
+                z=None,
+                radius_m=max_distance_m if max_distance_m is not None else self.config.max_spatial_radius_m,
+            )
+        elif max_distance_m is not None:
+            raise ValueError("max_distance_m requires robot_x and robot_y")
+        cfg = ExplorationValueConfig(
+            w_temporal=w_temporal,
+            w_semantic=w_semantic,
+            stale_decay_seconds=stale_decay_seconds,
+            distance_scale_m=distance_scale_m,
+        )
+        service = self._require_entity_memory()
+        raw_entities = service.list_entities(mission_id=access.mission_id, include_stale=bool(include_stale))
+        visible, omitted = self._filter_entities(access, raw_entities)
+        targets = rank_revisit_targets(
+            visible,
+            config=cfg,
+            frame_id=frame_id.strip(),
+            robot_x=robot_x,
+            robot_y=robot_y,
+            floor=floor,
+            max_distance_m=max_distance_m,
+            query=query,
+            reference_at=reference_at,
+            include_blocked=bool(include_blocked),
+            limit=self._bounded_limit(limit),
+        )
+        return self._envelope(
+            access,
+            {
+                "targets": [item.to_dict() for item in targets],
+                "count": len(targets),
+                "restricted_entities_omitted": omitted,
+                "retrieval_mode": "spatiotemporal_semantic_exploration_scoring",
+                "scoring_config": {
+                    "w_temporal": cfg.w_temporal,
+                    "w_semantic": cfg.w_semantic,
+                    "stale_decay_seconds": cfg.stale_decay_seconds,
+                    "distance_scale_m": cfg.distance_scale_m,
+                },
+            },
+            evidence_ids=[eid for item in targets for eid in item.evidence_event_ids],
+            requires_revalidation=bool(targets),
+        )
+
+    def get_entity_keyframes(
+        self,
+        access: MemoryAccessContext,
+        *,
+        entity_id: str,
+        trigger: str | None = None,
+        limit: int | None = None,
+    ) -> dict[str, Any]:
+        self._validate_access(access)
+        if not isinstance(entity_id, str) or not entity_id.strip():
+            raise ValueError("entity_id must not be empty")
+        service = self._require_entity_memory()
+        entity = service.get_entity(mission_id=access.mission_id, entity_id=entity_id.strip())
+        if entity is None:
+            visible, omitted = [], 0
+        else:
+            visible, omitted = self._filter_entities(access, [entity])
+        if not visible:
+            return self._envelope(
+                access,
+                {
+                    "entity_id": entity_id.strip(),
+                    "keyframes": [],
+                    "count": 0,
+                    "truncated": False,
+                    "restricted_entities_omitted": omitted,
+                },
+                evidence_ids=[],
+                requires_revalidation=False,
+            )
+        keyframes = service.get_entity_keyframes(
+            mission_id=access.mission_id,
+            entity_id=visible[0].entity_id,
+            trigger=trigger,
+        )
+        bounded = self._bounded_limit(limit)
+        selected = keyframes[-bounded:]
+        evidence_ids = [
+            str(item["observation_event_id"])
+            for item in selected
+            if item.get("observation_event_id")
+        ]
+        return self._envelope(
+            access,
+            {
+                "entity_id": visible[0].entity_id,
+                "keyframes": selected,
+                "count": len(selected),
+                "truncated": len(keyframes) > len(selected),
+                "restricted_entities_omitted": omitted,
+            },
+            evidence_ids=evidence_ids,
+            requires_revalidation=bool(selected),
         )
 
     def get_robot_status(
@@ -2298,3 +3145,86 @@ def _validated_values(
     if invalid:
         raise ValueError(f"Invalid {field_name}: {sorted(invalid)}")
     return selected
+
+
+def _require_query_text(value: Any, name: str) -> str:
+    if not isinstance(value, str) or not value.strip() or len(value) > 256:
+        raise ValueError(f"{name} must be a non-empty string with at most 256 characters")
+    return value.strip()
+
+
+def _validate_optional_query_text(value: Any, name: str) -> str | None:
+    return None if value is None else _require_query_text(value, name)
+
+
+def _validate_zone_filter_arg(value: Any, name: str) -> str | list[str] | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return _require_query_text(value, name)
+    if isinstance(value, Sequence) and not isinstance(value, (bytes, bytearray)):
+        if not 1 <= len(value) <= 20:
+            raise ValueError(f"{name} array must contain between 1 and 20 items (omit {name} instead of passing [])")
+        return [_require_query_text(item, f"{name}[{idx}]") for idx, item in enumerate(value)]
+    raise ValueError(f"{name} must be a string or a sequence of strings")
+
+
+def _validate_semantic_robot_pose(robot_pose: Any) -> None:
+    if isinstance(robot_pose, Mapping):
+        unknown = set(robot_pose) - {"frame_id", "x", "y", "yaw"}
+        if unknown:
+            raise ValueError(f"Unknown robot_pose fields: {sorted(unknown)}")
+        if robot_pose.get("frame_id", MAP_FRAME_ID) != MAP_FRAME_ID:
+            raise ValueError(f"robot_pose frame_id must be '{MAP_FRAME_ID}'")
+        _require_finite("robot_pose.x", robot_pose.get("x"))  # type: ignore[arg-type]
+        _require_finite("robot_pose.y", robot_pose.get("y"))  # type: ignore[arg-type]
+        if "yaw" in robot_pose and robot_pose["yaw"] is not None:
+            _require_finite("robot_pose.yaw", robot_pose["yaw"])
+        return
+    if isinstance(robot_pose, Sequence) and not isinstance(robot_pose, (str, bytes, bytearray)) and len(robot_pose) in {2, 3}:
+        _require_finite("robot_pose[0]", robot_pose[0])
+        _require_finite("robot_pose[1]", robot_pose[1])
+        if len(robot_pose) == 3:
+            _require_finite("robot_pose[2]", robot_pose[2])
+        return
+    raise ValueError("robot_pose must be a (x, y[, yaw]) tuple or mapping")
+
+
+def _filter_semantic_zones(zones: list[Any], *, zone_query: str) -> list[Any]:
+    scored = [
+        (score, zone)
+        for zone in zones
+        if (score := _score_label_match(zone_query, zone.searchable_labels(), strip_location_suffixes=True)) > 0.0
+    ]
+    scored.sort(key=lambda item: (-item[0], item[1].zone_id))
+    return [zone for _, zone in scored]
+
+
+def _filter_semantic_portals(portals: list[Any], *, portal_query: str | None) -> list[Any]:
+    if portal_query is None:
+        return sorted(portals, key=lambda item: item.portal_id)
+    scored = [
+        (score, portal)
+        for portal in portals
+        if (score := _score_label_match(portal_query, portal.searchable_labels(), strip_location_suffixes=True)) > 0.0
+    ]
+    scored.sort(key=lambda item: (-item[0], item[1].portal_id))
+    return [portal for _, portal in scored]
+
+
+def _standoff_dedup_key(item: Mapping[str, Any]) -> tuple[Any, Any, Any, Any, float, float] | None:
+    standoff = item.get("standoff_pose")
+    if not isinstance(standoff, Mapping) or standoff.get("frame_id") != MAP_FRAME_ID:
+        return None
+    x = _geometry_float(standoff.get("x"))
+    y = _geometry_float(standoff.get("y"))
+    if x is None or y is None:
+        return None
+    return (
+        item.get("entity_id"),
+        item.get("portal_id"),
+        item.get("zone_id"),
+        item.get("anchor_entity_id"),
+        round(x, 3),
+        round(y, 3),
+    )

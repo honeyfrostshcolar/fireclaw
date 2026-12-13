@@ -15,8 +15,9 @@ from uuid import uuid4
 
 from fireclaw_core.infra import tomllib_compat as tomllib
 
-from fireclaw_core.agent.robot_profile import load_robot_capability_profile
+from fireclaw_core.agent.robot_profile import RobotCapabilityProfile, load_robot_capability_profile
 from fireclaw_core.deployment import (
+    RuntimeDeploymentProfile,
     apply_deployment,
     build_deployment_plan,
     load_runtime_deployment_profile,
@@ -25,6 +26,12 @@ from fireclaw_core.evaluation.artifacts import canonical_json_sha256, sha256_fil
 from fireclaw_core.infra.path_security import discover_fireclaw_project_root
 from fireclaw_core.infra.runtime_paths import resolve_fireclaw_runtime_root
 from fireclaw_core.infra.simulation_runtime import prepare_simulation_runtime
+from fireclaw_core.infra.vehicle_hardware import (
+    VehicleHardwareSnapshot,
+    check_vehicle_hardware,
+    compare_vehicle_profile,
+    write_vehicle_hardware,
+)
 
 
 SETUP_SCHEMA_VERSION = 1
@@ -73,6 +80,7 @@ def setup_fireclaw(
     simulation_preparer: Callable[..., Mapping[str, Any]] = prepare_simulation_runtime,
     real_discoverer: Any | None = None,
     real_preflight_runner: Callable[..., Any] | None = None,
+    real_hardware_snapshot: VehicleHardwareSnapshot | None = None,
 ) -> dict[str, Any]:
     """Prepare one Profile without starting a Gateway or robot action."""
 
@@ -112,6 +120,7 @@ def setup_fireclaw(
             state_dir=state_dir,
             real_discoverer=real_discoverer,
             real_preflight_runner=real_preflight_runner,
+            hardware_snapshot=real_hardware_snapshot,
         )
 
     generated = profile_path is None
@@ -209,16 +218,9 @@ def setup_fireclaw(
     }
 
 
-def _setup_real_profile(
+def _load_real_profile(
     profile_path: str | Path,
-    *,
-    runtime_root: Path,
-    state_dir: Path,
-    real_discoverer: Any | None,
-    real_preflight_runner: Callable[..., Any] | None,
-) -> dict[str, Any]:
-    """Create passive review artifacts for a real Profile without lifecycle effects."""
-
+) -> tuple[Path, RobotCapabilityProfile, RuntimeDeploymentProfile]:
     resolved_profile = _regular_profile_path(profile_path)
     if _is_generated_simulation_profile(resolved_profile):
         raise FireClawSetupError(
@@ -236,15 +238,31 @@ def _setup_real_profile(
             code="setup_profile_mode_mismatch",
             operator_action="使用 deployment.mode=real 的独立、已审查 Profile。",
         )
+    return resolved_profile, robot_profile, deployment_profile
 
-    if real_discoverer is None:
-        from fireclaw_core.config.discovery import RosGraphDiscoverer
 
-        real_discoverer = RosGraphDiscoverer()
-    discovery_report = real_discoverer.probe_ros_master()
-    discovery = dict(discovery_report.to_dict())
-    discovery["master_uri"] = _redact_uri_userinfo(
-        str(discovery.get("master_uri") or "")
+def _setup_real_profile(
+    profile_path: str | Path,
+    *,
+    runtime_root: Path,
+    state_dir: Path,
+    real_discoverer: Any | None,
+    real_preflight_runner: Callable[..., Any] | None,
+    hardware_snapshot: VehicleHardwareSnapshot | None,
+) -> dict[str, Any]:
+    """Create passive review artifacts for a real Profile without lifecycle effects."""
+
+    resolved_profile, robot_profile, deployment_profile = _load_real_profile(profile_path)
+    snapshot = hardware_snapshot or check_vehicle_hardware(
+        discoverer=real_discoverer, robot=robot_profile,
+    )
+    discovery = snapshot.discovery
+    hardware_check = compare_vehicle_profile(
+        snapshot,
+        bindings=deployment_profile.bindings,
+        declared_capabilities=robot_profile.capabilities,
+        robot=robot_profile,
+        deployment=deployment_profile,
     )
     diff = _real_discovery_diff(
         deployment_profile.bindings,
@@ -261,6 +279,7 @@ def _setup_real_profile(
         "robot_id": robot_profile.robot_id,
         "observed_at": datetime.now(timezone.utc).isoformat(),
         "discovery": discovery,
+        "hardware_check": hardware_check,
         "diff": diff,
         "applied": False,
         "robot_action_started": False,
@@ -270,6 +289,9 @@ def _setup_real_profile(
         {
             "profile_sha256": profile_sha256,
             "discovery": discovery,
+            "hardware_check": {
+                key: value for key, value in hardware_check.items() if key != "observed_at"
+            },
             "diff": diff,
         }
     )
@@ -313,6 +335,7 @@ def _setup_real_profile(
         "active_profile_state": str(active.state_path) if active is not None else None,
         "robot_id": robot_profile.robot_id,
         "discovery": discovery,
+        "hardware_check": hardware_check,
         "draft_path": str(draft_path),
         "diff": diff,
         "preflight": preflight,
@@ -420,23 +443,6 @@ def _real_discovery_diff(
             }
         )
     return result
-
-
-def _redact_uri_userinfo(value: str) -> str:
-    if not value:
-        return value
-    from urllib.parse import urlsplit, urlunsplit
-
-    try:
-        parsed = urlsplit(value)
-        if parsed.username is None and parsed.password is None:
-            return value
-        host = parsed.hostname or ""
-        if parsed.port is not None:
-            host = f"{host}:{parsed.port}"
-    except ValueError:
-        return "REDACTED_INVALID_URI"
-    return urlunsplit((parsed.scheme, host, parsed.path, parsed.query, parsed.fragment))
 
 
 def write_active_profile(
@@ -571,29 +577,194 @@ def resolve_active_profile_path(
     return load_active_profile(runtime_root=runtime_root).profile_path
 
 
+def _auto_vehicle_setup(runtime_root: str | Path | None) -> dict[str, Any]:
+    from fireclaw_core.infra.vehicle_adaptation import OBSERVER_ROLES, adapt_vehicle_inputs
+
+    root = resolve_fireclaw_runtime_root(configured=runtime_root)
+    state = _safe_child(root, "state")
+    cache = _safe_child(state, "vehicle-observer.json")
+    robot = deployment = None
+    if _safe_child(state, _ACTIVE_PROFILE_NAME).exists():
+        active = load_active_profile(runtime_root=root)
+        if active.mode == "real":
+            _, robot, deployment = _load_real_profile(active.profile_path)
+    observed = adapt_vehicle_inputs(robot=robot, deployment=deployment)
+    bindings = observed["bindings"]
+    # This file is a launch preference and a record for change notifications.
+    # Never use it as a Profile, as permission, or to select topics to read.
+    if bindings or cache.is_file():
+        previous = {}
+        if cache.is_file():
+            try:
+                saved = json.loads(cache.read_text(encoding="utf-8"))
+                if isinstance(saved, dict) and isinstance(saved.get("bindings"), dict):
+                    previous = saved["bindings"]
+            except (ValueError, OSError):
+                pass  # Rebuild a corrupt observer file from live data.
+        observed["removed"] = sorted((previous.keys() - bindings.keys()) & OBSERVER_ROLES)
+        observed["changed"] = sorted(k for k in previous.keys() & bindings.keys()
+                                     if previous[k] != bindings[k])
+        _ensure_private_directory(root)
+        _private_child_directory(root, "state")
+        _atomic_replace_json(cache, {
+            "schema_version": 1, "kind": "vehicle_observer", "read_only": True,
+            "observed_at": observed.get("observed_at"), "bindings": bindings,
+            "motion_authorized": False,
+        })
+    return {
+        "schema_version": SETUP_SCHEMA_VERSION, "kind": "fireclaw_setup", "mode": "real",
+        "status": "observing" if bindings else "waiting_for_vehicle",
+        "vehicle_adaptation": observed, "robot_action_started": False,
+        "real_robot_action_started": False, "real_robot_motion_authorized": False,
+    }
+
+
 def handle_setup(
     args: argparse.Namespace,
     *,
-    out: TextIO = sys.stdout,
+    out: TextIO | None = None,
     input_fn: Callable[[str], str] = input,
     stdin_is_tty: bool | None = None,
     manager: Any = None,
 ) -> int:
+    out = sys.stdout if out is None else out
+    mode = None
+    hardware_snapshot = None
+    pairing = False
     try:
-        mode = _resolve_setup_mode(
-            args,
-            input_fn=input_fn,
-            stdin_is_tty=stdin_is_tty,
+        hardware_only = getattr(args, "hardware_only", False)
+        vehicle_link = getattr(args, "vehicle_link", False)
+        local_only = getattr(args, "local_only", False)
+        auto_vehicle = getattr(args, "auto_vehicle", False) or vehicle_link
+        if vehicle_link and (args.json or getattr(args, "auto_vehicle", False)
+                             or getattr(args, "no_start", False)):
+            raise FireClawSetupError(
+                "Interactive pairing requires a vehicle terminal.",
+                code="vehicle_link_mode_invalid",
+                operator_action="请在小车终端运行 ./fireclaw setup 选择 2。",
+            )
+        if auto_vehicle and (hardware_only or args.mode not in {None, "real"}
+                             or args.profile is not None or getattr(args, "simulation_bundle", None)):
+            raise FireClawSetupError(
+                "Automatic vehicle setup cannot be combined with manual or other setup paths.",
+                code="auto_vehicle_mode_invalid",
+                operator_action="在小车本机单独运行 fireclaw setup --auto-vehicle。",
+            )
+        if hardware_only and args.mode not in {None, "real"}:
+            raise FireClawSetupError(
+                "Vehicle hardware check requires real mode.",
+                code="vehicle_hardware_mode_invalid",
+                operator_action="在车端运行 fireclaw setup --hardware-only。",
+            )
+        mode = "real" if hardware_only or auto_vehicle else _resolve_setup_mode(
+            args, input_fn=input_fn, stdin_is_tty=stdin_is_tty,
         )
         interactive = (
             sys.stdin.isatty() if stdin_is_tty is None else stdin_is_tty
         ) and not args.json
+        if hardware_only:
+            vehicle = _load_real_profile(args.profile) if args.profile is not None else None
+            snapshot = check_vehicle_hardware(robot=vehicle[1]) if vehicle else check_vehicle_hardware()
+            hardware_check = snapshot.report
+            if vehicle is not None:
+                _, robot, deployment = vehicle
+                hardware_check = compare_vehicle_profile(
+                    snapshot,
+                    bindings=deployment.bindings,
+                    declared_capabilities=robot.capabilities,
+                    robot=robot,
+                    deployment=deployment,
+                )
+            _write_setup_result(
+                {
+                    "schema_version": SETUP_SCHEMA_VERSION,
+                    "kind": "fireclaw_setup",
+                    "mode": "real",
+                    "status": "hardware_checked",
+                    "hardware_check": hardware_check,
+                    "robot_action_started": False,
+                    "real_robot_action_started": False,
+                    "real_robot_motion_authorized": False,
+                },
+                json_output=args.json,
+                out=out,
+            )
+            return 0
+        if auto_vehicle or (mode == "real" and args.mode is None and args.profile is None):
+            from fireclaw_core.infra.vehicle_adaptation import write_vehicle_adaptation
+
+            pairing = (vehicle_link or not auto_vehicle) and not getattr(args, "no_start", False)
+            terminal = interactive and out.isatty()
+            if vehicle_link and not terminal:
+                raise ValueError("请在小车的交互式终端打开配对窗口，配对码不能输出到日志。")
+            if not args.json:
+                if pairing:
+                    print("\n车端 1/3　检查硬件与传感器（只读）", file=out)
+                print("正在识别设备并检查数据，请稍候…", file=out, flush=True)
+            result = _auto_vehicle_setup(args.runtime_root)
+            if args.json:
+                _write_setup_result(result, json_output=True, out=out)
+            else:
+                write_vehicle_adaptation(result["vehicle_adaptation"], out=out)
+                if pairing and terminal:
+                    from fireclaw_core.infra.pairing_setup import run_vehicle_link
+
+                    print("\n车端 2/3　开启只读通信。即使传感器待确认，也可以先配对。", file=out)
+                    run_vehicle_link(args.runtime_root, result["vehicle_adaptation"], out=out,
+                                     local_only=local_only)
+            return 0
+        if mode == "station":
+            from fireclaw_core.infra.station_setup import configure_station, read_station_inputs
+
+            pairing = interactive and args.profile is None
+            if pairing:
+                from fireclaw_core.infra.pairing_setup import pair_station
+
+                station = pair_station(args.runtime_root, input_fn=input_fn, out=out, local_only=local_only)
+                if station is None:
+                    print("已取消配对，原有连接未改变。", file=out)
+                    return 0
+                from fireclaw_core.infra.onboarding import remember_role
+
+                remember_role(station.home.parent, "station", local_only=local_only)
+            else:
+                station_profile, token = read_station_inputs(
+                    profile_path=args.profile, interactive=interactive, input_fn=input_fn, out=out,
+                )
+                station = configure_station(
+                    station_profile, runtime_root=args.runtime_root, token=token,
+                )
+            result = {
+                "schema_version": SETUP_SCHEMA_VERSION,
+                "kind": "fireclaw_setup",
+                "mode": "station",
+                "status": "connected",
+                "profile_path": str(station.profile_path),
+                "robot_id": station.robot.robot_id,
+                "gateway_url": station.robot.base_url,
+                "next_command": "fireclaw station",
+                "robot_action_started": False,
+                "real_robot_action_started": False,
+            }
+            _write_setup_result(result, json_output=args.json, out=out)
+            if interactive and not getattr(args, "no_start", False):
+                from fireclaw_core.mission.mission_cli import main
+
+                argv = ["station", "--runtime-root", str(station.home.parent)]
+                if getattr(args, "no_browser", False):
+                    argv.append("--no-browser")
+                return main(argv)
+            return 0
         profile_path = args.profile
         if mode == "real" and profile_path is None and interactive:
+            hardware_snapshot = check_vehicle_hardware()
+            write_vehicle_hardware(hardware_snapshot.report, out=out)
             entered = input_fn(
-                "请输入已经人工审查的 real Robot Profile 路径（回车取消）："
+                "\n请输入已经人工审查的车端配置文件路径，或按回车结束检查。\n"
             ).strip()
-            profile_path = Path(entered).expanduser() if entered else None
+            if not entered:
+                return 0
+            profile_path = Path(entered.strip('"')).expanduser()
         result = setup_fireclaw(
             mode=mode,
             profile_path=profile_path,
@@ -601,6 +772,7 @@ def handle_setup(
             source_root=args.source_root,
             simulation_bundle_path=getattr(args, "simulation_bundle", None),
             deploy=(not args.no_deploy and mode == "simulation"),
+            real_hardware_snapshot=hardware_snapshot,
         )
         should_start = (
             mode == "simulation"
@@ -615,7 +787,9 @@ def handle_setup(
                 timeout=float(getattr(args, "startup_timeout", 15.0)),
                 browser=not getattr(args, "no_browser", False),
             )
-    except (OSError, ValueError) as exc:
+    except (EOFError, KeyboardInterrupt, OSError, ValueError, ImportError) as exc:
+        if pairing and isinstance(exc, ImportError):
+            exc = ValueError("当前安装缺少配对组件，请使用新版完整便携包。")
         result = {
             "schema_version": SETUP_SCHEMA_VERSION,
             "kind": "fireclaw_setup",
@@ -625,7 +799,13 @@ def handle_setup(
             "operator_action": getattr(
                 exc,
                 "operator_action",
-                "根据错误修复依赖或 Profile 后重新运行 fireclaw setup。",
+                (
+                    "请在小车上保持车端窗口打开，在同一网络运行 ./fireclaw setup 重新配对。"
+                    if pairing else
+                    "请核对部署人员交付的上位机配置与凭据，再运行 fireclaw setup。"
+                    if mode == "station"
+                    else "根据错误修复依赖或 Profile 后重新运行 fireclaw setup。"
+                ),
             ),
             "robot_action_started": False,
             "real_robot_action_started": False,
@@ -633,7 +813,10 @@ def handle_setup(
         }
         _write_setup_result(result, json_output=args.json, out=out)
         return 2
-    _write_setup_result(result, json_output=args.json, out=out)
+    _write_setup_result(
+        result, json_output=args.json, out=out,
+        show_hardware_inventory=hardware_snapshot is None,
+    )
     return 0
 
 
@@ -655,17 +838,20 @@ def _resolve_setup_mode(
     answer = input_fn(
         "选择使用方式：\n"
         "  1. 仿真体验（推荐，不连接真实机器人）\n"
-        "  2. 连接真实机器人（仅验证已有 Profile）\n"
-        "请输入 1 或 2 [1]："
+        "  2. 车端设置（检查硬件，开启只读服务并显示配对码）\n"
+        "  3. 上位机设置（搜索小车并配对）\n"
+        "请输入 1、2 或 3 [1]："
     ).strip()
     if answer in {"", "1"}:
         return "simulation"
     if answer == "2":
         return "real"
+    if answer == "3":
+        return "station"
     raise FireClawSetupError(
-        "Setup selection must be 1 or 2.",
+        "Setup selection must be 1, 2 or 3.",
         code="setup_selection_invalid",
-        operator_action="重新运行 fireclaw setup 并输入 1 或 2。",
+        operator_action="重新运行 fireclaw setup 并输入 1、2 或 3。",
     )
 
 
@@ -674,6 +860,7 @@ def _write_setup_result(
     *,
     json_output: bool,
     out: TextIO,
+    show_hardware_inventory: bool = True,
 ) -> None:
     if json_output:
         print(json.dumps(dict(result), ensure_ascii=False, indent=2), file=out)
@@ -685,7 +872,30 @@ def _write_setup_result(
         print("FireClaw 已采取：保留现有配置，不绕过校验。", file=out)
         print(f"下一步：{result.get('operator_action')}", file=out)
         return
+    if result.get("status") == "hardware_checked":
+        write_vehicle_hardware(result["hardware_check"], out=out)
+        return
+    if result.get("mode") == "real":
+        blocked = result.get("status") == "blocked"
+        print("车端配置预检存在阻断项" if blocked else "车端配置预检完成，等待人工审查", file=out)
+        print(f"  本次检查的配置文件  {result.get('profile_path')}", file=out)
+        if isinstance(hardware_check := result.get("hardware_check"), Mapping):
+            write_vehicle_hardware(
+                hardware_check, out=out, show_inventory=show_hardware_inventory,
+            )
+        for check in result.get("preflight", {}).get("checks", []):
+            if check.get("status") == "fail":
+                print(f"  待处理  {check['id']}  {check['message']}", file=out)
+        print(f"  供部署人员审查的草稿  {result.get('draft_path')}", file=out)
+        if blocked:
+            print("请联系部署人员处理上述问题。原有配置保持不变。", file=out)
+        print("本次设置未启动车辆。运行前请完成现场安全验收。", file=out)
+        return
     print("FireClaw 设置完成", file=out)
+    if result.get("mode") == "station":
+        print(f"已通过 HTTPS 核验车端 {result.get('robot_id')}。", file=out)
+        print(f"下次打开控制台可运行 {result.get('next_command')}。", file=out)
+        return
     print(f"\n✓ 当前模式：{result.get('mode')}", file=out)
     print(f"✓ 当前 Profile：{result.get('profile_path')}", file=out)
     print("✓ 未启动任何真实机器人动作", file=out)
@@ -693,9 +903,6 @@ def _write_setup_result(
         opened = result.get("lifecycle", {}).get("open", {})
         print(f"✓ 仿真 Gateway：{opened.get('url', 'UNKNOWN')}", file=out)
         print("\n首次使用闭环已完成；重复运行同一命令会复用已验证 release。", file=out)
-    elif result.get("mode") == "real":
-        print(f"✓ 被动发现草稿：{result.get('draft_path')}", file=out)
-        print("\n下一步：人工审查 discovery diff 与 preflight；setup 不会启动或运动实机。", file=out)
     else:
         print(f"\n下一步：{result.get('next_command')}", file=out)
 

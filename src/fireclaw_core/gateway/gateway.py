@@ -63,7 +63,11 @@ from fireclaw_core.gateway.transport import (
 )
 from fireclaw_core.gateway.control import AuthorizationRequest, ControlPolicy, OperatorContext, operator_from_payload
 from fireclaw_core.memory.memory import JsonlMemoryStore
-from fireclaw_core.memory.embodied_memory import EmbodiedMemoryProducer, EmbodiedMemoryStore
+from fireclaw_core.memory.embodied_memory import (
+    EmbodiedMemoryProducer,
+    EmbodiedMemoryStore,
+    SpatialMemoryContext,
+)
 from fireclaw_core.memory.world_scope import WorldMemoryScope, report_world_memory_status
 from fireclaw_core.memory.robot_memory import RobotMemoryRecorder
 from fireclaw_core.memory.working_memory import EmbodiedWorkingMemory
@@ -283,15 +287,13 @@ def apply_gateway_dry_run_to_robot(robot: Any, dry_run: bool) -> None:
             logging.warning("Failed to apply gateway dry_run=%s to robot adapter", dry_run, exc_info=True)
 
 
-def attach_profile_sensor_discovery(robot: Any, profile: Any) -> None:
+def attach_profile_sensor_discovery(robot: Any, profile: Any, *, matcher=None) -> None:
     """Attach sensor discovery backend to the robot adapter when the profile enables it."""
-    if profile is None:
-        return
-    if not profile.sensor_discovery.enabled:
+    if profile is None and matcher is None:
         return
     from fireclaw_core.sensors.backends import create_profile_sensor_discovery_backend
 
-    backend = create_profile_sensor_discovery_backend(profile)
+    backend = create_profile_sensor_discovery_backend(profile, matcher=matcher)
     if backend is None:
         return
     setattr(robot, "sensor_discovery", backend)
@@ -344,7 +346,6 @@ class FireClawGateway:
             )
         self.robot = create_robot_adapter(resolved_config.adapter, resolved_config.robot_id, config_path=resolved_config.ros1_config_path)
         apply_gateway_dry_run_to_robot(self.robot, resolved_config.dry_run)
-        attach_profile_sensor_discovery(self.robot, self.robot_profile)
         self._robot_runtime_state: dict[str, Any] = {
             "schema_version": 1,
             "status": "not_required",
@@ -558,7 +559,7 @@ class FireClawGateway:
         from fireclaw_core.plugin.plugin_host import FireClawPluginHost
 
         host = FireClawPluginHost()
-        load_fireclaw_extensions(
+        report = load_fireclaw_extensions(
             host,
             self.config.extension_paths,
             mode=self.config.deployment_profile.mode,
@@ -573,6 +574,22 @@ class FireClawGateway:
         )
         if errors:
             raise ValueError("Invalid robot profile: " + "; ".join(errors))
+        matcher = None
+        if self.config.adapter == "ros1" and not self.config.dry_run:
+            from fireclaw_core.sensors.tool_matching import HardwareMatcher
+
+            bound = HardwareMatcher.bind(
+                [item.manifest for item in report.discovered],
+                mode=self.config.deployment_profile.mode,
+                profile=self.robot_profile,
+                configs=self.config.plugin_configs,
+                active={item.contribution_id: item.owner_plugin_id
+                        for item in host.contributions("physical_capability")},
+            )
+            if bound.tools:
+                matcher = bound
+                self.robot.hardware_matcher = matcher
+        attach_profile_sensor_discovery(self.robot, self.robot_profile, matcher=matcher)
         self._gateway_plugin_host = host
 
     def _discover_stop_evidence_providers(
@@ -683,10 +700,25 @@ class FireClawGateway:
                 record=self._record_plugin_observation,
                 runtime_mode=self.config.embodied_runtime_mode,
                 completion_timeout_seconds=self._observation_completion_timeout(),
+                depth_grounding_enabled=self._visual_depth_grounding_enabled(),
+                record_interaction=self._record_plugin_interaction,
+                list_active_entities=self._list_active_entities_for_plugin,
+                get_entity_keyframes=self._get_entity_keyframes_for_plugin,
             ))
         if observation_scope is not None:
             services["fireclaw.robot-observation.scope"] = dict(observation_scope)
         return services
+
+    def _visual_depth_grounding_enabled(self) -> bool:
+        if self.config.embodied_runtime_mode != "simulation":
+            return False
+        plugin_cfg = self.config.plugin_configs.get("fireclaw.perception.rgb-vlm")
+        if not isinstance(plugin_cfg, Mapping):
+            return False
+        return (
+            plugin_cfg.get("enabled") is True
+            and plugin_cfg.get("depth_grounding_enabled") is True
+        )
 
     def _observation_completion_timeout(self) -> float:
         return min(60.0, self.config.robot_agent_provider_timeout_seconds)
@@ -713,21 +745,356 @@ class FireClawGateway:
             raise ValueError("invalid_visual_completion")
         return result.content or ""
 
+    def _validate_grounded_visual_payload(self, payload: Mapping[str, Any]) -> tuple[str, int]:
+        if "pose" in payload:
+            raise ValueError("visual_observation_top_level_pose_forbidden")
+        position_status = payload.get("position_status")
+        if position_status not in {"unknown", "grounded", "partial"}:
+            raise ValueError("invalid_visual_position_status")
+        camera_pose = payload.get("camera_pose")
+        if camera_pose is not None:
+            if not isinstance(camera_pose, Mapping):
+                raise ValueError("invalid_visual_camera_pose")
+            camera_spatial = SpatialMemoryContext.from_dict(dict(camera_pose))
+            if (
+                self.config.world_scope is not None
+                and camera_spatial.frame_id != self.config.world_scope.frame_id
+            ):
+                raise ValueError("visual_camera_pose_frame_mismatch")
+        entities = payload.get("entities", [])
+        if not isinstance(entities, list):
+            raise ValueError("invalid_visual_entities")
+        grounded_count = 0
+        for entity in entities:
+            if not isinstance(entity, Mapping):
+                raise ValueError("invalid_visual_entity")
+            if any(key in entity for key in ("x", "y", "z", "yaw", "frame_id")):
+                raise ValueError("visual_object_grounding_loose_coordinates")
+            attrs = entity.get("attributes") or {}
+            if not isinstance(attrs, Mapping):
+                raise ValueError("invalid_visual_entity_attributes")
+            entity_pose = entity.get("pose")
+            if entity_pose is not None:
+                if not isinstance(entity_pose, Mapping):
+                    raise ValueError("invalid_grounded_visual_entity")
+                spatial = SpatialMemoryContext.from_dict(dict(entity_pose))
+                if (
+                    self.config.world_scope is not None
+                    and spatial.frame_id != self.config.world_scope.frame_id
+                ):
+                    raise ValueError("visual_object_grounding_frame_mismatch")
+                if (
+                    attrs.get("position_status") != "grounded"
+                    or attrs.get("grounding") != "aligned_depth_median"
+                    or attrs.get("authority") != "advisory"
+                ):
+                    raise ValueError("invalid_grounded_visual_entity")
+                grounded_count += 1
+            elif attrs.get("position_status", "unknown") != "unknown":
+                raise ValueError("invalid_ungrounded_visual_entity")
+        if (position_status == "unknown" and grounded_count > 0) or (
+            position_status in {"grounded", "partial"} and grounded_count == 0
+        ):
+            raise ValueError("inconsistent_visual_position_status")
+        return str(position_status), grounded_count
+
+    def _list_active_entities_for_plugin(self, scope: Mapping[str, str]) -> list[dict[str, Any]]:
+        if self.entity_memory is None:
+            return []
+        mission_id = str(scope.get("mission_id") or "").strip()
+        if not mission_id:
+            return []
+        entities = self.entity_memory.list_entities(mission_id=mission_id)
+        return [
+            {
+                "entity_id": entity.entity_id,
+                "canonical_name": entity.canonical_name,
+                "aliases": list(entity.aliases),
+                "entity_kind": entity.entity_kind,
+                "status": entity.status,
+                "current_pose": entity.current_pose.to_dict() if entity.current_pose is not None else None,
+                "tracking_ids": list(entity.tracking_keys),
+                "properties": dict(entity.properties),
+            }
+            for entity in entities
+            if entity.status != "stale"
+        ]
+
+    def _get_entity_keyframes_for_plugin(
+        self,
+        scope: Mapping[str, str],
+        entity_id: str,
+        trigger: str | None = None,
+    ) -> list[dict[str, Any]]:
+        if self.entity_memory is None:
+            return []
+        mission_id = str(scope.get("mission_id") or "").strip()
+        if not mission_id or not isinstance(entity_id, str) or not entity_id.strip():
+            return []
+        return self.entity_memory.get_entity_keyframes(
+            mission_id=mission_id,
+            entity_id=entity_id.strip(),
+            trigger=trigger.strip() if isinstance(trigger, str) and trigger.strip() else None,
+        )
+
+    def _record_plugin_interaction(
+        self,
+        scope: Mapping[str, str],
+        payload: dict[str, Any],
+        observed_at: str,
+    ) -> str | None:
+        if payload.get("authority") != "advisory":
+            raise ValueError("interaction_update_requires_advisory_authority")
+        forbidden_keys = {"pose", "x", "y", "z", "yaw", "frame_id"}
+        if forbidden_keys & set(payload):
+            raise ValueError("interaction_update_forbids_coordinates")
+        if payload.get("interaction_kind") == "visibility_resolution":
+            return self._record_visibility_resolution(scope, payload, observed_at)
+        if payload.get("interaction_kind") == "keyframe_inspection":
+            return self._record_keyframe_inspection(scope, payload, observed_at)
+        outcome = payload.get("outcome_attribution")
+        if outcome not in {"succeeded", "execution_failure", "environment_constraint"}:
+            raise ValueError("invalid_interaction_outcome_attribution")
+        props = payload.get("properties_updates") or {}
+        if not isinstance(props, Mapping):
+            raise ValueError("invalid_interaction_properties_updates")
+        allowed_props = {
+            "accessible", "blocked", "locked", "openable",
+            "passable", "pickable", "pushable", "fullness", "contents_summary",
+        }
+        cleaned_props: dict[str, dict[str, Any]] = {}
+        for key, value in props.items():
+            if key in forbidden_keys or key not in allowed_props or not isinstance(value, Mapping):
+                raise ValueError(f"invalid_interaction_property:{key}")
+            conf = value.get("confidence", 0.5)
+            if isinstance(conf, bool) or not isinstance(conf, (int, float)) or not isfinite(float(conf)):
+                raise ValueError(f"invalid_interaction_property_confidence:{key}")
+            cleaned_props[str(key)] = {
+                "value": value.get("value"),
+                "confidence": min(max(float(conf), 0.0), 0.7),
+                "source": "interaction",
+                "reasoning": str(value.get("reasoning") or "")[:240],
+            }
+
+        mission_id = str(scope["mission_id"])
+        task_id = str(scope["task_id"])
+        session_id = str(scope.get("session_id") or mission_id)
+        outcome_event_id: str | None = None
+        if self._skill_memory_producer is not None and self.config.embodied_runtime_mode is not None:
+            outcome_event = self._skill_memory_producer.record_event(
+                mission_id=mission_id,
+                event_type="outcome",
+                evidence_kind="runtime_evidence",
+                payload={
+                    **{k: v for k, v in payload.items() if k != "properties_updates"},
+                    "properties_updates": cleaned_props,
+                    "authority": "advisory",
+                },
+                runtime_mode=self.config.embodied_runtime_mode,
+                source_type="interaction_analyzer",
+                robot_id=self.config.robot_id,
+                subtask_id=task_id,
+                observed_at=observed_at,
+            )
+            outcome_event_id = outcome_event.event_id
+
+        target_entity_id = payload.get("target_entity_id")
+        if (
+            isinstance(target_entity_id, str)
+            and target_entity_id.strip()
+            and self.entity_memory is not None
+        ):
+            entity_id = target_entity_id.strip()
+            if self.entity_memory.get_entity(mission_id=mission_id, entity_id=entity_id) is not None:
+                history_entry = {
+                    "skill_name": payload.get("skill_name"),
+                    "operation_id": payload.get("operation_id"),
+                    "execution_status": payload.get("execution_status"),
+                    "outcome_attribution": outcome,
+                    "analysis_source": payload.get("analysis_source"),
+                    "summary": payload.get("summary"),
+                    "failure_reason": payload.get("failure_reason"),
+                    "retry_recommended": bool(payload.get("retry_recommended", False)),
+                    "pre_image_sha256": payload.get("pre_image_sha256"),
+                    "post_image_sha256": payload.get("post_image_sha256"),
+                    "observed_at": observed_at,
+                }
+                self.entity_memory.record_interaction_update(
+                    mission_id=mission_id,
+                    entity_id=entity_id,
+                    properties_updates=cleaned_props,
+                    task_history_entry=history_entry,
+                    observed_at=observed_at,
+                    outcome_event_id=outcome_event_id,
+                    robot_id=self.config.robot_id,
+                    subtask_id=task_id,
+                )
+
+        self._append_event(
+            task_id=task_id,
+            session_id=session_id,
+            type="perception.interaction_analyzed",
+            payload={
+                "outcome_event_id": outcome_event_id,
+                "outcome_attribution": outcome,
+                "analysis_source": payload.get("analysis_source"),
+                "target_entity_id": target_entity_id,
+                "skill_name": payload.get("skill_name"),
+                "retry_recommended": bool(payload.get("retry_recommended", False)),
+                "authority": "advisory",
+            },
+        )
+        return outcome_event_id
+
+    def _record_visibility_resolution(
+        self,
+        scope: Mapping[str, str],
+        payload: dict[str, Any],
+        observed_at: str,
+    ) -> str | None:
+        action = payload.get("resolution_action")
+        if action not in {"mark_stale", "reobserve"}:
+            raise ValueError("invalid_visibility_resolution_action")
+        target_entity_id = payload.get("entity_id")
+        if not isinstance(target_entity_id, str) or not target_entity_id.strip():
+            raise ValueError("invalid_visibility_resolution_entity_id")
+        entity_id = target_entity_id.strip()
+        reason = str(payload.get("reason") or f"visibility_{action}").strip()[:240]
+        mission_id = str(scope["mission_id"])
+        task_id = str(scope["task_id"])
+        session_id = str(scope.get("session_id") or mission_id)
+        resolution_event_id: str | None = None
+        if self.entity_memory is not None and self.entity_memory.get_entity(
+            mission_id=mission_id, entity_id=entity_id
+        ) is not None:
+            if action == "mark_stale":
+                resolution_event_id = self.entity_memory.mark_entity_stale(
+                    mission_id=mission_id,
+                    entity_id=entity_id,
+                    reason=reason,
+                    observed_at=observed_at,
+                    robot_id=self.config.robot_id,
+                    subtask_id=task_id,
+                )
+            else:
+                resolution_event_id = self.entity_memory.reobserve_entity(
+                    mission_id=mission_id,
+                    entity_id=entity_id,
+                    reason=reason,
+                    observed_at=observed_at,
+                    robot_id=self.config.robot_id,
+                    subtask_id=task_id,
+                )
+        self._append_event(
+            task_id=task_id,
+            session_id=session_id,
+            type="perception.visibility_updated",
+            payload={
+                "resolution_event_id": resolution_event_id,
+                "resolution_action": action,
+                "entity_id": entity_id,
+                "reason": reason,
+                "authority": "advisory",
+            },
+        )
+        return resolution_event_id
+
+    def _record_keyframe_inspection(
+        self,
+        scope: Mapping[str, str],
+        payload: dict[str, Any],
+        observed_at: str,
+    ) -> str | None:
+        entity_id = payload.get("entity_id")
+        question = payload.get("question")
+        answer = payload.get("answer")
+        if not isinstance(entity_id, str) or not entity_id.strip():
+            raise ValueError("invalid_keyframe_inspection_entity_id")
+        if not isinstance(question, str) or not question.strip():
+            raise ValueError("invalid_keyframe_inspection_question")
+        if not isinstance(answer, str) or not answer.strip():
+            raise ValueError("invalid_keyframe_inspection_answer")
+        conf = payload.get("confidence", 0.5)
+        if isinstance(conf, bool) or not isinstance(conf, (int, float)) or not isfinite(float(conf)):
+            raise ValueError("invalid_keyframe_inspection_confidence")
+        details = payload.get("observed_details") or {}
+        if not isinstance(details, Mapping):
+            raise ValueError("invalid_keyframe_inspection_details")
+        forbidden_detail_keys = {"pose", "x", "y", "z", "yaw", "frame_id", "map_x", "map_y", "world_pose"}
+        if forbidden_detail_keys & {str(k).casefold() for k in details}:
+            raise ValueError("inspection_forbids_coordinates")
+        derived = tuple(
+            str(eid).strip()
+            for eid in (payload.get("source_observation_event_ids") or ())
+            if isinstance(eid, str) and eid.strip()
+        )
+        mission_id = str(scope["mission_id"])
+        task_id = str(scope["task_id"])
+        session_id = str(scope.get("session_id") or mission_id)
+        event_id: str | None = None
+        if self.robot_memory_recorder is not None:
+            record_payload = {
+                "observation_kind": "rgb_vlm_keyframe_inspection",
+                "entity_id": entity_id.strip(),
+                "question": question.strip()[:300],
+                "answer": answer.strip()[:500],
+                "confidence": min(max(float(conf), 0.0), 0.7),
+                "sufficient_evidence": bool(payload.get("sufficient_evidence", False)),
+                "cited_relative_paths": [
+                    str(p) for p in (payload.get("cited_relative_paths") or ())
+                    if isinstance(p, str)
+                ],
+                "observed_details": {
+                    str(k)[:40]: str(v)[:160] for k, v in details.items()
+                },
+                "authority": "advisory",
+            }
+            event_id = self.robot_memory_recorder.record_keyframe_inspection(
+                mission_id=mission_id,
+                robot_id=self.config.robot_id,
+                subtask_id=task_id,
+                payload=record_payload,
+                observed_at=observed_at,
+                derived_from=derived,
+            )
+        self._append_event(
+            task_id=task_id,
+            session_id=session_id,
+            type="perception.keyframe_inspected",
+            payload={
+                "event_id": event_id,
+                "entity_id": entity_id.strip(),
+                "cited_relative_paths": [
+                    str(p) for p in (payload.get("cited_relative_paths") or ())
+                    if isinstance(p, str)
+                ],
+                "sufficient_evidence": bool(payload.get("sufficient_evidence", False)),
+                "authority": "advisory",
+            },
+        )
+        return event_id
+
     def _record_plugin_observation(
         self, scope: Mapping[str, str], payload: dict[str, Any], observed_at: str,
     ) -> str | None:
         recorder = self.robot_memory_recorder
         if recorder is None:
             return None
-        # This stage deliberately has no object/world grounding. Even a
-        # trusted extension must not silently inject a visual navigation pose.
-        if payload.get("authority") != "advisory" or payload.get("position_status") != "unknown":
-            raise ValueError("visual_observation_requires_advisory_unknown_position")
-        if "pose" in payload or any(
-            "pose" in entity or any(key in entity for key in ("x", "y", "z", "yaw", "frame_id"))
-            for entity in payload.get("entities", [])
-        ):
-            raise ValueError("visual_object_grounding_not_enabled")
+        if payload.get("authority") != "advisory":
+            raise ValueError("visual_observation_requires_advisory_authority")
+        if not self._visual_depth_grounding_enabled():
+            # RGB-only stage deliberately has no object/world grounding. Even a
+            # trusted extension must not silently inject a visual navigation pose.
+            if payload.get("position_status") != "unknown":
+                raise ValueError("visual_observation_requires_advisory_unknown_position")
+            if "pose" in payload or "camera_pose" in payload or any(
+                "pose" in entity or any(key in entity for key in ("x", "y", "z", "yaw", "frame_id"))
+                for entity in payload.get("entities", [])
+            ):
+                raise ValueError("visual_object_grounding_not_enabled")
+            position_status, grounded_count = "unknown", 0
+        else:
+            position_status, grounded_count = self._validate_grounded_visual_payload(payload)
         event_id = recorder.record_visual_observation(
             mission_id=scope["mission_id"], subtask_id=scope["task_id"],
             robot_id=self.config.robot_id, sensor_id="rgb_camera", payload=payload,
@@ -739,8 +1106,9 @@ class FireClawGateway:
             payload={"event_id": event_id, "status": payload.get("status"),
                      "summary": payload.get("summary"), "reason": payload.get("reason"),
                      "entity_candidates": len(payload.get("entities", [])),
+                     "grounded_entities": grounded_count,
                      "image_sha256": payload.get("image", {}).get("sha256"),
-                     "position_status": "unknown", "authority": "advisory"},
+                     "position_status": position_status, "authority": "advisory"},
         )
         return event_id
 
@@ -2221,6 +2589,7 @@ class FireClawGateway:
             return RobotAgentRuntime(planner=DeterministicRobotAgentPlanner())
         if self.config.robot_agent_planner == "llm":
             runtime = build_provider_runtime(
+                provider_name=self.config.robot_agent_provider_name,
                 provider_base_url=self.config.robot_agent_provider_base_url,
                 provider_api_key=self.config.robot_agent_provider_api_key,
                 provider_timeout_seconds=(

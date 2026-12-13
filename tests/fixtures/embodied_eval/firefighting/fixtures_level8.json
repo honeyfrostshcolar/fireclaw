@@ -1,0 +1,369 @@
+{
+  "fixture_version": "0.1.0",
+  "suite_id": "firefighting-curriculum-level8-assets",
+  "suite_version": "0.1.0",
+  "split": "development",
+  "models": {
+    "fire_extinguisher_red": {
+      "shape": "cylinder",
+      "size": [0.11, 0.44],
+      "pose": [0.35, 2.75, 0.22],
+      "rgba": [0.88, 0.05, 0.05, 1.0],
+      "entity_kind": "equipment",
+      "label": "红色灭火器 / red fire extinguisher cylinder",
+      "acceptable_descriptions": ["灭火器", "红色灭火器", "red fire extinguisher", "fire extinguisher"]
+    },
+    "blue_supply_barrel": {
+      "shape": "cylinder",
+      "size": [0.12, 0.42],
+      "pose": [-3.00, 0.0, 0.21],
+      "rgba": [0.05, 0.18, 0.88, 1.0],
+      "entity_kind": "equipment",
+      "label": "蓝色物资桶 / blue cylindrical supply barrel",
+      "acceptable_descriptions": ["蓝色物资桶", "蓝桶", "蓝色圆柱物", "blue barrel", "blue supply barrel"]
+    },
+    "rescue_crate_orange": {
+      "shape": "box",
+      "size": [0.28, 0.28, 0.34],
+      "pose": [-2.10, 0.0, 0.17],
+      "rgba": [0.95, 0.42, 0.05, 1.0],
+      "entity_kind": "equipment",
+      "label": "橙色救援箱 / orange rescue crate",
+      "acceptable_descriptions": ["橙色救援箱", "橙色箱子", "那箱东西", "orange crate", "orange rescue crate"]
+    },
+    "hazmat_drum_yellow": {
+      "shape": "cylinder",
+      "size": [0.14, 0.46],
+      "pose": [-1.55, 2.85, 0.23],
+      "rgba": [0.92, 0.80, 0.04, 1.0],
+      "entity_kind": "hazardous_material",
+      "label": "黄色危化桶 / yellow hazmat drum",
+      "acceptable_descriptions": ["黄色危化桶", "黄色危险品桶", "危化桶", "yellow hazmat drum", "yellow drum"]
+    },
+    "casualty_marker_red": {
+      "shape": "box",
+      "size": [0.22, 0.32, 0.42],
+      "pose": [3.35, -1.75, 0.21],
+      "rgba": [0.85, 0.04, 0.15, 1.0],
+      "entity_kind": "victim",
+      "label": "红色伤员标识 / red casualty rescue marker",
+      "acceptable_descriptions": ["伤员", "伤员标记", "红色伤员标识", "casualty marker", "red casualty marker"]
+    },
+    "hidden_red_crate": {
+      "shape": "box",
+      "size": [0.26, 0.26, 0.36],
+      "pose": [-3.70, 2.32, 0.18],
+      "rgba": [0.86, 0.05, 0.05, 1.0],
+      "entity_kind": "equipment",
+      "label": "红色救援箱 / red rescue supply crate",
+      "acceptable_descriptions": ["红色救援箱", "红箱子", "红箱", "red crate", "hidden red crate"]
+    },
+    "red_crate_east": {
+      "shape": "box",
+      "size": [0.26, 0.26, 0.36],
+      "pose": [2.95, 1.35, 0.18],
+      "rgba": [0.86, 0.05, 0.05, 1.0],
+      "entity_kind": "equipment",
+      "label": "东屋红色救援箱 / east storage red rescue crate",
+      "acceptable_descriptions": ["红色救援箱", "红箱子", "红箱", "red crate", "东屋红箱"]
+    },
+    "occlusion_screen": {
+      "shape": "box",
+      "size": [0.06, 0.62, 0.50],
+      "pose": [-0.50, -0.60, 0.25],
+      "rgba": [0.35, 0.35, 0.38, 1.0],
+      "entity_kind": "obstacle",
+      "label": "opaque gray occlusion screen",
+      "acceptable_descriptions": ["灰色遮挡板", "灰色隔板", "occlusion screen", "gray screen"]
+    },
+    "corridor_blocker_door": {
+      "shape": "box",
+      "size": [0.14, 1.40, 0.55],
+      "pose": [1.40, 2.15, 0.275],
+      "rgba": [0.50, 0.28, 0.10, 1.0],
+      "entity_kind": "exit",
+      "label": "closed fire door blocking doorway",
+      "acceptable_descriptions": ["封闭防火门", "通道阻挡门", "closed door", "blocked entrance"]
+    },
+    "fire_hotspot_red_orange": {
+      "shape": "cylinder",
+      "size": [0.14, 0.44],
+      "pose": [3.40, 2.25, 0.22],
+      "rgba": [0.98, 0.26, 0.02, 1.0],
+      "entity_kind": "fire_source",
+      "label": "明火热点 / crimson-orange active fire hotspot",
+      "acceptable_descriptions": ["明火点", "着火点", "火源", "fire hotspot", "active fire"]
+    },
+    "smoke_plume_dark": {
+      "shape": "cylinder",
+      "size": [0.15, 0.56],
+      "pose": [-3.55, 2.70, 0.28],
+      "rgba": [0.16, 0.17, 0.20, 1.0],
+      "entity_kind": "smoke_source",
+      "label": "浓烟羽流 / dark charcoal smoke plume",
+      "acceptable_descriptions": ["浓烟", "冒烟点", "烟雾", "smoke plume", "dark smoke"]
+    },
+    "collapse_debris_block": {
+      "shape": "box",
+      "size": [0.24, 1.25, 0.52],
+      "pose": [1.40, 2.15, 0.26],
+      "rgba": [0.46, 0.36, 0.24, 1.0],
+      "entity_kind": "obstacle",
+      "label": "坍塌障碍物 / doorway collapse debris block",
+      "acceptable_descriptions": ["坍塌障碍", "门口碎石堵挡", "堵死障碍", "collapse debris", "debris block"]
+    }
+  },
+  "worlds": {
+    "world_loop_fire_rescue": {
+      "kind": "procedural_rooms",
+      "environment_id": "fireclaw-eval",
+      "map_id": "loop-fire-rescue-v1",
+      "map_revision": "v1",
+      "frame_id": "map",
+      "access_group": "curriculum-team",
+      "initial_robot_poses": {
+        "gazebo_turtlebot3": [-3.60, -2.30, 0.0],
+        "gazebo_turtlebot3_2": [-3.60, -1.55, 0.0]
+      },
+      "default_models": {
+        "blue_supply_barrel": [-3.00, 0.0, 0.21],
+        "rescue_crate_orange": [-2.10, 0.0, 0.17],
+        "hidden_red_crate": [-3.70, 2.32, 0.18],
+        "casualty_marker_red": [3.35, -1.75, 0.21],
+        "fire_extinguisher_red": [0.35, 2.75, 0.22]
+      },
+      "walls": [
+        {"name": "perim_west", "cx": -4.80, "cy": 0.0, "sx": 0.16, "sy": 7.16},
+        {"name": "perim_east", "cx": 4.80, "cy": 0.0, "sx": 0.16, "sy": 7.16},
+        {"name": "perim_south", "cx": 0.0, "cy": -3.50, "sx": 9.76, "sy": 0.16},
+        {"name": "perim_north", "cx": 0.0, "cy": 3.50, "sx": 9.76, "sy": 0.16},
+        {"name": "nw_south", "cx": -3.51, "cy": 1.25, "sx": 2.58, "sy": 0.16},
+        {"name": "nw_east_top", "cx": -2.30, "cy": 3.22, "sx": 0.16, "sy": 0.40},
+        {"name": "nw_east_bot", "cx": -2.30, "cy": 1.395, "sx": 0.16, "sy": 0.45},
+        {"name": "center_island", "cx": -0.50, "cy": 0.0, "sx": 0.50, "sy": 1.70},
+        {"name": "east_wall_north", "cx": 1.40, "cy": 3.135, "sx": 0.16, "sy": 0.57},
+        {"name": "east_wall_mid", "cx": 1.40, "cy": 0.0, "sx": 0.16, "sy": 2.90},
+        {"name": "east_wall_south", "cx": 1.40, "cy": -3.135, "sx": 0.16, "sy": 0.57}
+      ],
+      "semantic_zones": {
+        "world_scope": {
+          "environment_id": "fireclaw-eval",
+          "map_id": "loop-fire-rescue-v1",
+          "map_revision": "v1",
+          "frame_id": "map",
+          "access_group": "curriculum-team"
+        },
+        "zones": [
+          {
+            "zone_id": "staging_sw",
+            "canonical_name": "西南待命区",
+            "aliases": ["西南角", "起点待命区", "sw staging"],
+            "zone_kind": "staging",
+            "polygon_xy": [[-4.72, -3.42], [-2.22, -3.42], [-2.22, -0.85], [-4.72, -0.85]],
+            "entry_standoff_pose": {"frame_id": "map", "x": -3.40, "y": -2.15, "yaw": 0.0}
+          },
+          {
+            "zone_id": "corridor_west",
+            "canonical_name": "西走廊",
+            "aliases": ["西侧通道", "西边走廊", "west corridor"],
+            "zone_kind": "corridor",
+            "polygon_xy": [[-4.72, -0.85], [-0.75, -0.85], [-0.75, 1.17], [-4.72, 1.17]],
+            "entry_standoff_pose": {"frame_id": "map", "x": -3.70, "y": 0.0, "yaw": 0.0}
+          },
+          {
+            "zone_id": "corridor_north",
+            "canonical_name": "北走廊",
+            "aliases": ["北侧走廊", "北走廊拐角", "north corridor"],
+            "zone_kind": "corridor",
+            "polygon_xy": [[-2.22, 1.17], [-0.75, 1.17], [-0.75, 0.85], [-0.25, 0.85], [-0.25, 0.0], [1.32, 0.0], [1.32, 3.42], [-2.22, 3.42]],
+            "entry_standoff_pose": {"frame_id": "map", "x": -0.20, "y": 2.15, "yaw": 0.0}
+          },
+          {
+            "zone_id": "corridor_south",
+            "canonical_name": "南走廊",
+            "aliases": ["南侧走廊", "南通道", "south corridor"],
+            "zone_kind": "corridor",
+            "polygon_xy": [[-2.22, -3.42], [1.32, -3.42], [1.32, 0.0], [-0.25, 0.0], [-0.25, -0.85], [-2.22, -0.85]],
+            "entry_standoff_pose": {"frame_id": "map", "x": -0.20, "y": -2.15, "yaw": 0.0}
+          },
+          {
+            "zone_id": "room_nw_electrical",
+            "canonical_name": "西北角设备间",
+            "aliases": ["西北间", "西北配电间", "northwest electrical room"],
+            "zone_kind": "room",
+            "polygon_xy": [[-4.72, 1.33], [-2.38, 1.33], [-2.38, 3.42], [-4.72, 3.42]],
+            "entry_standoff_pose": {"frame_id": "map", "x": -3.05, "y": 2.32, "yaw": 3.1416}
+          },
+          {
+            "zone_id": "room_east_storage",
+            "canonical_name": "东头储藏间",
+            "aliases": ["东屋", "东侧储藏室", "east storage room"],
+            "zone_kind": "room",
+            "polygon_xy": [[1.48, -3.42], [4.72, -3.42], [4.72, 3.42], [1.48, 3.42]],
+            "entry_standoff_pose": {"frame_id": "map", "x": 2.30, "y": -2.15, "yaw": 0.0}
+          }
+        ],
+        "portals": [
+          {
+            "portal_id": "portal_east_north",
+            "zone_a": "corridor_north",
+            "zone_b": "room_east_storage",
+            "aliases": ["东屋北门", "东屋北门口", "北门口", "north doorway"],
+            "center_xy": [1.40, 2.15],
+            "clearance_radius_m": 0.65,
+            "outside_standoff_poses": {
+              "corridor_north": {"frame_id": "map", "x": 0.45, "y": 2.15, "yaw": 0.0}
+            },
+            "inside_standoff_poses": {
+              "room_east_storage": {"frame_id": "map", "x": 2.25, "y": 2.15, "yaw": 0.0}
+            }
+          },
+          {
+            "portal_id": "portal_east_south",
+            "zone_a": "corridor_south",
+            "zone_b": "room_east_storage",
+            "aliases": ["东屋南门", "南门口", "南门", "south doorway"],
+            "center_xy": [1.40, -2.15],
+            "clearance_radius_m": 0.65,
+            "outside_standoff_poses": {
+              "corridor_south": {"frame_id": "map", "x": 0.45, "y": -2.15, "yaw": 0.0}
+            },
+            "inside_standoff_poses": {
+              "room_east_storage": {"frame_id": "map", "x": 2.25, "y": -2.15, "yaw": 0.0}
+            }
+          },
+          {
+            "portal_id": "portal_nw_entry",
+            "zone_a": "corridor_north",
+            "zone_b": "room_nw_electrical",
+            "aliases": ["西北间门", "西北间门口", "设备间门口", "northwest door"],
+            "center_xy": [-2.30, 2.32],
+            "clearance_radius_m": 0.65,
+            "outside_standoff_poses": {
+              "corridor_north": {"frame_id": "map", "x": -1.45, "y": 2.32, "yaw": 3.1416}
+            },
+            "inside_standoff_poses": {
+              "room_nw_electrical": {"frame_id": "map", "x": -3.05, "y": 2.32, "yaw": 3.1416}
+            }
+          },
+          {
+            "portal_id": "portal_staging_west",
+            "zone_a": "staging_sw",
+            "zone_b": "corridor_west",
+            "aliases": ["待命区北通道", "西南西廊交界", "staging west passage"],
+            "center_xy": [-3.65, -0.85],
+            "clearance_radius_m": 0.65,
+            "outside_standoff_poses": {
+              "staging_sw": {"frame_id": "map", "x": -3.65, "y": -1.35, "yaw": 1.5708}
+            },
+            "inside_standoff_poses": {
+              "corridor_west": {"frame_id": "map", "x": -3.65, "y": -0.35, "yaw": 1.5708}
+            }
+          },
+          {
+            "portal_id": "portal_staging_south",
+            "zone_a": "staging_sw",
+            "zone_b": "corridor_south",
+            "aliases": ["待命区东通道", "西南南廊交界", "staging south passage"],
+            "center_xy": [-2.22, -2.15],
+            "clearance_radius_m": 0.65,
+            "outside_standoff_poses": {
+              "staging_sw": {"frame_id": "map", "x": -2.75, "y": -2.15, "yaw": 0.0}
+            },
+            "inside_standoff_poses": {
+              "corridor_south": {"frame_id": "map", "x": -1.65, "y": -2.15, "yaw": 0.0}
+            }
+          },
+          {
+            "portal_id": "portal_west_north",
+            "zone_a": "corridor_west",
+            "zone_b": "corridor_north",
+            "aliases": ["西北走廊交界", "西走廊北口", "west north junction"],
+            "center_xy": [-1.50, 1.17],
+            "clearance_radius_m": 0.65,
+            "outside_standoff_poses": {
+              "corridor_west": {"frame_id": "map", "x": -1.50, "y": 0.55, "yaw": 1.5708}
+            },
+            "inside_standoff_poses": {
+              "corridor_north": {"frame_id": "map", "x": -1.50, "y": 1.75, "yaw": 1.5708}
+            }
+          },
+          {
+            "portal_id": "portal_west_south",
+            "zone_a": "corridor_west",
+            "zone_b": "corridor_south",
+            "aliases": ["西南走廊交界", "西走廊南口", "west south junction"],
+            "center_xy": [-1.50, -0.85],
+            "clearance_radius_m": 0.65,
+            "outside_standoff_poses": {
+              "corridor_west": {"frame_id": "map", "x": -1.50, "y": -0.35, "yaw": -1.5708}
+            },
+            "inside_standoff_poses": {
+              "corridor_south": {"frame_id": "map", "x": -1.50, "y": -1.45, "yaw": -1.5708}
+            }
+          },
+          {
+            "portal_id": "portal_north_south_east",
+            "zone_a": "corridor_north",
+            "zone_b": "corridor_south",
+            "aliases": ["东侧环廊通道", "中心岛东通道", "east loop passage"],
+            "center_xy": [0.55, 0.0],
+            "clearance_radius_m": 0.65,
+            "outside_standoff_poses": {
+              "corridor_north": {"frame_id": "map", "x": 0.55, "y": 0.55, "yaw": -1.5708}
+            },
+            "inside_standoff_poses": {
+              "corridor_south": {"frame_id": "map", "x": 0.55, "y": -0.55, "yaw": -1.5708}
+            }
+          }
+        ]
+      }
+    }
+  },
+  "rgbd_views": [
+    {
+      "view_id": "loop_r1_barrel",
+      "world_id": "world_loop_fire_rescue",
+      "robot_id": "gazebo_turtlebot3",
+      "image_topic": "/camera/image_raw",
+      "depth_topic": "/camera/depth/image_raw",
+      "camera_info_topic": "/camera/depth/camera_info",
+      "frame_id": "fireclaw_camera_optical_frame",
+      "pose": [-3.65, 0.0, 0.0],
+      "target_model": "blue_supply_barrel"
+    },
+    {
+      "view_id": "loop_r1_extinguisher",
+      "world_id": "world_loop_fire_rescue",
+      "robot_id": "gazebo_turtlebot3",
+      "image_topic": "/camera/image_raw",
+      "depth_topic": "/camera/depth/image_raw",
+      "camera_info_topic": "/camera/depth/camera_info",
+      "frame_id": "fireclaw_camera_optical_frame",
+      "pose": [-0.45, 2.75, 0.0],
+      "target_model": "fire_extinguisher_red"
+    },
+    {
+      "view_id": "loop_r2_casualty",
+      "world_id": "world_loop_fire_rescue",
+      "robot_id": "gazebo_turtlebot3_2",
+      "image_topic": "/robot2/camera/image_raw",
+      "depth_topic": "/robot2/camera/depth/image_raw",
+      "camera_info_topic": "/robot2/camera/depth/camera_info",
+      "frame_id": "robot2/fireclaw_camera_optical_frame",
+      "pose": [2.30, -2.15, 0.36],
+      "target_model": "casualty_marker_red"
+    },
+    {
+      "view_id": "loop_r2_nw_crate",
+      "world_id": "world_loop_fire_rescue",
+      "robot_id": "gazebo_turtlebot3_2",
+      "image_topic": "/robot2/camera/image_raw",
+      "depth_topic": "/robot2/camera/depth/image_raw",
+      "camera_info_topic": "/robot2/camera/depth/camera_info",
+      "frame_id": "robot2/fireclaw_camera_optical_frame",
+      "pose": [-2.95, 2.32, 3.1416],
+      "target_model": "hidden_red_crate"
+    }
+  ]
+}

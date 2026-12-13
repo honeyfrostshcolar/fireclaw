@@ -4,6 +4,7 @@ import json
 import hashlib
 import hmac
 import logging
+import math
 from pathlib import Path
 import re
 from queue import Empty as QueueEmpty, Full as QueueFull, Queue
@@ -79,7 +80,10 @@ from fireclaw_core.infra.session_lineage import JsonlSessionLineageStore, valida
 from fireclaw_core.subagent.subagent_client import RobotSubagentClient
 from fireclaw_core.subagent.subagent_registry import JsonlSubagentRegistry
 from fireclaw_core.task.task_registry import JsonlTaskRegistryStore
-from fireclaw_core.mission.mission_run import MissionRunManager
+from fireclaw_core.mission.mission_run import (
+    RUN_TERMINAL_STATUSES,
+    MissionRunManager,
+)
 from fireclaw_core.mission.task_graph import task_graph_from_mission_plan
 from fireclaw_core.memory.reconciliation import (
     EmbodiedMemoryReconciler,
@@ -953,6 +957,10 @@ class MissionGateway:
                 )
 
             command = dialogue.canonical_operator_command()
+            self._sync_world_memory_for_preview_best_effort(
+                dialogue.mission_id,
+                ready_robot_ids=ready_robot_ids,
+            )
             try:
                 deliberation = self.mission_agent.deliberate_preview(
                     command,
@@ -1072,9 +1080,13 @@ class MissionGateway:
                     "canonical_plan_command_mismatch",
                     "Canonical Planner changed the authenticated dialogue binding.",
                 )
+            memory_grounded_targets = self.mission_agent._memory_grounded_targets(
+                dialogue.mission_id, operator,
+            )
             target_binding_state = _target_binding_state_from_readiness_snapshot(
                 snapshot,
                 registry=self.registry,
+                memory_grounded_targets=memory_grounded_targets,
             )
             relative_binding_started = time.monotonic()
             bound_plan = bind_relative_target_yaws(
@@ -1907,6 +1919,34 @@ class MissionGateway:
         )
         return {"status": "revoked", "knowledge": record.to_dict()}
 
+    def _sync_world_memory_for_preview_best_effort(
+        self,
+        mission_id: str,
+        *,
+        ready_robot_ids: set[str],
+    ) -> None:
+        tools = self.mission_agent.mission_memory_tools
+        if (
+            self.memory_reconciler is None
+            or tools is None
+            or tools.facade.world_scope is None
+            or not ready_robot_ids
+        ):
+            return
+        for robot_id in sorted(ready_robot_ids)[:4]:
+            try:
+                self.sync_robot_memory(
+                    mission_id,
+                    robot_id=robot_id,
+                    batch_limit=200,
+                    max_batches=4,
+                    timeout_seconds=3.0,
+                )
+            except Exception:
+                # Best-effort preview world sync must not fail readiness/planning;
+                # already replicated world entities remain queryable.
+                continue
+
     def sync_robot_memory(
         self,
         mission_id: str,
@@ -2087,6 +2127,141 @@ class MissionGateway:
                 payload={"status": status},
             )
         return result
+
+    def preempt_and_preview(
+        self,
+        command: str,
+        *,
+        active_mission_id: str | None = None,
+        settle_timeout_seconds: float = 5.0,
+        operator: OperatorContext | None = None,
+        target_robot: str | None = None,
+        conversation_id: str | None = None,
+        event_sink: Callable[[str, dict[str, Any]], None] | None = None,
+        wait_for_stop_settlement: Callable[[str], bool] | None = None,
+    ) -> dict[str, Any]:
+        """Cancel an active mission, verify stop settlement, and plan a replacement preview."""
+        if (
+            isinstance(settle_timeout_seconds, bool)
+            or not isinstance(settle_timeout_seconds, (int, float))
+            or not math.isfinite(float(settle_timeout_seconds))
+            or float(settle_timeout_seconds) < 0.0
+        ):
+            raise ValueError("settle_timeout_seconds must be a finite float >= 0.0")
+        timeout_seconds = float(settle_timeout_seconds)
+        if not isinstance(command, str) or not command.strip():
+            raise PlanArtifactError(
+                "plan_command_invalid",
+                "Field 'task_description' or 'command' is required.",
+            )
+
+        target_id: str | None = None
+        if isinstance(active_mission_id, str) and active_mission_id.strip():
+            target_id = active_mission_id.strip()
+        elif active_mission_id is not None:
+            raise ValueError("active_mission_id must be a non-empty string when provided")
+        else:
+            active_ids = self.mission_run_manager.active_run_ids()
+            if len(active_ids) > 1:
+                return {
+                    "status": "blocked",
+                    "reason_code": "ambiguous_active_missions_for_preemption",
+                    "active_mission_ids": list(active_ids),
+                    "preview_created": False,
+                }
+            if len(active_ids) == 1:
+                target_id = active_ids[0]
+
+        if target_id is None:
+            preview = self.plan_mission(
+                command,
+                target_robot=target_robot,
+                operator=operator,
+                event_sink=event_sink,
+                conversation_id=conversation_id,
+            )
+            return {
+                **preview,
+                "preempted_mission_id": None,
+            }
+
+        cancel_operator = (
+            operator.to_dict() if isinstance(operator, OperatorContext) else None
+        )
+        cancel_result = self.cancel_mission(target_id, operator=cancel_operator)
+
+        def _is_stop_settled() -> bool:
+            if wait_for_stop_settlement is not None:
+                return bool(wait_for_stop_settlement(target_id))
+            run = self.mission_run_manager.get(target_id)
+            run_status = run.get("status")
+            if run_status in RUN_TERMINAL_STATUSES:
+                return True
+            if run_status == "not_found" and cancel_result.get("status") in {
+                "cancelled",
+                "already_terminal",
+                "completed",
+                "not_found",
+            }:
+                return not self.mission_run_manager.active_run_ids()
+            return False
+
+        if (
+            wait_for_stop_settlement is None
+            and self.mission_run_manager.get(target_id).get("status") == "not_found"
+            and self.mission_run_manager.active_run_ids()
+        ):
+            settled = False
+        else:
+            deadline = time.monotonic() + timeout_seconds
+            settled = _is_stop_settled()
+            while not settled:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    break
+                time.sleep(min(0.02, remaining))
+                settled = _is_stop_settled()
+
+        if not settled:
+            self.publish_event(
+                "mission.preemption_blocked",
+                "mission-gateway",
+                mission_id=target_id,
+                payload={
+                    "reason_code": "preemption_stop_not_verified",
+                    "cancel_status": cancel_result.get("status"),
+                },
+            )
+            return {
+                "status": "blocked",
+                "reason_code": "preemption_stop_not_verified",
+                "preempted_mission_id": target_id,
+                "cancel_result": cancel_result,
+                "preview_created": False,
+            }
+
+        self.publish_event(
+            "mission.preempted",
+            "mission-gateway",
+            mission_id=target_id,
+            payload={
+                "supersedes_mission_id": target_id,
+                "new_command": command,
+                "cancel_status": cancel_result.get("status"),
+            },
+        )
+        preview = self.plan_mission(
+            command,
+            target_robot=target_robot,
+            operator=operator,
+            event_sink=event_sink,
+            conversation_id=conversation_id,
+        )
+        return {
+            **preview,
+            "preempted_mission_id": target_id,
+            "supersedes_mission_id": target_id,
+        }
 
     def handle_approval(
         self,
@@ -4000,8 +4175,9 @@ def _target_binding_state_from_readiness_snapshot(
     snapshot: Mapping[str, Any],
     *,
     registry: RobotRegistry,
-) -> dict[str, list[dict[str, Any]]]:
-    """Expose only live map poses in the shape used by target binding.
+    memory_grounded_targets: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Expose only live map poses and verified active memory standoffs for target binding.
 
     The readiness snapshot is the gateway's authoritative live projection,
     while ``validate_plan_target_binding`` consumes the planner's
@@ -4022,7 +4198,10 @@ def _target_binding_state_from_readiness_snapshot(
         pose = robot_state.get("pose")
         if isinstance(pose, Mapping):
             robots.append({"robot_id": robot_id, "pose": dict(pose)})
-    return {"robots": robots}
+    result: dict[str, Any] = {"robots": robots}
+    if memory_grounded_targets:
+        result["memory_grounded_targets"] = list(memory_grounded_targets)
+    return result
 
 
 def _fresh_online_robot_ids(snapshot: Mapping[str, Any]) -> set[str]:

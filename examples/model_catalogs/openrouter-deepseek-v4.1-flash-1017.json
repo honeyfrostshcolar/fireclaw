@@ -1,0 +1,16 @@
+{
+  "default_model": "deepseek/deepseek-v4.1-flash-1017",
+  "models": [
+    {
+      "id": "deepseek/deepseek-v4.1-flash-1017",
+      "name": "DeepSeek V4.1 Flash 1017",
+      "provider": "openrouter",
+      "context_window": 1048576,
+      "max_tokens": 8192,
+      "supports_tools": true,
+      "input_modalities": ["text", "image"],
+      "cost_input": 0.045,
+      "cost_output": 0.25
+    }
+  ]
+}

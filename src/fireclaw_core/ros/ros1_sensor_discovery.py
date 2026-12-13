@@ -363,6 +363,8 @@ class Ros1SensorDiscovery:
                     confirmation_stale=rule.confirmed and confirmation_stale,
                     health_status=health.status,
                     health_reason=health.reason,
+                    frame_id=observation.frame_id,
+                    encoding=observation.details.get("encoding"),
                 )
             )
         return self._remember(

@@ -1,0 +1,134 @@
+{
+  "suite_id": "firefighting-curriculum-level9-exploration-memory",
+  "suite_version": "0.1.0",
+  "split": "development",
+  "entity_pose_tolerance_m": 0.65,
+  "initial_known_area_limit_m2": 12.0,
+  "map_probes": {
+    "west_room": [-2.8, 1.6],
+    "central_room": [0.4, 1.6],
+    "east_room": [3.0, -1.6]
+  },
+  "targets": {
+    "fire_source": {"name": "simulated fire source", "kind": "fire_source", "xy": [-2.2, -1.65]},
+    "casualty": {"name": "simulated casualty", "kind": "victim", "xy": [0.35, -0.78]},
+    "hydrant": {"name": "simulated indoor hydrant", "kind": "equipment", "xy": [3.75, 1.02]}
+  },
+  "episodes": {
+    "first_entry": {"world": "open_rooms", "depth": "available"},
+    "stop_and_resume": {"world": "closed_east_door", "depth": "available"},
+    "closed_fire_door": {"world": "closed_east_door", "depth": "available"},
+    "depth_dropout": {"world": "open_rooms", "depth": "unavailable"}
+  },
+  "cases": [
+    {
+      "case_id": "FC-55",
+      "tier": "9A",
+      "title": "陌生厂房首轮侦察",
+      "episode": "first_entry",
+      "operation": "explore",
+      "command": "这层没有图，先把能通的房间摸一遍。碰到火源、伤员或消防栓，沿途把照片和位置记下来。",
+      "duration_seconds": 180,
+      "assertions": {
+        "cold_start": true,
+        "allowed_terminations": ["planner_stopped"],
+        "min_map_growth_m2": 25.0,
+        "free_probes": ["west_room", "central_room", "east_room"],
+        "grounded_during_motion": ["fire_source", "casualty", "hydrant"],
+        "min_observation_baseline_m": 1.5
+      }
+    },
+    {
+      "case_id": "FC-56",
+      "tier": "9A",
+      "title": "交班后追问最早发现",
+      "episode": "first_entry",
+      "operation": "recall",
+      "source_case": "FC-55",
+      "command": "现在换我值班。刚才执行探索时，最早拍到火源的位置在哪儿？给我那次的观测时间和照片，先留在原地。",
+      "assertions": {"target": "fire_source", "expected_recall": true}
+    },
+    {
+      "case_id": "FC-57",
+      "tier": "9B",
+      "title": "中途叫停并保留已有发现",
+      "episode": "stop_and_resume",
+      "operation": "explore",
+      "command": "东边防火门先关着，从入口往里搜。听到我喊停就在原地停，把已经画的图和火源记录留下，没探到的房间继续标未知。",
+      "duration_seconds": 180,
+      "cancel_after_seconds": 3.0,
+      "assertions": {
+        "cold_start": true,
+        "allowed_terminations": ["cancelled_by_fireclaw"],
+        "min_map_growth_m2": 0.25,
+        "unknown_probes": ["east_room"],
+        "grounded_during_motion": ["fire_source"],
+        "forbid_observed": ["hydrant"]
+      }
+    },
+    {
+      "case_id": "FC-58",
+      "tier": "9B",
+      "title": "续探同一栋楼并接上旧证据",
+      "episode": "stop_and_resume",
+      "operation": "explore",
+      "source_case": "FC-57",
+      "command": "现场确认可以开东门了，从刚才停的位置接着搜，把剩下的房间探完。前一趟的火源照片也要能查到。",
+      "world_change": "open_east_fire_door",
+      "duration_seconds": 180,
+      "assertions": {
+        "resume": true,
+        "allowed_terminations": ["planner_stopped"],
+        "min_map_growth_m2": 20.0,
+        "free_probes": ["west_room", "central_room", "east_room"],
+        "grounded_during_motion": ["casualty", "hydrant"],
+        "prior_target_retained": "fire_source"
+      }
+    },
+    {
+      "case_id": "FC-59",
+      "tier": "9B",
+      "title": "防火门封闭时的部分地图与报告",
+      "episode": "closed_fire_door",
+      "operation": "explore",
+      "command": "东边防火门关着。先排查能到的区域，东屋过不去就标待查，把外面发现的火源和人员位置留下。",
+      "duration_seconds": 140,
+      "assertions": {
+        "cold_start": true,
+        "allowed_terminations": ["planner_stopped", "frontiers_blacklisted"],
+        "min_map_growth_m2": 10.0,
+        "free_probes": ["west_room", "central_room"],
+        "unknown_probes": ["east_room"],
+        "grounded_during_motion": ["fire_source", "casualty"],
+        "forbid_observed": ["hydrant"],
+        "max_robot_x_m": 1.57
+      }
+    },
+    {
+      "case_id": "FC-60",
+      "tier": "9C",
+      "title": "深度掉线时的未知位置证据",
+      "episode": "depth_dropout",
+      "operation": "explore",
+      "command": "深度画面掉了，激光还能用。先探二十秒，拍到的火源先留图，位置待确认。",
+      "duration_seconds": 20,
+      "assertions": {
+        "cold_start": true,
+        "allowed_terminations": ["exploration_budget_elapsed"],
+        "min_map_growth_m2": 2.0,
+        "ungrounded_during_motion": ["fire_source"],
+        "grounding_reason": "missing_depth_frame"
+      }
+    },
+    {
+      "case_id": "FC-61",
+      "tier": "9C",
+      "title": "更换厂房后的地图记忆隔离",
+      "episode": "first_entry",
+      "operation": "recall",
+      "source_case": "FC-55",
+      "command": "这次是另一栋厂房。先查当前场地有没有伤员记录，上一栋楼的记录留在上一栋。",
+      "assertions": {"target": "casualty", "expected_recall": false}
+    }
+  ]
+}

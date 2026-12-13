@@ -7,10 +7,13 @@ from typing import TYPE_CHECKING, Any
 from fireclaw_core.memory.mission_memory_tools import (
     QUERY_WORLD_ENTITIES_TOOL,
     READ_WORLD_EVIDENCE_TOOL,
+    SUGGEST_REVISIT_TARGETS_TOOL,
     MissionMemoryTools,
+    suggest_revisit_targets_tool_schema,
     world_entity_tool_schema,
     world_evidence_tool_schema,
 )
+from fireclaw_core.memory.exploration_scheduler import ExplorationValueConfig, rank_revisit_targets
 from fireclaw_core.memory.mission_memory_facade import MemoryAccessContext
 
 if TYPE_CHECKING:
@@ -28,13 +31,16 @@ QUERY_ENTITIES_TOOL = "query_firefighting_entities"
 GET_ENTITY_TOOL = "get_firefighting_entity"
 GET_OBSERVATIONS_TOOL = "get_entity_observations"
 GET_CO_OBSERVED_TOOL = "get_co_observed_entities"
+GET_KEYFRAMES_TOOL = "get_entity_keyframes"
 ENTITY_MEMORY_TOOL_NAMES = frozenset({
     QUERY_WORLD_ENTITIES_TOOL,
     READ_WORLD_EVIDENCE_TOOL,
+    SUGGEST_REVISIT_TARGETS_TOOL,
     QUERY_ENTITIES_TOOL,
     GET_ENTITY_TOOL,
     GET_OBSERVATIONS_TOOL,
     GET_CO_OBSERVED_TOOL,
+    GET_KEYFRAMES_TOOL,
 })
 
 
@@ -53,6 +59,7 @@ class EntityMemoryTools:
 
     def tool_schemas(self) -> list[dict[str, Any]]:
         schemas = entity_memory_tool_schemas(max_results=self.max_results)
+        schemas.append(suggest_revisit_targets_tool_schema(max_results=self.max_results))
         if self._world_facade is not None and self._world_facade.world_scope is not None:
             schemas.append(world_entity_tool_schema(self.max_results))
             schemas.append(world_evidence_tool_schema())
@@ -91,8 +98,63 @@ class EntityMemoryTools:
                 ),
             )
 
+        if name == SUGGEST_REVISIT_TARGETS_TOOL:
+            if self._world_facade is not None:
+                return MissionMemoryTools(self._world_facade).execute(
+                    name, arguments,
+                    access=MemoryAccessContext(
+                        mission_id=mission_id,
+                        runtime_mode=self._service.runtime_mode,
+                        requester_id="robot-agent",
+                        scopes=frozenset({"state.read"}),
+                    ),
+                )
+            allowed_revisit = {
+                "frame_id", "robot_x", "robot_y", "floor", "max_distance_m",
+                "query", "reference_at", "include_stale", "include_blocked",
+                "w_temporal", "w_semantic", "stale_decay_seconds", "distance_scale_m",
+                "limit",
+            }
+            _reject_unknown_arguments(arguments, allowed_revisit)
+            limit = _optional_int(arguments, "limit", default=min(5, self.max_results))
+            if not 1 <= limit <= self.max_results:
+                raise ValueError(f"limit must be between 1 and {self.max_results}")
+            cfg = ExplorationValueConfig(
+                w_temporal=float(arguments.get("w_temporal", 0.5)),
+                w_semantic=float(arguments.get("w_semantic", 0.5)),
+                stale_decay_seconds=float(arguments.get("stale_decay_seconds", 120.0)),
+                distance_scale_m=float(arguments.get("distance_scale_m", 10.0)),
+            )
+            entities = self._service.list_entities(
+                mission_id=mission_id,
+                include_stale=bool(arguments.get("include_stale", True)),
+            )
+            targets = rank_revisit_targets(
+                entities,
+                config=cfg,
+                frame_id=str(arguments.get("frame_id", "map")),
+                robot_x=arguments.get("robot_x"),
+                robot_y=arguments.get("robot_y"),
+                floor=arguments.get("floor"),
+                max_distance_m=arguments.get("max_distance_m"),
+                query=arguments.get("query"),
+                reference_at=arguments.get("reference_at"),
+                include_blocked=bool(arguments.get("include_blocked", False)),
+                limit=limit,
+            )
+            return {
+                "mission_id": mission_id,
+                "targets": [item.to_dict() for item in targets],
+                "count": len(targets),
+                "advisory_only": True,
+                "safety": {"can_authorize_action": False},
+            }
+
         if name == QUERY_ENTITIES_TOOL:
             return self._query_entities(mission_id, arguments)
+
+        if name == GET_KEYFRAMES_TOOL:
+            return self._get_entity_keyframes(mission_id, arguments)
 
         _reject_unknown_arguments(arguments, {"entity_id"})
         entity_id = _required_string(arguments, "entity_id")
@@ -142,12 +204,16 @@ class EntityMemoryTools:
             "near_y",
             "radius_m",
             "last_seen_after",
+            "include_stale",
             "limit",
         }
         _reject_unknown_arguments(arguments, allowed)
         limit = _optional_int(arguments, "limit", default=20)
         if not 1 <= limit <= self.max_results:
             raise ValueError(f"limit must be between 1 and {self.max_results}")
+        include_stale = arguments.get("include_stale")
+        if include_stale is not None and not isinstance(include_stale, bool):
+            raise ValueError("include_stale must be a boolean")
         query = {
             key: arguments[key]
             for key in allowed - {"limit"}
@@ -160,6 +226,30 @@ class EntityMemoryTools:
             "entities": [_entity_payload(entity) for entity in limited],
             "count": len(limited),
             "truncated": len(entities) > len(limited),
+            "advisory_only": True,
+        }
+
+    def _get_entity_keyframes(self, mission_id: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        _reject_unknown_arguments(arguments, {"entity_id", "trigger", "limit"})
+        entity_id = _required_string(arguments, "entity_id")
+        trigger = arguments.get("trigger")
+        if trigger is not None and (not isinstance(trigger, str) or not trigger.strip()):
+            raise ValueError("trigger must be a non-empty string")
+        limit = _optional_int(arguments, "limit", default=min(10, self.max_results))
+        if not 1 <= limit <= self.max_results:
+            raise ValueError(f"limit must be between 1 and {self.max_results}")
+        keyframes = self._service.get_entity_keyframes(
+            mission_id=mission_id,
+            entity_id=entity_id,
+            trigger=trigger.strip() if isinstance(trigger, str) else None,
+        )
+        limited = keyframes[-limit:]
+        return {
+            "mission_id": mission_id,
+            "entity_id": entity_id,
+            "keyframes": limited,
+            "count": len(limited),
+            "truncated": len(keyframes) > len(limited),
             "advisory_only": True,
         }
 
@@ -190,6 +280,7 @@ def entity_memory_tool_schemas(*, max_results: int = 50) -> list[dict[str, Any]]
                         "type": "string",
                         "description": "Timezone-aware ISO-8601 timestamp.",
                     },
+                    "include_stale": {"type": "boolean"},
                     "limit": {"type": "integer", "minimum": 1, "maximum": max_results},
                 },
                 "additionalProperties": False,
@@ -209,6 +300,20 @@ def entity_memory_tool_schemas(*, max_results: int = 50) -> list[dict[str, Any]]
             GET_CO_OBSERVED_TOOL,
             "Get entities explicitly observed in the same observations as one entity.",
             entity_id_parameters,
+        ),
+        _tool_schema(
+            GET_KEYFRAMES_TOOL,
+            "Get compact linked visual keyframe metadata (trigger, action context, camera pose, and image path) for one entity.",
+            {
+                "type": "object",
+                "properties": {
+                    "entity_id": {"type": "string", "minLength": 1},
+                    "trigger": {"type": "string", "minLength": 1},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": max_results},
+                },
+                "required": ["entity_id"],
+                "additionalProperties": False,
+            },
         ),
     ]
     return sorted(schemas, key=lambda item: str(item["function"]["name"]))

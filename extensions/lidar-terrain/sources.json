@@ -1,0 +1,22 @@
+{
+  "cmu": {
+    "repository": "jizhang-cmu/ground_based_autonomy_basic",
+    "ref": "7ae94b72206430a399ae012f49715cf51fadb0e0",
+    "sha256": "93958cf4d2e4fdb1bfc0f35e4684d3f803a0ab92f532057bacb5cb60781b114d"
+  },
+  "scan": {
+    "repository": "ros-perception/pointcloud_to_laserscan",
+    "ref": "bb361b4668308d80a1db78e34bccf1171a2d9a9b",
+    "sha256": "a304d765d970341ce13daf9dc9147f645848b342c42629bbb79e8d0e19ae0e7f"
+  },
+  "octomap": {
+    "repository": "OctoMap/octomap",
+    "ref": "v1.9.8",
+    "sha256": "417af6da4e855e9a83b93458aa98b01a2c88f880088baad2b59d323ce162586e"
+  },
+  "gicp": {
+    "repository": "koide3/small_gicp",
+    "ref": "v1.0.0",
+    "sha256": "8ace22cfc79b1ea1c827d199c98f1efd01fd5a6686cda99e684ef21cb86ebbbf"
+  }
+}

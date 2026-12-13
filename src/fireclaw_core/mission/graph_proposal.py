@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+from collections.abc import Collection, Set as AbstractSet
 from dataclasses import dataclass
 from datetime import datetime
+import json
+import math
 import re
 from typing import Any
 
@@ -35,7 +38,7 @@ _MAX_PROPOSAL_NODES = 32
 _MAX_TEXT_LENGTH = 512
 _BUSY_RESERVATION_STATUSES = frozenset({"active", "acquired", "held", "reserved"})
 _MINIMUM_BELIEF_CONFIDENCE = 0.8
-_MAXIMUM_BELIEF_AGE_SECONDS = 15.0
+_MAXIMUM_BELIEF_AGE_SECONDS = 30.0
 
 
 @dataclass(frozen=True)
@@ -363,6 +366,7 @@ class MissionGraphCompiler:
         supersedes_plan_id: str | None = None,
         invalidation_evidence_ids: tuple[str, ...] = (),
         robot_assignments: dict[str, str] | None = None,
+        allowed_robot_ids: Collection[str] | None = None,
     ) -> CompiledMissionGraph:
         errors = MissionGraphProposalValidator().validate(proposal)
         if state_snapshot.mission_id != mission_id:
@@ -371,6 +375,12 @@ class MissionGraphCompiler:
             )
         if errors:
             raise MissionGraphCompilationError(errors)
+
+        allowed_scope: frozenset[str] | None = (
+            frozenset(str(rid).strip() for rid in allowed_robot_ids if str(rid).strip())
+            if allowed_robot_ids is not None
+            else None
+        )
 
         assignments = dict(robot_assignments or {})
         for node in proposal.nodes:
@@ -402,7 +412,8 @@ class MissionGraphCompiler:
             if reservation.status in _BUSY_RESERVATION_STATUSES
         }
         assigned_counts: dict[str, int] = {}
-        last_node_by_robot: dict[str, str] = {}
+        last_node_by_robot: dict[str, MissionTaskNode] = {}
+        selected_robot_by_node: dict[str, str] = {}
         compiled_nodes: list[MissionTaskNode] = []
         subtasks: list[MissionSubtask] = []
         depth_by_node: dict[str, int] = {}
@@ -426,11 +437,36 @@ class MissionGraphCompiler:
                     )
                 )
             except CompletionContractError as exc:
-                raise MissionGraphCompilationError([
+                errs = [
                     f"Mission graph proposal node "
                     f"{proposal_node.node_id!r}: {error}"
                     for error in exc.errors
-                ]) from exc
+                ]
+                definition = self.completion_contract_compiler.registry.get(
+                    proposal_node.task_type
+                )
+                if (
+                    definition is not None
+                    and definition.parameters_schema is not None
+                    and any(error.startswith("target.parameters") for error in exc.errors)
+                ):
+                    schema_json = json.dumps(
+                        definition.parameters_schema,
+                        separators=(",", ":"),
+                        ensure_ascii=False,
+                    )
+                    guidance = (
+                        f"Mission graph proposal node {proposal_node.node_id!r}: "
+                        f"use target={{'frame_id':'map','parameters':...}} matching task_type "
+                        f"{proposal_node.task_type!r} contract {schema_json}"
+                    )
+                    if definition.reference_pose_parameter:
+                        guidance += (
+                            f" (reuse preceding navigation pose in {definition.reference_pose_parameter!r}; "
+                            "omit target.area_id/pose)"
+                        )
+                    errs.append(guidance + ".")
+                raise MissionGraphCompilationError(errs) from exc
             dependencies = list(dict.fromkeys(proposal_node.depends_on))
             if proposal_node.execution_mode == 'sequential' and index > 0:
                 previous_id = proposal.nodes[index - 1].node_id
@@ -441,16 +477,34 @@ class MissionGraphCompiler:
                 proposal_node,
                 state_by_robot,
                 reserved_resources,
+                allowed_robot_ids=allowed_scope,
             )
             required_robot = assignments.get(proposal_node.node_id)
+            if (
+                required_robot is None
+                and proposal_node.task_type == "visual_observation"
+                and dependencies
+            ):
+                dep_robots = {
+                    selected_robot_by_node[dep_id]
+                    for dep_id in dependencies
+                    if dep_id in selected_robot_by_node
+                }
+                if len(dep_robots) == 1:
+                    required_robot = next(iter(dep_robots))
             if required_robot is not None:
                 candidates = [candidate for candidate in candidates if candidate.robot_id == required_robot]
             if not candidates:
                 blockers = ()
                 if required_robot is not None:
                     entry = self.registry.get(required_robot)
-                    blockers = (self._candidate_rejections(proposal_node, entry,
-                        state_by_robot.get(required_robot), reserved_resources)
+                    blockers = (self._candidate_rejections(
+                        proposal_node,
+                        entry,
+                        state_by_robot.get(required_robot),
+                        reserved_resources,
+                        allowed_robot_ids=allowed_scope,
+                    )
                         if entry is not None else ("robot_not_registered",))
                 raise MissionGraphCompilationError([
                     f"Mission graph proposal node {proposal_node.node_id!r} has "
@@ -467,16 +521,15 @@ class MissionGraphCompiler:
                 ),
             )
             previous_robot_node = last_node_by_robot.get(selected.robot_id)
-            if (
-                previous_robot_node is not None
-                and previous_robot_node not in dependencies
-            ):
-                dependencies.append(previous_robot_node)
+            if previous_robot_node is not None:
+                if previous_robot_node.node_id not in dependencies:
+                    dependencies.append(previous_robot_node.node_id)
+                self._validate_observation_position(proposal_node, previous_robot_node)
 
             assigned_counts[selected.robot_id] = (
                 assigned_counts.get(selected.robot_id, 0) + 1
             )
-            last_node_by_robot[selected.robot_id] = proposal_node.node_id
+            selected_robot_by_node[proposal_node.node_id] = selected.robot_id
             dependency_depths = [
                 depth_by_node[dependency_id] for dependency_id in dependencies
             ]
@@ -521,6 +574,7 @@ class MissionGraphCompiler:
                 recovery_policy=completion_contract.recovery_policy,
             )
             compiled_nodes.append(task_node)
+            last_node_by_robot[selected.robot_id] = task_node
             subtasks.append(
                 MissionSubtask(
                     robot_id=selected.robot_id,
@@ -564,6 +618,36 @@ class MissionGraphCompiler:
             task_graph=graph,
         )
 
+    @staticmethod
+    def _validate_observation_position(
+        node: MissionGraphProposalNode, previous_node: MissionTaskNode
+    ) -> None:
+        if (
+            previous_node.task_type != "navigation"
+            or node.task_type != "visual_observation"
+            or node.target.parameters.get("source") != "current_camera"
+        ):
+            return
+        navigation_pose = previous_node.target.pose
+        observation_pose = node.target.parameters.get("observation_pose")
+        if navigation_pose is None or not isinstance(observation_pose, dict):
+            return
+        if (
+            observation_pose.get("frame_id", node.target.frame_id) == previous_node.target.frame_id
+            and all(
+                type(observation_pose.get(axis)) in (int, float)
+                and math.isclose(observation_pose[axis], navigation_pose[axis], abs_tol=1e-6)
+                for axis in ("x", "y")
+            )
+        ):
+            return
+        raise MissionGraphCompilationError([
+            f"Mission graph proposal node {node.node_id!r}: target.parameters.observation_pose "
+            f"does not match preceding navigation {previous_node.node_id!r} on the same robot. "
+            "The camera captures in place. Set the preceding navigation target to the "
+            "requested grounded viewpoint, or add a navigation node to reach it before capture."
+        ])
+
     def _compile_belief_requirements(
         self,
         node: MissionGraphProposalNode,
@@ -598,10 +682,20 @@ class MissionGraphCompiler:
                 f"{mandatory.subject_id!r}/{mandatory.kind!r}"
             )
             if belief is None:
-                errors.append(
+                msg = (
                     f"{prefix}, but the planning snapshot has no such belief; "
                     "add reconnaissance or current-state sensing."
                 )
+                if (
+                    node.target.area_id is not None
+                    and node.target.pose is not None
+                    and mandatory.kind in {"passage_open", "structural_stable"}
+                ):
+                    msg += (
+                        " If navigating via a resolved standoff pose, omit target.area_id "
+                        "and keep only frame_id='map' plus pose (and entity_id if present)."
+                    )
+                errors.append(msg)
                 continue
             explicit = explicit_by_id.get(belief.belief_id)
             if explicit is not None:
@@ -650,6 +744,12 @@ class MissionGraphCompiler:
                 ):
                     continue
                 errors.append(f"{prefix} is absent from the planning snapshot.")
+                continue
+            if belief.kind == "route_blocked":
+                errors.append(
+                    f"{prefix} has kind 'route_blocked' (execution event); "
+                    "omit route_blocked from belief_assumptions and declare only passage_open or hazard_level."
+                )
                 continue
             requirement = self._requirement_from_belief(
                 node=node,
@@ -739,11 +839,19 @@ class MissionGraphCompiler:
         node: MissionGraphProposalNode,
         state_by_robot: dict[str, MissionRobotState],
         reserved_resources: set[str],
+        *,
+        allowed_robot_ids: AbstractSet[str] | None = None,
     ) -> list[MissionRobotState]:
         candidates: list[MissionRobotState] = []
         for entry in self.registry.enabled_entries():
             state = state_by_robot.get(entry.robot_id)
-            if not self._candidate_rejections(node, entry, state, reserved_resources):
+            if not self._candidate_rejections(
+                node,
+                entry,
+                state,
+                reserved_resources,
+                allowed_robot_ids=allowed_robot_ids,
+            ):
                 assert state is not None
                 candidates.append(state)
         return candidates
@@ -754,11 +862,15 @@ class MissionGraphCompiler:
         entry: RobotRegistryEntry,
         state: MissionRobotState | None,
         reserved_resources: set[str],
+        *,
+        allowed_robot_ids: AbstractSet[str] | None = None,
     ) -> tuple[str, ...]:
         """Share the actual eligibility checks with rejection diagnostics."""
         reasons = []
         if not entry.enabled:
             reasons.append("robot_disabled")
+        if allowed_robot_ids is not None and entry.robot_id not in allowed_robot_ids:
+            reasons.append("robot_not_in_allowed_scope")
         if state is None:
             return (*reasons, "robot_state_unavailable")
         if not state.online:

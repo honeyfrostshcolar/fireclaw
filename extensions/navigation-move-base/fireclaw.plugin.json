@@ -8,6 +8,15 @@
   "runtime": "runtime/fireclaw.runtime.json",
   "trust_level": "trusted",
   "enabled_by_default": true,
+  "hardware_requirements": {
+    "navigate_to_point": {
+      "runtime": "move_base",
+      "modes": ["simulation", "real"],
+      "signals": ["laser_scan", "odometry", "navigation_status"],
+      "map": "occupancy_grid",
+      "map_publisher": "/map_server"
+    }
+  },
   "capabilities": [
     "navigation",
     "move_base",

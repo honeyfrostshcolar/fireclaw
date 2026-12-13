@@ -320,6 +320,12 @@ class RobotSubagentClient:
     def check_presence(self, entry: RobotRegistryEntry) -> dict[str, Any]:
         try:
             state = self.get_state(entry)
+            if state.get("http_status"):
+                raise ValueError(f"Robot Gateway rejected the state probe (HTTP {state['http_status']}).")
+            robot_state = state.get("robot_state")
+            reported_id = robot_state.get("robot_id") if isinstance(robot_state, dict) else None
+            if reported_id is not None and reported_id != entry.robot_id:
+                raise ValueError("Robot Gateway reported an unexpected robot_id.")
             now = datetime.now(timezone.utc).isoformat()
             return {
                 "robot_id": entry.robot_id,

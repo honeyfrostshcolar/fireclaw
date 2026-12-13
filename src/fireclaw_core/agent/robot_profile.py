@@ -10,6 +10,7 @@ from fireclaw_core.infra import tomllib_compat as tomllib
 
 from fireclaw_core.execution.skills import SkillRegistry
 from fireclaw_core.sensors.discovery import DiscoveryFingerprint, SensorMappingRule
+from fireclaw_core.sensors.tool_matching import HardwareBindings
 
 
 @dataclass(frozen=True)
@@ -37,6 +38,7 @@ class RobotCapabilityProfile:
     )
     discovery_fingerprint: DiscoveryFingerprint | None = None
     enabled: bool = True
+    hardware: HardwareBindings = field(default_factory=HardwareBindings)
 
     @property
     def memory_path(self) -> Path:
@@ -106,6 +108,7 @@ def load_robot_capability_profile(path: str | Path) -> RobotCapabilityProfile:
         sensor_discovery=sensor_discovery,
         discovery_fingerprint=discovery_fingerprint,
         enabled=bool(robot.get("enabled", True)),
+        hardware=HardwareBindings.from_profile(raw, target.parent),
     )
 
 

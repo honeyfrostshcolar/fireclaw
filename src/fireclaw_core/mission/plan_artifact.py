@@ -901,6 +901,148 @@ def _snapshot_pose_evidence(
     return evidence_poses
 
 
+_VAGUE_UNBOUND_COMMAND_MARKERS: tuple[str, ...] = (
+    "随便",
+    "任意",
+    "随机",
+    "我不知道坐标",
+    "你自己决定",
+)
+
+
+_ALLOWED_MEMORY_ENTITY_STATUSES = frozenset(
+    {"active", "candidate", "confirmed", "corroborated", "resolved"}
+)
+
+
+def _optional_nonempty_str(value: Any) -> str | None:
+    if isinstance(value, str):
+        stripped = value.strip()
+        if stripped:
+            return stripped
+    return None
+
+
+def _candidate_matches_target_ids(
+    candidate: Mapping[str, Any],
+    *,
+    entity_id: str | None,
+    portal_id: str | None,
+    zone_id: str | None,
+    anchor_entity_id: str | None,
+) -> bool:
+    """Return True iff all explicit target identifiers agree with the candidate."""
+    checks = (
+        ("entity_id", entity_id),
+        ("portal_id", portal_id),
+        ("zone_id", zone_id),
+        ("anchor_entity_id", anchor_entity_id),
+    )
+    return all(
+        expected is None or _optional_nonempty_str(candidate.get(key)) == expected
+        for key, expected in checks
+    )
+
+
+def _snapshot_memory_standoff_targets(
+    state_snapshot: Any | None,
+) -> list[dict[str, Any]]:
+    if state_snapshot is None:
+        return []
+    raw_targets = getattr(state_snapshot, "memory_grounded_targets", None)
+    if raw_targets is None and isinstance(state_snapshot, Mapping):
+        raw_targets = state_snapshot.get("memory_grounded_targets")
+    if not isinstance(raw_targets, (list, tuple)):
+        return []
+    targets: list[dict[str, Any]] = []
+    for item in raw_targets:
+        if not isinstance(item, Mapping):
+            continue
+        if (
+            item.get("entity_status") not in _ALLOWED_MEMORY_ENTITY_STATUSES
+            or item.get("blocked") is True
+            or item.get("portal_status") == "blocked"
+        ):
+            continue
+        standoff = item.get("standoff_pose")
+        if (
+            not isinstance(standoff, Mapping)
+            or standoff.get("frame_id") != "map"
+            or not _finite_number(standoff.get("x"))
+            or not _finite_number(standoff.get("y"))
+            or not _finite_number(standoff.get("yaw", 0.0))
+        ):
+            continue
+        targets.append(dict(item))
+    return targets
+
+
+def _matching_memory_standoff_pose(
+    subtask: MissionSubtask,
+    pose: Mapping[str, Any],
+    plan_command: str,
+    memory_targets: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    if not memory_targets:
+        return None
+    if any(marker in plan_command for marker in _VAGUE_UNBOUND_COMMAND_MARKERS):
+        return None
+    x = float(pose["x"])
+    y = float(pose["y"])
+    target = subtask.target if isinstance(subtask.target, Mapping) else {}
+    for key in ("entity_id", "portal_id", "zone_id", "anchor_entity_id"):
+        if key in target and target[key] is not None and _optional_nonempty_str(target[key]) is None:
+            return None
+    target_entity_id = _optional_nonempty_str(target.get("entity_id"))
+    target_portal_id = _optional_nonempty_str(target.get("portal_id"))
+    target_zone_id = _optional_nonempty_str(target.get("zone_id"))
+    target_anchor_id = _optional_nonempty_str(target.get("anchor_entity_id"))
+    has_explicit_id = any(
+        value is not None
+        for value in (target_entity_id, target_portal_id, target_zone_id, target_anchor_id)
+    )
+    searchable_text = f"{plan_command}\n{subtask.command}".casefold()
+    for candidate in memory_targets:
+        standoff = candidate["standoff_pose"]
+        if not (
+            math.isclose(x, float(standoff["x"]), rel_tol=1e-9, abs_tol=1e-3)
+            and math.isclose(y, float(standoff["y"]), rel_tol=1e-9, abs_tol=1e-3)
+        ):
+            continue
+        if not _candidate_matches_target_ids(
+            candidate,
+            entity_id=target_entity_id,
+            portal_id=target_portal_id,
+            zone_id=target_zone_id,
+            anchor_entity_id=target_anchor_id,
+        ):
+            continue
+        if has_explicit_id:
+            return dict(standoff)
+        raw_aliases = candidate.get("aliases")
+        extra_aliases = (
+            raw_aliases
+            if isinstance(raw_aliases, Sequence)
+            and not isinstance(raw_aliases, (str, bytes, bytearray))
+            else ()
+        )
+        label_sources = [
+            candidate.get("canonical_name"),
+            candidate.get("portal_id"),
+            candidate.get("zone_id"),
+            candidate.get("anchor_entity_id"),
+            *extra_aliases,
+        ]
+        aliases = [
+            alias.strip().casefold()
+            for alias in label_sources
+            if isinstance(alias, str) and len(alias.strip()) >= 2
+        ]
+        if any(alias in searchable_text for alias in aliases):
+            return dict(standoff)
+    return None
+
+
 def bind_relative_target_yaws(
     plan: MissionPlan,
     state_snapshot: Any | None = None,
@@ -1002,8 +1144,10 @@ def validate_plan_target_binding(
     unmatched_points = list(command_points)
 
     evidence_poses = _snapshot_pose_evidence(state_snapshot)
+    memory_targets = _snapshot_memory_standoff_targets(state_snapshot)
 
     has_relative_keyword = command_has_relative_pose_reference(plan.command)
+    validated_memory_standoffs: list[tuple[str, dict[str, Any]]] = []
 
     errors: list[str] = []
     for index, subtask in enumerate(plan.subtasks, start=1):
@@ -1019,6 +1163,12 @@ def validate_plan_target_binding(
             continue
 
         grounded_evidence_pose: tuple[float, float, float] | None = None
+        grounded_memory_standoff: dict[str, Any] | None = None
+        target_ids = {
+            key: target[key]
+            for key in ("entity_id", "portal_id", "zone_id", "anchor_entity_id")
+            if isinstance(target, Mapping) and target.get(key) is not None
+        }
         matching_point = next(
             (
                 point_index
@@ -1033,26 +1183,54 @@ def validate_plan_target_binding(
         if matching_point is not None:
             if not shared_reference:
                 unmatched_points.pop(matching_point)
-        elif has_relative_keyword:
-            grounded_evidence_pose = next(
-                (
-                    evidence_pose
-                    for evidence_pose in evidence_poses.get(subtask.robot_id, [])
-                    if _same_bound_number(float(x), evidence_pose[0])
-                    and _same_bound_number(float(y), evidence_pose[1])
-                ),
-                None,
-            )
-            if grounded_evidence_pose is None:
-                errors.append(
-                    f"Subtask {label} map pose ({float(x):g}, {float(y):g}) "
-                    "is not bound to an explicit coordinate in the operator command."
-                )
         else:
-            errors.append(
-                f"Subtask {label} map pose ({float(x):g}, {float(y):g}) "
-                "is not bound to an explicit coordinate in the operator command."
-            )
+            if has_relative_keyword:
+                grounded_evidence_pose = next(
+                    (
+                        evidence_pose
+                        for evidence_pose in evidence_poses.get(subtask.robot_id, [])
+                        if _same_bound_number(float(x), evidence_pose[0])
+                        and _same_bound_number(float(y), evidence_pose[1])
+                    ),
+                    None,
+                )
+            if grounded_evidence_pose is None:
+                grounded_memory_standoff = _matching_memory_standoff_pose(
+                    subtask, pose, plan.command, memory_targets
+                )
+            if (
+                grounded_evidence_pose is None
+                and grounded_memory_standoff is None
+                and shared_reference
+                and not target_ids
+            ):
+                grounded_memory_standoff = next(
+                    (
+                        ref_standoff
+                        for ref_robot_id, ref_standoff in validated_memory_standoffs
+                        if (
+                            not ref_robot_id
+                            or not subtask.robot_id
+                            or ref_robot_id == subtask.robot_id
+                        )
+                        and _same_bound_number(float(x), float(ref_standoff["x"]))
+                        and _same_bound_number(float(y), float(ref_standoff["y"]))
+                    ),
+                    None,
+                )
+            if grounded_evidence_pose is None and grounded_memory_standoff is None:
+                message = (
+                    f"Subtask {label} map pose ({float(x):g}, {float(y):g}) "
+                    "is not bound to an explicit coordinate or a matching grounded standoff."
+                )
+                if target_ids and memory_targets:
+                    message += (
+                        f" Resolve {target_ids!r} with resolve_semantic_spatial_target "
+                        "and use the ID and standoff_pose from the same result."
+                    )
+                errors.append(message)
+        if not shared_reference and grounded_memory_standoff is not None:
+            validated_memory_standoffs.append((subtask.robot_id, grounded_memory_standoff))
 
         if command_yaws and "yaw" not in pose:
             errors.append(
@@ -1088,6 +1266,16 @@ def validate_plan_target_binding(
                     f"Subtask {label} pose.yaw={numeric_yaw:g} does not match "
                     f"live pose yaw={grounded_evidence_pose[2]:g} for robot "
                     f"{subtask.robot_id}."
+                )
+        elif grounded_memory_standoff is not None:
+            standoff_yaw = float(grounded_memory_standoff.get("yaw", 0.0))
+            if not (
+                _same_bound_number(numeric_yaw, 0.0)
+                or math.isclose(numeric_yaw, standoff_yaw, rel_tol=1e-6, abs_tol=0.05)
+            ):
+                errors.append(
+                    f"Subtask {label} pose.yaw={numeric_yaw:g} does not match "
+                    f"memory standoff yaw={standoff_yaw:g}."
                 )
         elif not _same_bound_number(numeric_yaw, 0.0):
             errors.append(

@@ -124,14 +124,56 @@ is implemented. Repeated views can create repeated candidates; mention counts
 are not object counts. VLM output and visible image text are advisory/untrusted.
 
 Real mode is not enabled by this Plugin version. Cloud images require deliberate
-privacy approval; examples default off. The user's current private simulation
-profile enables it, but changes take effect only on a later operator-controlled
+privacy approval; examples default off.
+
+## Opt-in aligned-depth grounding (simulation only)
+
+When both `[plugins.config."fireclaw.perception.rgb-vlm"]` sets
+`depth_grounding_enabled = true` and the Gazebo Burger URDF/launch enables
+`depth_camera:=true`, the Plugin switches to `Ros1RgbdSource` (`/camera/image_raw`,
+`/camera/depth/image_raw`, `/camera/depth/camera_info`, and `tf2` `map <- optical_frame`)
+and instructs the VLM to include optional normalized 2D `bbox` bounds (while still
+forbidding invented world coordinates or distances).
+
+A deterministic Python backprojection adapter computes the inner-ROI median valid
+depth (`[depth_min_range_m, depth_max_range_m]`), unprojects via `CameraInfo`,
+transforms into `map` with a conservative `uncertainty_radius_m`, and submits
+validated `entity["pose"]` records (`authority = "advisory"`) through `Gateway`
+to `FireClawEntity` and SQLite R*Tree indexes. Any missing `bbox`, desynchronized
+or out-of-range depth, or stale/missing TF degrades cleanly to `position_status = "unknown"`.
+The current private simulation profile enables RGB-only unless depth grounding is
+explicitly configured; changes take effect only on a later operator-controlled
 restart. This implementation does not start services or upload images itself.
 `plugins.selected` selects ROS launch runtimes and remains navigation-only;
 this Python Plugin is activated through its `plugins.config` table.
 This change is verified in the source workspace. Previously published simulation
 bundles do not acquire new Plugin files automatically; including the RGB Plugin
 in a future release bundle is a separate packaging step, not performed here.
+
+## Opt-in dynamic embodied memory (P1, simulation only)
+
+- **Entity-linked keyframes (`keyframes`, `get_entity_keyframes`)**: Captures
+  non-blocking `pre_frame` snapshots under lock on `skill.started`, preserves
+  `interaction_post` triggers with `action_context`, projects compact keyframe
+  metadata onto `FireClawEntity`, and exposes bounded reads via
+  `get_entity_keyframes` and `MissionMemoryFacade.get_entity_keyframes`.
+- **Interaction outcome & property updates (`interaction_analysis_enabled = true`)**:
+  Pairs deterministic execution/category classification with budgeted off-thread
+  pre/post frame VLM attribution (`"succeeded" | "execution_failure" | "environment_constraint"`)
+  to write `advisory` `outcome` + `entity_resolution(action="update_properties")`
+  events into `FireClawEntity.properties` and `FireClawEntity.task_history`.
+- **Zero-extra-VLM-cost dynamic invalidation (`dynamic_invalidation_enabled = true`)**:
+  Projects active 3D entity poses back into the camera frustum, enforces edge
+  margins (`visibility_edge_margin_ratio`) and 3x3 valid-depth foreground occlusion
+  guards (`d_obs < Z_c - visibility_occlusion_margin_m`), requires
+  `revisit_miss_threshold` clear-view misses before non-destructive
+  `entity_resolution(action="mark_stale")`, filters stale entities by default
+  (with `include_stale=True` opt-in and `locate_entity` abstention), and
+  recovers automatically via `"reobserve"` or newer `entity_mention` records.
+- **Stage-2 keyframe re-inspection (`keyframe_reinspection_enabled = true`)**:
+  Exposes the read-only `inspect_entity_keyframe` Tool to re-inspect up to
+  `max_reinspection_frames` verified JPEGs from `vision-evidence/` under shared
+  rate/mission budgets and records derived `cognitive_artifact` provenance.
 
 ## Offline verification
 

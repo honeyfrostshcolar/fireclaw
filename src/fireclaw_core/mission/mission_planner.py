@@ -112,6 +112,9 @@ class MissionPlannerContext:
     world_evidence_reader: Callable[..., dict[str, Any]] | None = field(
         default=None, repr=False, compare=False,
     )
+    mission_memory_reader: Callable[[str, dict[str, Any]], dict[str, Any]] | None = field(
+        default=None, repr=False, compare=False,
+    )
     history_reader: Callable[..., dict[str, Any]] | None = field(
         default=None, repr=False, compare=False,
     )

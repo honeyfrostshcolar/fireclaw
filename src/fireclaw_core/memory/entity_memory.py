@@ -46,8 +46,10 @@ ENTITY_STATUSES: frozenset[str] = frozenset({
 ENTITY_RESOLUTION_ACTIONS: frozenset[str] = frozenset({
     "confirm",
     "contradict",
+    "mark_stale",
     "merge",
     "reject_merge",
+    "reobserve",
     "resolve",
     "split",
 })
@@ -136,6 +138,14 @@ class FireClawEntity:
     rejected_merge_entity_ids: tuple[str, ...] = ()
     source_mission_ids: tuple[str, ...] = ()
     world_scope: WorldMemoryScope | None = None
+    keyframes: tuple[dict[str, Any], ...] = ()
+    properties: dict[str, Any] = field(default_factory=dict)
+    task_history: tuple[dict[str, Any], ...] = ()
+    staleness_reason: str | None = None
+    stale_since: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
 
 
 @dataclass(frozen=True)
@@ -265,6 +275,7 @@ class EntityMemoryService:
         include_restricted: bool = False,
         allowed_mission_ids: frozenset[str] | None = None,
         source_events: tuple[EmbodiedMemoryEvent, ...] | None = None,
+        include_stale: bool = False,
     ) -> list[FireClawEntity]:
         """Project same-world entities without admitting task logs or old state as live.
 
@@ -280,7 +291,8 @@ class EntityMemoryService:
         with self._projection_lock:
             cached = self._world_projection_cache.get(key)
             if source_events is None and cached is not None and cached[0] == token:
-                return list(cached[1])
+                items = list(cached[1])
+                return items if include_stale else [entity for entity in items if entity.status != "stale"]
         candidates = [
             event for event in (self._store.list_events(
                 event_types=frozenset({"observation", "entity_mention", "entity_resolution"}),
@@ -329,7 +341,7 @@ class EntityMemoryService:
                 if len(self._world_projection_cache) >= 32:
                     self._world_projection_cache.clear()
                 self._world_projection_cache[key] = (token, tuple(entities))
-        return entities
+        return entities if include_stale else [entity for entity in entities if entity.status != "stale"]
 
     def record_mention(
         self,
@@ -358,7 +370,7 @@ class EntityMemoryService:
             tracking_robot_id,
             mention.tracking_key,
         )
-        entities = self.list_entities(mission_id=mission_id)
+        entities = self.list_entities(mission_id=mission_id, include_stale=True)
         exact_track_matches = [
             entity
             for entity in entities
@@ -490,7 +502,7 @@ class EntityMemoryService:
             )
         if not entity_ids:
             raise ValueError("entity resolution requires at least one entity_id")
-        existing = {entity.entity_id for entity in self.list_entities(mission_id=mission_id)}
+        existing = {entity.entity_id for entity in self.list_entities(mission_id=mission_id, include_stale=True)}
         missing = set(entity_ids) - existing
         if target_entity_id is not None and target_entity_id not in existing:
             missing.add(target_entity_id)
@@ -499,7 +511,7 @@ class EntityMemoryService:
         if action == "merge" and (target_entity_id is None or len(set(entity_ids)) < 2):
             raise ValueError("merge requires at least two entities and target_entity_id")
         entities_by_id = {
-            entity.entity_id: entity for entity in self.list_entities(mission_id=mission_id)
+            entity.entity_id: entity for entity in self.list_entities(mission_id=mission_id, include_stale=True)
         }
         if action == "merge":
             if target_entity_id not in entity_ids:
@@ -539,6 +551,106 @@ class EntityMemoryService:
             )
         return event.event_id
 
+    def record_interaction_update(
+        self,
+        *,
+        mission_id: str,
+        entity_id: str,
+        properties_updates: dict[str, Any],
+        task_history_entry: dict[str, Any],
+        observed_at: str,
+        outcome_event_id: str | None = None,
+        robot_id: str | None = None,
+        subtask_id: str | None = None,
+    ) -> str:
+        entity = self.get_entity(mission_id=mission_id, entity_id=entity_id)
+        if entity is None:
+            raise ValueError(f"Unknown entity id for interaction update: {entity_id}")
+        event = self._resolver_producer.record_event(
+            mission_id=mission_id,
+            event_type="entity_resolution",
+            evidence_kind="runtime_evidence",
+            payload={
+                "action": "update_properties",
+                "entity_ids": [entity_id],
+                "properties_updates": dict(properties_updates),
+                "task_history_entry": dict(task_history_entry),
+                "outcome_event_id": outcome_event_id,
+                "advisory_only": True,
+            },
+            runtime_mode=self._runtime_mode,
+            source_type="interaction_analyzer",
+            robot_id=robot_id,
+            subtask_id=subtask_id,
+            observed_at=observed_at,
+            derived_from=(outcome_event_id,) if outcome_event_id else (),
+        )
+        return event.event_id
+
+    def mark_entity_stale(
+        self,
+        *,
+        mission_id: str,
+        entity_id: str,
+        reason: str,
+        observed_at: str,
+        robot_id: str | None = None,
+        subtask_id: str | None = None,
+    ) -> str:
+        """Mark an active entity as ``stale`` via a non-destructive ``entity_resolution`` event."""
+        entity = self.get_entity(mission_id=mission_id, entity_id=entity_id)
+        if entity is None:
+            raise ValueError(f"Unknown entity id for mark_stale: {entity_id}")
+        event = self._resolver_producer.record_event(
+            mission_id=mission_id,
+            event_type="entity_resolution",
+            evidence_kind="runtime_evidence",
+            payload={
+                "action": "mark_stale",
+                "entity_ids": [entity_id],
+                "reason": str(reason).strip() or "visibility_clear_view_miss",
+                "advisory_only": True,
+            },
+            runtime_mode=self._runtime_mode,
+            source_type="visibility_invalidation",
+            robot_id=robot_id,
+            subtask_id=subtask_id,
+            observed_at=observed_at,
+        )
+        return event.event_id
+
+    def reobserve_entity(
+        self,
+        *,
+        mission_id: str,
+        entity_id: str,
+        reason: str = "reobserved_in_later_frame",
+        observed_at: str,
+        robot_id: str | None = None,
+        subtask_id: str | None = None,
+    ) -> str:
+        """Restore a ``stale`` entity back to active tracking via ``reobserve`` resolution."""
+        entity = self.get_entity(mission_id=mission_id, entity_id=entity_id)
+        if entity is None:
+            raise ValueError(f"Unknown entity id for reobserve: {entity_id}")
+        event = self._resolver_producer.record_event(
+            mission_id=mission_id,
+            event_type="entity_resolution",
+            evidence_kind="runtime_evidence",
+            payload={
+                "action": "reobserve",
+                "entity_ids": [entity_id],
+                "reason": str(reason).strip() or "reobserved_in_later_frame",
+                "advisory_only": True,
+            },
+            runtime_mode=self._runtime_mode,
+            source_type="visibility_invalidation",
+            robot_id=robot_id,
+            subtask_id=subtask_id,
+            observed_at=observed_at,
+        )
+        return event.event_id
+
     def list_entities(
         self,
         *,
@@ -551,6 +663,7 @@ class EntityMemoryService:
         near_y: float | None = None,
         radius_m: float | None = None,
         last_seen_after: str | None = None,
+        include_stale: bool = False,
     ) -> list[FireClawEntity]:
         if entity_kind is not None and entity_kind not in ENTITY_KINDS:
             raise ValueError(f"Invalid entity_kind: {entity_kind}")
@@ -571,6 +684,8 @@ class EntityMemoryService:
             if entity_kind is not None and entity.entity_kind != entity_kind:
                 continue
             if status is not None and entity.status != status:
+                continue
+            if status is None and not include_stale and entity.status == "stale":
                 continue
             if normalized_name is not None and normalized_name not in {
                 _normalize_name(alias) for alias in entity.aliases
@@ -615,13 +730,39 @@ class EntityMemoryService:
             key=lambda event: (event.observed_at, event.event_id),
         )
 
+    def get_entity_keyframes(
+        self,
+        *,
+        mission_id: str,
+        entity_id: str,
+        trigger: str | None = None,
+        limit: int | None = None,
+    ) -> list[dict[str, Any]]:
+        entity = self.get_entity(mission_id=mission_id, entity_id=entity_id)
+        if entity is None:
+            return []
+        keyframes = [dict(item) for item in entity.keyframes]
+        if trigger is not None:
+            normalized_trigger = trigger.strip()
+            if not normalized_trigger:
+                raise ValueError("trigger filter must not be empty")
+            keyframes = [
+                item for item in keyframes
+                if str(item.get("trigger") or "") == normalized_trigger
+            ]
+        if limit is not None:
+            if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+                raise ValueError("limit must be a positive integer")
+            keyframes = keyframes[-limit:]
+        return keyframes
+
     def get_co_observed_entities(
         self,
         *,
         mission_id: str,
         entity_id: str,
     ) -> list[FireClawEntity]:
-        entities = self.list_entities(mission_id=mission_id)
+        entities = self.list_entities(mission_id=mission_id, include_stale=True)
         entity = next((item for item in entities if item.entity_id == entity_id), None)
         if entity is None:
             return []
@@ -908,7 +1049,6 @@ class EntityMemoryService:
         mention_events = [event for event in events if event.event_type == "entity_mention"]
         parent: dict[str, str] = {}
         mention_assignment: dict[str, str] = {}
-        status_assertions: list[tuple[str, str]] = []
         rejected_merge_pairs: set[frozenset[str]] = set()
 
         def find(entity_id: str) -> str:
@@ -922,6 +1062,7 @@ class EntityMemoryService:
             if entity_id:
                 parent.setdefault(entity_id, entity_id)
                 mention_assignment[event.event_id] = entity_id
+        # Pass 1: resolve union-find groups, splits, and rejected merges.
         for event in events:
             if event.event_type != "entity_resolution":
                 continue
@@ -938,22 +1079,70 @@ class EntityMemoryService:
                 for mention_id in event.payload.get("mention_event_ids") or []:
                     if isinstance(mention_id, str) and mention_id in mention_assignment:
                         mention_assignment[mention_id] = new_entity_id
-            elif action in {"confirm", "contradict", "resolve"}:
+            elif action == "reject_merge" and len(entity_ids) >= 2:
+                for index, entity_id in enumerate(entity_ids):
+                    for other_id in entity_ids[index + 1:]:
+                        rejected_merge_pairs.add(frozenset({entity_id, other_id}))
+
+        # Pass 2: replay chronological state (stale transitions, reobservations, confirmations, properties).
+        explicit_status: dict[str, str] = {}
+        staleness_reasons: dict[str, str] = {}
+        stale_since_map: dict[str, str] = {}
+        entity_properties: dict[str, dict[str, Any]] = {}
+        entity_task_history: dict[str, list[dict[str, Any]]] = {}
+
+        for event in events:
+            if event.event_type == "entity_mention":
+                assigned = mention_assignment.get(event.event_id)
+                if assigned is not None:
+                    root = find(assigned)
+                    if explicit_status.get(root) == "stale":
+                        explicit_status.pop(root, None)
+                        staleness_reasons.pop(root, None)
+                        stale_since_map.pop(root, None)
+                continue
+            if event.event_type != "entity_resolution":
+                continue
+            action = event.payload.get("action")
+            entity_ids = [str(value) for value in event.payload.get("entity_ids") or []]
+            if action in {"confirm", "contradict", "resolve"}:
                 mapped = {
                     "confirm": "confirmed",
                     "contradict": "contradicted",
                     "resolve": "resolved",
                 }[str(action)]
                 for entity_id in entity_ids:
-                    status_assertions.append((entity_id, mapped))
-            elif action == "reject_merge" and len(entity_ids) >= 2:
-                for index, entity_id in enumerate(entity_ids):
-                    for other_id in entity_ids[index + 1:]:
-                        rejected_merge_pairs.add(frozenset({entity_id, other_id}))
-
-        explicit_status: dict[str, str] = {}
-        for entity_id, mapped in status_assertions:
-            explicit_status[find(entity_id)] = mapped
+                    root = find(entity_id)
+                    explicit_status[root] = mapped
+                    staleness_reasons.pop(root, None)
+                    stale_since_map.pop(root, None)
+            elif action == "mark_stale":
+                reason = str(event.payload.get("reason") or "visibility_clear_view_miss")
+                for entity_id in entity_ids:
+                    root = find(entity_id)
+                    explicit_status[root] = "stale"
+                    staleness_reasons[root] = reason
+                    stale_since_map[root] = event.observed_at
+            elif action == "reobserve":
+                for entity_id in entity_ids:
+                    root = find(entity_id)
+                    if explicit_status.get(root) == "stale":
+                        explicit_status.pop(root, None)
+                    staleness_reasons.pop(root, None)
+                    stale_since_map.pop(root, None)
+            elif action == "update_properties":
+                raw_props = event.payload.get("properties_updates")
+                raw_hist = event.payload.get("task_history_entry")
+                prop_dict = dict(raw_props) if isinstance(raw_props, dict) else {}
+                hist_dict = dict(raw_hist) if isinstance(raw_hist, dict) else None
+                for entity_id in entity_ids:
+                    root = find(entity_id)
+                    if prop_dict:
+                        bucket = entity_properties.setdefault(root, {})
+                        for key, value in prop_dict.items():
+                            bucket[key] = dict(value) if isinstance(value, dict) else value
+                    if hist_dict is not None:
+                        entity_task_history.setdefault(root, []).append(hist_dict)
 
         grouped: dict[str, list[EmbodiedMemoryEvent]] = {}
         for event in mention_events:
@@ -1072,6 +1261,18 @@ class EntityMemoryService:
                 rejected_merge_entity_ids=rejected_entity_ids,
                 source_mission_ids=tuple(sorted({event.mission_id for event in mentions})),
                 world_scope=world_scope,
+                keyframes=_project_entity_keyframes(
+                    observation_ids=observation_ids,
+                    mentions=mentions,
+                    observations=observations,
+                ),
+                properties={
+                    key: dict(val) if isinstance(val, dict) else val
+                    for key, val in entity_properties.get(entity_id, {}).items()
+                },
+                task_history=tuple(dict(item) for item in entity_task_history.get(entity_id, ())),
+                staleness_reason=staleness_reasons.get(entity_id),
+                stale_since=stale_since_map.get(entity_id),
             ))
         return projected
 
@@ -1090,6 +1291,8 @@ class EntityMemoryService:
         mention_time = datetime.fromisoformat(observed_at)
         matches: list[FireClawEntity] = []
         for entity in entities:
+            if entity.status == "stale":
+                continue
             if entity.entity_kind != mention.entity_kind or entity.current_pose is None:
                 continue
             if source_robot_id is not None and not entity.source_robot_ids:
@@ -1355,6 +1558,31 @@ def _entity_from_projection_payload(payload: dict[str, Any]) -> FireClawEntity:
     if any(not isinstance(item, dict) for item in raw_attributes):
         raise ValueError("Entity projection attributes contain an invalid value")
     attributes = tuple(dict(item) for item in raw_attributes)
+    raw_keyframes = payload.get("keyframes", ())
+    if not isinstance(raw_keyframes, (list, tuple)):
+        raise ValueError("Entity projection keyframes must be a sequence")
+    if any(not isinstance(item, dict) for item in raw_keyframes):
+        raise ValueError("Entity projection keyframes contain an invalid value")
+    keyframes = tuple(dict(item) for item in raw_keyframes)
+    raw_properties = payload.get("properties", {})
+    if not isinstance(raw_properties, dict):
+        raise ValueError("Entity projection properties must be a dictionary")
+    properties = {
+        str(k): dict(v) if isinstance(v, dict) else v
+        for k, v in raw_properties.items()
+    }
+    raw_task_history = payload.get("task_history", ())
+    if not isinstance(raw_task_history, (list, tuple)):
+        raise ValueError("Entity projection task_history must be a sequence")
+    if any(not isinstance(item, dict) for item in raw_task_history):
+        raise ValueError("Entity projection task_history contains an invalid value")
+    task_history = tuple(dict(item) for item in raw_task_history)
+    staleness_reason = payload.get("staleness_reason")
+    if staleness_reason is not None and not isinstance(staleness_reason, str):
+        raise ValueError("Entity projection staleness_reason must be a string or null")
+    stale_since = payload.get("stale_since")
+    if stale_since is not None and not isinstance(stale_since, str):
+        raise ValueError("Entity projection stale_since must be a string or null")
     observation_count = payload.get("observation_count", 0)
     if isinstance(observation_count, bool) or not isinstance(observation_count, int):
         raise ValueError("Entity projection observation_count must be an integer")
@@ -1387,7 +1615,67 @@ def _entity_from_projection_payload(payload: dict[str, Any]) -> FireClawEntity:
         source_mission_ids=string_tuple("source_mission_ids"),
         world_scope=(WorldMemoryScope.from_dict(payload["world_scope"])
                      if payload.get("world_scope") is not None else None),
+        keyframes=keyframes,
+        properties=properties,
+        task_history=task_history,
+        staleness_reason=staleness_reason,
+        stale_since=stale_since,
     )
+
+
+def _project_entity_keyframes(
+    *,
+    observation_ids: tuple[str, ...],
+    mentions: list[EmbodiedMemoryEvent],
+    observations: dict[str, EmbodiedMemoryEvent],
+) -> tuple[dict[str, Any], ...]:
+    bbox_by_obs: dict[str, list[Any]] = {}
+    for mention in mentions:
+        obs_id = str(mention.payload.get("observation_event_id") or "")
+        attrs = mention.payload.get("attributes")
+        if obs_id and isinstance(attrs, dict) and isinstance(attrs.get("image_bbox_normalized"), list):
+            bbox_by_obs[obs_id] = list(attrs["image_bbox_normalized"])
+
+    projected: list[dict[str, Any]] = []
+    for observation_id in observation_ids:
+        obs = observations.get(observation_id)
+        if obs is None:
+            continue
+        image = obs.payload.get("image")
+        if not isinstance(image, dict) or not (image.get("sha256") or image.get("relative_path")):
+            continue
+        kf_meta = obs.payload.get("keyframe") if isinstance(obs.payload.get("keyframe"), dict) else {}
+        trigger = kf_meta.get("trigger") or obs.payload.get("trigger")
+        action = (
+            obs.payload.get("action_context")
+            if isinstance(obs.payload.get("action_context"), dict)
+            else kf_meta.get("action")
+        )
+        camera_pose = (
+            dict(obs.payload["camera_pose"])
+            if isinstance(obs.payload.get("camera_pose"), dict)
+            else (obs.pose.to_dict() if obs.pose is not None else None)
+        )
+        labels = [
+            str(item["name"])
+            for item in obs.payload.get("entities", [])
+            if isinstance(item, dict) and isinstance(item.get("name"), str)
+        ]
+        projected.append({
+            "observation_event_id": obs.event_id,
+            "source_image_event_id": obs.payload.get("source_image_event_id"),
+            "observed_at": obs.observed_at,
+            "sensor_id": obs.provenance.sensor_id if obs.provenance is not None else None,
+            "trigger": str(trigger) if trigger is not None else None,
+            "action": dict(action) if isinstance(action, dict) else None,
+            "image_sha256": image.get("sha256"),
+            "relative_path": image.get("relative_path"),
+            "camera_pose": camera_pose,
+            "bbox_normalized": bbox_by_obs.get(obs.event_id),
+            "labels": sorted(set(labels)),
+            "summary": obs.payload.get("summary"),
+        })
+    return tuple(projected)
 
 
 def _evidence_identity(event: EmbodiedMemoryEvent | None) -> str | None:

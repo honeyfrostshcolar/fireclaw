@@ -102,6 +102,7 @@ class CapabilityRuntimeState:
     available_sensors: frozenset[str] | None
     emergency_stop_active: bool
     state_ref: str
+    hardware_matches: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     @classmethod
     def from_values(
@@ -120,6 +121,8 @@ class CapabilityRuntimeState:
             "available_sensors": sensors,
         }
         payload["emergency_stop_active"] = emergency_stop_active
+        diagnostics = getattr(robot_state, "sensor_diagnostics", None) or {}
+        matches = diagnostics.get("tool_matching", {}).get("tools", ())
         return cls(
             robot_id=str(getattr(robot_state, "robot_id", "") or ""),
             online=(
@@ -139,6 +142,7 @@ class CapabilityRuntimeState:
             ),
             emergency_stop_active=emergency_stop_active,
             state_ref=_payload_ref(payload),
+            hardware_matches={row["tool"]: row for row in matches},
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -173,6 +177,7 @@ class CapabilityPolicyContext:
     safety_status: str | None = None
     safety_reasons: tuple[str, ...] = ()
     execution_authorization: VerifiedExecutionAuthorization | None = None
+    hardware_tools: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -516,6 +521,9 @@ class CapabilityPolicyPipeline:
     ) -> CapabilityPolicyStageDecision:
         state = context.runtime_state
         if state is None:
+            if skill is not None and skill.name in context.hardware_tools:
+                return _stage("runtime_state", "block", "hardware_evidence_missing",
+                              "Live hardware evidence is unavailable.")
             return _stage(
                 "runtime_state",
                 "deferred" if context.phase == "planning" else "block",
@@ -558,6 +566,19 @@ class CapabilityPolicyPipeline:
                 f"Robot battery is too low: {state.battery_percent}%.",
                 evidence,
             )
+        if skill is not None:
+            match = state.hardware_matches.get(skill.name)
+            if match is not None:
+                evidence["hardware_match"] = match
+                if match.get("status") != "matched":
+                    return _stage(
+                        "runtime_state", "block", "hardware_requirements_unmet",
+                        f"Tool {skill.name!r} lacks current hardware or runtime evidence.",
+                        evidence,
+                    )
+            elif skill.name in context.hardware_tools:
+                return _stage("runtime_state", "block", "hardware_evidence_missing",
+                              "Live hardware evidence is unavailable.", evidence)
         if skill is not None and skill.required_sensors:
             if state.available_sensors is None:
                 return _stage(

@@ -4,6 +4,7 @@
   <arg name="namespace"/>
   <arg name="model_name"/>
   <arg name="rgb_camera" default="true"/>
+  <arg name="depth_camera" default="false"/>
   <arg name="initial_x"/>
   <arg name="initial_y"/>
   <arg name="initial_yaw" default="0.0"/>
@@ -12,7 +13,7 @@
     <!-- Gazebo ROS plugins resolve their local frame IDs through this prefix. -->
     <param name="tf_prefix" value="$(arg namespace)"/>
     <param name="robot_description"
-           command="$(find xacro)/xacro --inorder $(find fireclaw_turtlebot3_burger)/urdf/fireclaw_turtlebot3.urdf.xacro model:=burger rgb_camera:=$(arg rgb_camera) robot_namespace:=/$(arg namespace)"/>
+           command="$(find xacro)/xacro --inorder $(find fireclaw_turtlebot3_burger)/urdf/fireclaw_turtlebot3.urdf.xacro model:=burger rgb_camera:=$(arg rgb_camera) depth_camera:=$(arg depth_camera) robot_namespace:=/$(arg namespace)"/>
     <node pkg="gazebo_ros" type="spawn_model" name="spawn_robot" output="screen"
           args="-urdf -model $(arg model_name) -robot_namespace /$(arg namespace) -x $(arg initial_x) -y $(arg initial_y) -Y $(arg initial_yaw) -param robot_description"/>
     <node pkg="robot_state_publisher" type="robot_state_publisher" name="robot_state_publisher">

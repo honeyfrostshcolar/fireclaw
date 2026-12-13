@@ -331,13 +331,104 @@ def test_robot_gateway_listener_uses_verified_https(
     assert result["robot_state"]["robot_id"] == "robot-1"
 
 
+def test_station_setup_checks_live_identity_and_preserves_verified_connection(
+    tmp_path: Path,
+    certificate_bundle: _CertificateBundle,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from fireclaw_core.infra.station_setup import configure_station, load_station_connection
+    from fireclaw_core.mission.mission_cli import main
+
+    token = "test-vehicle-access"
+    gateway = FireClawGateway(
+        GatewayConfig(
+            port=0,
+            robot_id="vehicle-1",
+            api_token=token,
+            memory_path=str(tmp_path / "robot" / "memory.jsonl"),
+            tls=_server_tls(certificate_bundle, require_client_cert=True),
+        )
+    )
+    gateway.start()
+    try:
+        address = gateway.base_url.replace("127.0.0.1", "localhost")
+        profile = tmp_path / "reviewed-station.toml"
+        profile.write_text(
+            f"""
+[robot]
+id = "vehicle-1"
+base_url = "{address}"
+adapter = "ros1"
+data_dir = "robot-data"
+capabilities = ["navigation"]
+enabled_skills = ["navigate_to_point"]
+llm_exposed_skills = ["navigate_to_point"]
+
+[deployment]
+mode = "real"
+
+[deployment.ros1]
+distro = "noetic"
+
+[plugins]
+paths = ["extensions"]
+selected = ["fireclaw.navigation.move-base"]
+
+[mission.robot_gateway_tls]
+ca_file = "ca.crt"
+cert_file = "client.crt"
+key_file = "client.key"
+""",
+            encoding="utf-8",
+        )
+        runtime_root = tmp_path / "upper"
+        monkeypatch.setenv("FIRECLAW_ROBOT_GATEWAY_TOKEN", token)
+        assert main([
+            "setup", "--mode", "station", "--profile", str(profile),
+            "--runtime-root", str(runtime_root), "--json",
+        ]) == 0
+        result = json.loads(capsys.readouterr().out)
+        assert result["status"] == "connected"
+        assert result["robot_id"] == "vehicle-1"
+        assert result["real_robot_action_started"] is False
+        assert token not in json.dumps(result)
+
+        monkeypatch.delenv("FIRECLAW_ROBOT_GATEWAY_TOKEN")
+        connection = load_station_connection(runtime_root)
+        state_path = connection.home / "connection.json"
+        original_state = state_path.read_text(encoding="utf-8")
+        assert token not in original_state
+        credential_file, = connection.home.glob("credentials/*/credentials.json")
+        assert credential_file.stat().st_mode & 0o777 == 0o600
+
+        with pytest.raises(ValueError, match="车端拒绝"):
+            configure_station(profile, runtime_root=runtime_root, token="wrong-token")
+
+        other = tmp_path / "wrong-vehicle.toml"
+        other.write_text(profile.read_text().replace("vehicle-1", "vehicle-2"))
+        with pytest.raises(ValueError, match="机器人身份"):
+            configure_station(other, runtime_root=runtime_root, token=token)
+
+        other.write_text(profile.read_text().replace("https://", "http://"))
+        with pytest.raises(ValueError, match="require HTTPS"):
+            configure_station(other, runtime_root=runtime_root, token=token)
+
+        assert state_path.read_text(encoding="utf-8") == original_state
+        assert load_station_connection(runtime_root) == connection
+        wrong_creds = RobotSubagentClient(api_token="wrong", tls=connection.tls)
+        assert wrong_creds.check_presence(connection.robot)["online"] is False
+    finally:
+        gateway.stop()
+
+
 def test_mission_gateway_listener_uses_verified_https(
     certificate_bundle: _CertificateBundle,
 ) -> None:
     mission_agent = type(
         "_MissionAgentStub",
         (),
-        {"consolidation_coordinator": None},
+        {"consolidation_coordinator": None, "mission_memory": None},
     )()
     gateway = MissionGateway(
         MissionGatewayConfig(

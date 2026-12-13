@@ -1038,6 +1038,10 @@ def test_runtime_requires_inspection_of_unresolved_beliefs() -> None:
     assert "must inspect unresolved environment beliefs" in (
         policy.requests[1].validation_errors[0]
     )
+    assert not any(
+        "must inspect unresolved environment beliefs" in err
+        for err in policy.requests[2].validation_errors
+    )
 
 
 def test_runtime_rejects_revision_evidence_missing_from_snapshot() -> None:

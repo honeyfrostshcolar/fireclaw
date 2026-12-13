@@ -432,3 +432,200 @@ def test_node_checkpoint_round_trip_preserves_dispatch_gate_result() -> None:
     restored = MissionNodeExecution.from_dict(execution.to_dict())
 
     assert restored == execution
+
+
+def test_compiler_missing_area_belief_hint_when_standoff_pose_provided() -> None:
+    registry = _registry()
+    snapshot = MissionStateSnapshotBuilder(
+        registry=registry,
+        environment_fact_provider=lambda _mission_id: [],
+    ).build(
+        mission_id="mission-1",
+        presence=_presence(),
+        captured_at="2026-07-28T01:00:10+00:00",
+    )
+    proposal = MissionGraphProposal(
+        intent="recon",
+        command="去东屋看看伤员情况",
+        nodes=(
+            MissionGraphProposalNode(
+                node_id="go_east_room",
+                task_type="navigation",
+                command="绕行前往东屋停靠点",
+                target=MissionTarget(
+                    frame_id="map",
+                    area_id="room_east_storage",
+                    pose={"x": 2.3, "y": -2.15},
+                ),
+                capability_required="navigate",
+                completion_goal="抵达东屋停靠点",
+            ),
+        ),
+    )
+
+    with pytest.raises(MissionGraphCompilationError) as exc_info:
+        MissionGraphCompiler(registry).compile(
+            proposal,
+            state_snapshot=snapshot,
+            mission_id="mission-1",
+            plan_id="mission-1:plan:1",
+        )
+    message = str(exc_info.value)
+    assert "structural_stable" in message
+    assert "no such belief" in message
+    assert "omit target.area_id" in message
+
+
+def test_compiler_allows_20s_age_for_planner_declared_belief_within_30s_cap() -> None:
+    registry = _registry()
+    fact = MissionEnvironmentFact(
+        fact_id="east-hazard",
+        subject_id="room_east_storage",
+        kind="hazard_level",
+        value="none",
+        source="map_fusion",
+        observed_at="2026-07-28T01:00:00+00:00",
+        evidence_ids=("ev:east:none",),
+        confidence=0.95,
+    )
+    planning_snap = MissionStateSnapshotBuilder(
+        registry=registry,
+        environment_fact_provider=lambda _mission_id: [fact],
+    ).build(
+        mission_id="mission-1",
+        presence=_presence(),
+        captured_at="2026-07-28T01:00:02+00:00",
+    )
+    hazard_belief = planning_snap.environment_beliefs[0]
+    proposal = MissionGraphProposal(
+        intent="recon",
+        command="去 (2.3, -2.15)",
+        nodes=(
+            MissionGraphProposalNode(
+                node_id="nav_south",
+                task_type="navigation",
+                command="前往东屋南门口外侧停靠点",
+                target=MissionTarget(frame_id="map", pose={"x": 2.3, "y": -2.15}),
+                capability_required="navigate",
+                completion_goal="抵达南门口外侧",
+                belief_assumptions=(
+                    MissionGraphBeliefAssumption(
+                        belief_id=hazard_belief.belief_id,
+                        expected_value="none",
+                    ),
+                ),
+            ),
+        ),
+    )
+
+    compiled = MissionGraphCompiler(registry).compile(
+        proposal,
+        state_snapshot=planning_snap,
+        mission_id="mission-1",
+        plan_id="mission-1:plan:1",
+    )
+    req = compiled.task_graph.nodes[0].belief_requirements[0]
+    assert req.maximum_age_seconds == 30.0
+
+    # At dispatch +20s after observed_at (typical multi-turn LLM deliberation latency), belief gate passes.
+    dispatch_20s = MissionStateSnapshotBuilder(
+        registry=registry,
+        environment_fact_provider=lambda _mission_id: [fact],
+    ).build(
+        mission_id="mission-1",
+        presence=_presence(),
+        captured_at="2026-07-28T01:00:20+00:00",
+    )
+    assert MissionBeliefGate().evaluate(
+        mission_id="mission-1",
+        plan_id=compiled.task_graph.plan_id,
+        node=compiled.task_graph.nodes[0],
+        snapshot=dispatch_20s,
+    ).allowed is True
+
+    # Negative controls: at +45s (> 30s cap), snapshot marks belief stale, and confirmed 45s-old belief fails belief_too_old.
+    dispatch_45s = MissionStateSnapshotBuilder(
+        registry=registry,
+        environment_fact_provider=lambda _mission_id: [fact],
+    ).build(
+        mission_id="mission-1",
+        presence=_presence(),
+        captured_at="2026-07-28T01:00:45+00:00",
+    )
+    stale_gate = MissionBeliefGate().evaluate(
+        mission_id="mission-1",
+        plan_id=compiled.task_graph.plan_id,
+        node=compiled.task_graph.nodes[0],
+        snapshot=dispatch_45s,
+    )
+    assert stale_gate.allowed is False
+    assert stale_gate.checks[0].reason_code == "belief_stale"
+
+    old_confirmed = replace(
+        dispatch_20s,
+        environment_beliefs=(
+            replace(dispatch_20s.environment_beliefs[0], observed_at="2026-07-28T00:59:15+00:00"),
+        ),
+    )
+    old_gate = MissionBeliefGate().evaluate(
+        mission_id="mission-1",
+        plan_id=compiled.task_graph.plan_id,
+        node=compiled.task_graph.nodes[0],
+        snapshot=old_confirmed,
+    )
+    assert old_gate.allowed is False
+    assert old_gate.checks[0].reason_code == "belief_too_old"
+
+
+def test_compiler_rejects_route_blocked_execution_event_belief_assumption() -> None:
+    registry = _registry()
+    blocked_fact = MissionEnvironmentFact(
+        fact_id="ev-route-blocked",
+        subject_id="portal_east_north",
+        kind="route_blocked",
+        value="portal_east_north",
+        source="execution_monitor",
+        observed_at="2026-07-28T01:00:05+00:00",
+        evidence_ids=("ev:north:blocked",),
+        confidence=0.95,
+    )
+    snap = MissionStateSnapshotBuilder(
+        registry=registry,
+        environment_fact_provider=lambda _mission_id: [blocked_fact],
+    ).build(
+        mission_id="mission-1",
+        presence=_presence(),
+        captured_at="2026-07-28T01:00:06+00:00",
+    )
+    route_belief = snap.environment_beliefs[0]
+    proposal = MissionGraphProposal(
+        intent="recon",
+        command="从南门绕进东屋",
+        nodes=(
+            MissionGraphProposalNode(
+                node_id="nav_south",
+                task_type="navigation",
+                command="绕行南门",
+                target=MissionTarget(frame_id="map", pose={"x": 2.3, "y": -2.15}),
+                capability_required="navigate",
+                completion_goal="抵达南门",
+                belief_assumptions=(
+                    MissionGraphBeliefAssumption(
+                        belief_id=route_belief.belief_id,
+                        expected_value="portal_east_north",
+                    ),
+                ),
+            ),
+        ),
+    )
+
+    with pytest.raises(MissionGraphCompilationError, match="route_blocked"):
+        MissionGraphCompiler(registry).compile(
+            proposal,
+            state_snapshot=snap,
+            mission_id="mission-1",
+            plan_id="mission-1:plan:1",
+        )
+
+
+

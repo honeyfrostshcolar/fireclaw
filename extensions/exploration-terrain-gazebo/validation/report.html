@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>FireClaw · 三维地形探索验收</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f4f5f2;color:#173336;font:15px/1.6 system-ui,sans-serif}
+main{max-width:1120px;margin:auto;padding:26px 20px}h1{font-size:clamp(24px,4vw,36px);margin:0 0 18px}h2{font-size:18px;margin:12px 0}
+header{color:#137064;font-weight:700;letter-spacing:.11em}button{font:inherit;border:1px solid #bdd1cc;border-radius:7px;background:white;padding:7px 15px;cursor:pointer;color:#174941}
+button[aria-pressed=true]{color:white;background:#195c51;border-color:#195c51}nav,.controls{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+#stats,#photos{display:grid;grid-template-columns:repeat(auto-fit,minmax(195px,1fr));gap:12px;margin:18px 0}
+section,article,figure{background:white;border-radius:12px;padding:15px;margin:0;border:1px solid #dde6e1}
+article strong{display:block;font-size:21px;font-variant-numeric:tabular-nums}#map{width:100%;display:block;background:#10252c;border-radius:9px;margin:12px 0}
+.controls label{display:flex;align-items:center;gap:7px}input{accent-color:#186857}small,p{color:#466366;margin:6px 0}b{color:#137064}
+figure img{width:100%;border-radius:7px}figcaption{font-weight:600}#key{font-size:14px}#key span{margin-right:12px;white-space:nowrap}
+#note{font-weight:600;margin-top:16px}#facts{font-variant-numeric:tabular-nums}a{color:#136352}
+#scrub{display:flex;align-items:center;flex-wrap:wrap;gap:14px;margin:12px 0}#scrub>div{flex:1;min-width:220px}
+#scrub input{width:100%;margin:12px 0}#frame{width:195px;max-width:100%;border-radius:6px}
+</style>
+<main>
+<header>FIRECLAW　/　GAZEBO CLASSIC　·　ROS 1</header>
+<h1>多线激光雷达消防车探索记录</h1>
+<nav id="tabs"></nav>
+<div id="note" aria-live="polite"></div>
+<div id="details">
+<div id="stats"></div>
+<section>
+<div class="controls"><label>俯视角 <input id="tilt" type="range" min="25" max="90" value="66"></label>
+<label>旋转 <input id="rot" type="range" min="-180" max="180" value="-8"></label>
+<label><input type="checkbox" id="wall"> 显示高墙</label>
+<label><input type="checkbox" id="truth" checked> 显示场景真值</label>
+<button id="top">正俯视</button></div>
+<canvas id="map" width="1400" height="686" aria-label="地形高度与车辆行驶轨迹"></canvas>
+<div id="scrub"><div><label for="step"><b>重规划记录</b>　<span id="progress"></span></label>
+<input id="step" type="range" min="0" step="1" aria-label="查看各次重规划">
+<small id="decision"></small></div><img id="frame" hidden alt="该次规划前最近的相机帧"></div>
+<div id="key"><span>🟦 坑底</span><span>🟩 起点与坡道</span><span>🟨 平台</span><span>🟧 高障碍</span>
+<span>白实线为实际轨迹</span><span>紫虚线为激光估计</span><span>圆点为记忆位置</span><span>十字为参考位置</span></div>
+<p id="facts"></p>
+<small>图中方格边长 1 米。占据点来自最终 OctoMap，高度相对起点地面。轨迹沿地面显示，已扣除车轴或雷达的安装高度。空白处没有显示占据点，不能据此判定可通行。</small>
+</section>
+<h2>具身记忆与相机证据</h2>
+<div id="photos"></div>
+<small>图像来自 Gazebo RGB-D 相机。测试按颜色识别仿真道具，使用深度和激光位姿估计目标坐标。误差为记忆查询结果到道具中心的水平距离。展示每类目标记录中间的一帧。</small>
+</div>
+</main>
+<script>
+const cases=__FIRECLAW_CASES__;
+const get=id=>document.getElementById(id);
+const casesZh={original:"原场景",mirrored:"镜像场景",gap:"起点断路",cancel:"行驶中取消"};
+const names={"simulated fire source":"火源","simulated casualty":"伤员","simulated indoor hydrant":"消防栓"};
+const reasons={distance_budget_reached:"达到里程预算",operator_cancelled:"已响应取消",no_supported_frontier:"没有支持行驶的地面，拒绝前进"};
+const ctx=get("map").getContext("2d");
+let current;
+function draw(){
+ if(!current||current.missing)return;
+ const rad=Math.PI/180, tilt=get("tilt").value*rad, rot=get("rot").value*rad;
+ const c=Math.cos(rot),s=Math.sin(rot),ct=Math.cos(tilt),st=Math.sin(tilt);
+ const scale=Math.min(1280/(10*Math.abs(c)+4.9*Math.abs(s)),595/(st*(10*Math.abs(s)+4.9*Math.abs(c))+ct*2.3));
+ const step=Number(get("step").value), row=current.decisions[step];
+ const limit=row?row.stamp:Infinity;
+ get("progress").textContent=row?(step+1)+" / "+current.decisions.length+"　仿真时刻 "+row.stamp.toFixed(2)+" s":"结束时的轨迹与目标";
+ get("decision").textContent=row?("累计观测 "+row.area.toFixed(1)+" m²，"+row.candidates+" 个候选方向。"+
+   (row.goal?"青色圆环为选定的探索边界。":"未获支持路径，停车复核。")+
+   (row.id?"相机帧比本次规划早 "+row.age.toFixed(2)+" 秒。":"")):"向左拖动可逐次查看探索决策。底图始终为最终地图。";
+ get("frame").hidden=!row?.id;
+ if(row?.id)get("frame").src="data:image/jpeg;base64,"+current.frames[row.id];
+ function xy(x,y,z){
+   x-=3.7;
+   return [700+scale*(x*c-y*s),358-scale*((y*c+x*s)*st+z*ct)];
+ }
+ function stroke(points,color,width=1,dash=[]){
+   ctx.beginPath();ctx.strokeStyle=color;ctx.lineWidth=width;ctx.setLineDash(dash);
+   points.forEach(([x,y],i)=>i?ctx.lineTo(x,y):ctx.moveTo(x,y));ctx.stroke();
+ }
+ ctx.clearRect(0,0,1400,686);
+ for(let i=-1;i<=8;i++)stroke([xy(i,-2.3,0),xy(i,2.3,0)],"#34505b");
+ for(let i=-2;i<=2;i++)stroke([xy(-1.2,i,0),xy(8.6,i,0)],"#34505b");
+ const dots=[];
+ for(const [x,y,z,r] of current.voxels){
+   if(!get("wall").checked && z>.90)continue;
+   dots.push([...xy(x,y,z),z,r,(y*c+(x-3.7)*s)*ct-z*st]);
+ }
+ dots.sort((a,b)=>b[4]-a[4]);
+ for(const [x,y,z,r] of dots){
+   const side=Math.max(2,r*scale*.92);
+   ctx.fillStyle=z<-.18?"#419ee8":z<.03?"#4c958d":z<.19?"#92c994":z<.34?"#e2cc75":z<.90?"#ee8c4f":"#829ca5";
+   ctx.fillRect(x-side/2,y-side/2,side,side);
+ }
+ if(get("truth").checked){
+   const track=current.actual.filter(p=>p[0]<=limit).map(([,x,y,z])=>xy(x,y,z-.12));
+   stroke(track,"#10252c",11);stroke(track,"#ffffff",7);
+ }
+ stroke(current.estimated.filter(p=>p[0]<=limit).map(([,x,y,z])=>xy(x,y,z)),"#933ad2",5,[13,8]);
+ ctx.setLineDash([]);ctx.font="bold 22px sans-serif";ctx.lineJoin="round";
+ function label(txt,x,y){
+   ctx.lineWidth=6;ctx.strokeStyle="#10252c";ctx.strokeText(txt,x,y);ctx.fillStyle="white";ctx.fillText(txt,x,y);
+ }
+ label("起点",...xy(-.45,-.22,0));
+ if(!dots.length)label("本次未导出地图",45,52);
+ if(row){
+   const pos=xy(...row.pose);ctx.beginPath();ctx.arc(...pos,10,0,Math.PI*2);ctx.fillStyle="#fff";ctx.fill();
+   if(row.goal){
+     const goal=xy(...row.goal,row.pose[2]);
+     stroke([pos,goal],"#0cefff",4,[8,7]);ctx.setLineDash([]);ctx.beginPath();
+     ctx.arc(...goal,12,0,Math.PI*2);ctx.stroke();
+   }
+   return;
+ }
+ for (const [key,t] of Object.entries(current.targets)){
+   const ref=current.reference_targets[key];
+   if(get("truth").checked){
+     const [x,y]=xy(...ref,t.pose.z+.6);
+     stroke([[x-11,y],[x+11,y]],"#fff",4);stroke([[x,y-11],[x,y+11]],"#fff",4);
+   }
+   const [u,v]=xy(t.pose.x,t.pose.y,t.pose.z+.6);
+   ctx.beginPath();ctx.arc(u,v,8,0,Math.PI*2);ctx.fillStyle="#ff5255";ctx.fill();
+   ctx.strokeStyle="#fff";ctx.lineWidth=2;ctx.stroke();label(names[key],u+12,v-14);
+ }
+}
+function show(item){
+ current=item;
+ [...get("tabs").children].forEach((b,i)=>b.setAttribute("aria-pressed",cases[i]===item));
+ get("details").hidden=!!item.missing;
+ get("note").textContent=item.missing?"测试中断，请查看日志":(item.passed?"通过　":"未通过　")+(reasons[item.reason]||item.reason||"执行异常")+(item.stopped?"，已停稳":"，停车未验证");
+ if(item.missing)return;
+ get("step").max=item.decisions.length;
+ get("step").value=item.decisions.length;
+ const stats=[["实际行驶",item.actual_travel_m.toFixed(3)+" m"],["累计观测地面估计",item.start.toFixed(1)+" → "+item.area.toFixed(1)+" m²"],["水平轨迹均方根误差",(item.horizontal_rmse_m*100).toFixed(1)+" cm"],["扫描帧数 / 行驶段数",item.scans+" / "+item.segments]];
+ get("stats").replaceChildren();
+ for(const [key,value] of stats){
+   const card=document.createElement("article");card.textContent=key;
+   const title=document.createElement("strong");title.textContent=value;card.append(title);get("stats").append(card);
+ }
+ const m=item.clearance_m;
+ get("facts").textContent="32 线雷达，起点 "+item.rings+" 个环有足够回波。车体中心到区域边界的最小间距为坑洞 "+m.pit.toFixed(2)+" m、台阶 "+m.stairs.toFixed(2)+" m、碎石 "+m.debris.toFixed(2)+" m。";
+ get("photos").replaceChildren();
+ for(const [key,info] of Object.entries(item.photos)){
+   const fig=document.createElement("figure"),caption=document.createElement("figcaption"),photo=document.createElement("img");
+   photo.src="data:image/jpeg;base64,"+item.frames[info.id];photo.alt=names[key]+"的相机记录";
+   const hit=item.targets[key];caption.textContent=names[key]+"　"+info.count+" 帧"+(hit?"　误差 "+hit.error_m.toFixed(2)+" m":"　无查询坐标");
+   fig.append(photo,caption);get("photos").append(fig);
+ }
+ if(!Object.keys(item.photos).length)get("photos").textContent="该次任务没有完成地图与目标联合验收。";
+ draw();
+}
+for(const item of cases){
+ const b=document.createElement("button");
+ b.textContent=casesZh[item.case]+(item.passed?" ✓":" ×");
+ b.onclick=()=>show(item);get("tabs").append(b);
+}
+for(const id of ["tilt","rot","wall","truth","step"])get(id).oninput=draw;
+get("top").onclick=()=>{get("tilt").value=90;get("rot").value=0;draw()};
+show(cases[0]);
+</script></html>

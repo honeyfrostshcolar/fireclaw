@@ -52,6 +52,11 @@ class SensorHealthResult:
 
 
 DEFAULT_SENSOR_HEALTH_POLICIES: dict[str, SensorHealthPolicy] = {
+    "odometry": SensorHealthPolicy(sensor="odometry", require_frame_id=True),
+    "depth_camera": SensorHealthPolicy(sensor="depth_camera", require_payload=True, require_frame_id=True),
+    "camera_info": SensorHealthPolicy(sensor="camera_info", require_frame_id=True),
+    "point_cloud": SensorHealthPolicy(sensor="point_cloud", require_payload=True, require_frame_id=True),
+    "lidar_3d": SensorHealthPolicy(sensor="lidar_3d", require_payload=True, require_frame_id=True),
     "rgb_camera": SensorHealthPolicy(
         sensor="rgb_camera",
         require_payload=True,

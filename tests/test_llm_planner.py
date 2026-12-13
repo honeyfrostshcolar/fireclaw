@@ -655,3 +655,148 @@ def test_build_system_prompt_includes_both_memories_and_corrections():
     assert "操作员纠正" in prompt
     assert "不要在一楼停留过久" in prompt
     assert "巡逻" in prompt
+
+
+def test_system_prompt_routes_colloquial_and_relative_queries_to_semantic_resolver():
+    from fireclaw_core.memory.mission_memory_tools import (
+        LOCATE_ENTITY_TOOL,
+        mission_deliberation_memory_tool_schemas,
+    )
+    from fireclaw_core.mission.mission_deliberation import MissionDeliberationRequest, MissionStateSnapshot
+    from fireclaw_core.planner.llm_planner import build_deliberation_system_prompt
+
+    snapshot = MissionStateSnapshot(
+        snapshot_id="snap-routing",
+        mission_id="m-routing",
+        version=1,
+        captured_at="2026-12-10T10:00:00+00:00",
+        robots=(),
+    )
+    req = MissionDeliberationRequest(
+        mission_id="m-routing",
+        command="先找蓝桶，再绕到后面看看。",
+        planner_context=MissionPlannerContext(
+            available_robots=[
+                RobotRegistryEntry(robot_id="r1", base_url="http://r1:8765", capabilities=("navigation", "rgb_observation")),
+            ],
+            state_snapshot=snapshot.to_dict(),
+            mission_memory_reader=lambda *_: {},
+        ),
+        state_snapshot=snapshot,
+        iteration=1,
+        history_queries_remaining=4,
+    )
+    prompt = build_deliberation_system_prompt(req)
+    assert "先使用 resolve_semantic_spatial_target" in prompt
+
+    locate_schema = next(
+        t["function"]
+        for t in mission_deliberation_memory_tool_schemas()
+        if t["function"]["name"] == LOCATE_ENTITY_TOOL
+    )
+    assert "resolve_semantic_spatial_target" in locate_schema["description"]
+
+    from fireclaw_core.planner.llm_planner import (
+        ANSWER_OPERATOR_TOOL,
+        ESCALATE_MISSION_TOOL,
+        MISSION_STATE_INSPECTION_TOOL,
+    )
+
+    assert "observations 无 environment_beliefs" in prompt
+    assert "严禁再次调用 inspect_mission_state" in prompt or "严禁再次查询" in prompt
+    assert "fleet_state" in MISSION_STATE_INSPECTION_TOOL["function"]["parameters"]["properties"]["subject_id"]["description"]
+    assert "escalate" in ANSWER_OPERATOR_TOOL["function"]["description"]
+    assert "物理执行能力" in ESCALATE_MISSION_TOOL["function"]["description"]
+
+
+def test_prompt_and_memory_tools_prevent_area_id_entity_kind_and_multi_tool_pitfalls(tmp_path):
+    from fireclaw_core.memory.embodied_memory import EmbodiedMemoryStore
+    from fireclaw_core.memory.mission_memory_facade import (
+        MemoryAccessContext,
+        MissionMemoryFacade,
+    )
+    from fireclaw_core.memory.mission_memory_tools import (
+        MissionMemoryTools,
+        RESOLVE_SEMANTIC_TARGET_TOOL,
+        mission_deliberation_memory_tool_schemas,
+    )
+    from fireclaw_core.memory.semantic_zone_graph import SemanticZoneGraph
+    from fireclaw_core.memory.world_scope import WorldMemoryScope
+    from fireclaw_core.mission.mission_deliberation import (
+        MissionDeliberationRequest,
+        MissionStateSnapshot,
+    )
+    from fireclaw_core.planner.llm_planner import build_deliberation_system_prompt
+
+    snapshot = MissionStateSnapshot(
+        snapshot_id="snap-pitfalls",
+        mission_id="m-pitfalls",
+        version=1,
+        captured_at="2026-12-11T06:00:00+00:00",
+        robots=(),
+    )
+    req = MissionDeliberationRequest(
+        mission_id="m-pitfalls",
+        command="绕过北门去东屋看看伤员。",
+        planner_context=MissionPlannerContext(
+            available_robots=[
+                RobotRegistryEntry(
+                    robot_id="r1",
+                    base_url="http://r1:8765",
+                    capabilities=("navigation", "rgb_observation"),
+                ),
+            ],
+            state_snapshot=snapshot.to_dict(),
+            mission_memory_reader=lambda *_: {},
+        ),
+        state_snapshot=snapshot,
+        iteration=1,
+        history_queries_remaining=4,
+    )
+    prompt = build_deliberation_system_prompt(req)
+    assert "area_id" in prompt
+    assert "entity_kind" in prompt
+
+    resolve_schema = next(
+        t["function"]
+        for t in mission_deliberation_memory_tool_schemas()
+        if t["function"]["name"] == RESOLVE_SEMANTIC_TARGET_TOOL
+    )
+    ek_desc = resolve_schema["parameters"]["properties"]["entity_kind"]["description"]
+    assert "unknown" in ek_desc and "obstacle" in ek_desc
+
+    scope = WorldMemoryScope("fireclaw-eval", "loop-fire-rescue-v1", "v1", "map", "team")
+    store = EmbodiedMemoryStore(tmp_path / "mem.jsonl", world_scope=scope)
+    graph = SemanticZoneGraph.from_mapping(
+        {
+            "world_scope": scope.to_dict(),
+            "zones": [
+                {
+                    "zone_id": "corridor_north",
+                    "canonical_name": "北走廊",
+                    "aliases": ["corridor_north"],
+                    "zone_kind": "corridor",
+                    "polygon_xy": [[-4.0, 2.0], [3.5, 2.0], [3.5, 3.8], [-4.0, 3.8]],
+                    "entry_standoff_pose": {"frame_id": "map", "x": -1.0, "y": 2.8, "yaw": 0.0},
+                }
+            ],
+            "portals": [],
+        },
+        world_scope=scope,
+    )
+    facade = MissionMemoryFacade(store=store, runtime_mode="simulation", zone_graph=graph)
+    tools = MissionMemoryTools(facade)
+    access = MemoryAccessContext(
+        mission_id="m-pitfalls",
+        runtime_mode="simulation",
+        requester_id="mission-agent",
+        scopes=frozenset({"state.read"}),
+    )
+    abstained = tools.execute(
+        RESOLVE_SEMANTIC_TARGET_TOOL,
+        {"target_description": "黄色危化桶", "entity_kind": "hazardous_material"},
+        access=access,
+    )
+    assert abstained["abstained"] is True
+    assert "entity_kind" in str(abstained.get("hint") or "")
+

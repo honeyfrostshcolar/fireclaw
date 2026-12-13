@@ -1,0 +1,109 @@
+<?xml version="1.0"?>
+<!--
+  Trusted two-robot Burger bringup with opt-in aligned RGB-D cameras for
+  Level 7 embodied memory evaluation in Gazebo simulation.
+
+  Keeps fireclaw_acceptance_world.launch (whose SHA-256 is frozen for v1
+  navigation acceptance) untouched while forwarding depth_camera to both R1 and R2.
+-->
+<launch>
+  <arg name="gui" default="false"/>
+  <arg name="seed" default="0"/>
+  <arg name="model" default="burger"/>
+  <arg name="rgb_camera" default="true"/>
+  <arg name="depth_camera" default="true"/>
+  <arg name="first_x" default="-2.0"/>
+  <arg name="first_y" default="-0.5"/>
+  <arg name="first_yaw" default="0.0"/>
+  <arg name="second_x" default="-2.0"/>
+  <arg name="second_y" default="0.8"/>
+  <arg name="second_yaw" default="0.0"/>
+  <arg name="world_file"
+       default="$(dirname)/../worlds/fireclaw_acceptance.world"/>
+  <arg name="map_file"
+       default="$(find turtlebot3_navigation)/maps/map.yaml"/>
+
+  <include file="$(find gazebo_ros)/launch/empty_world.launch">
+    <arg name="world_name" value="$(arg world_file)"/>
+    <arg name="paused" value="false"/>
+    <arg name="use_sim_time" value="true"/>
+    <arg name="gui" value="$(arg gui)"/>
+    <arg name="headless" value="false"/>
+    <arg name="debug" value="false"/>
+    <arg name="server_required" value="true"/>
+    <arg name="extra_gazebo_args" value="--seed $(arg seed)"/>
+  </include>
+
+  <!-- Robot 1 (unprefixed namespaces match legacy acceptance + single-robot config) -->
+  <param name="robot_description"
+         command="$(find xacro)/xacro --inorder $(find fireclaw_turtlebot3_burger)/urdf/fireclaw_turtlebot3.urdf.xacro model:=$(arg model) rgb_camera:=$(arg rgb_camera) depth_camera:=$(arg depth_camera)"/>
+  <node pkg="gazebo_ros"
+        type="spawn_model"
+        name="spawn_fireclaw_acceptance_robot"
+        output="screen"
+        args="-urdf -model turtlebot3_$(arg model) -x $(arg first_x) -y $(arg first_y) -Y $(arg first_yaw) -param robot_description"/>
+  <node pkg="robot_state_publisher" type="robot_state_publisher" name="robot_state_publisher">
+    <param name="publish_frequency" type="double" value="50.0"/>
+  </node>
+
+  <node pkg="map_server"
+        type="map_server"
+        name="map_server"
+        output="screen"
+        args="$(arg map_file)"/>
+
+  <include file="$(find turtlebot3_navigation)/launch/amcl.launch">
+    <arg name="initial_pose_x" value="$(arg first_x)"/>
+    <arg name="initial_pose_y" value="$(arg first_y)"/>
+    <arg name="initial_pose_a" value="$(arg first_yaw)"/>
+  </include>
+
+  <include file="$(find turtlebot3_navigation)/launch/move_base.launch">
+    <arg name="model" value="$(arg model)"/>
+    <arg name="move_forward_only" value="false"/>
+  </include>
+
+  <!-- Robot 2 (/robot2 namespace) -->
+  <include file="$(find fireclaw_turtlebot3_burger)/launch/robot_instance.launch">
+    <arg name="namespace" value="robot2"/>
+    <arg name="model_name" value="turtlebot3_burger_2"/>
+    <arg name="rgb_camera" value="$(arg rgb_camera)"/>
+    <arg name="depth_camera" value="$(arg depth_camera)"/>
+    <arg name="initial_x" value="$(arg second_x)"/>
+    <arg name="initial_y" value="$(arg second_y)"/>
+    <arg name="initial_yaw" value="$(arg second_yaw)"/>
+  </include>
+
+  <group ns="robot2">
+    <param name="amcl/tf_prefix" value=""/>
+    <param name="move_base/tf_prefix" value=""/>
+    <include file="$(dirname)/fireclaw_navigation.launch">
+      <arg name="map_file" value="$(arg map_file)"/>
+      <arg name="scan_topic" value="/robot2/scan"/>
+      <arg name="scan_frame" value="robot2/base_scan"/>
+      <arg name="cmd_vel_topic" value="/robot2/cmd_vel"/>
+      <arg name="odom_topic" value="/robot2/odom"/>
+      <arg name="map_frame" value="map"/>
+      <arg name="odom_frame" value="robot2/odom"/>
+      <arg name="base_frame" value="robot2/base_footprint"/>
+      <arg name="footprint" value="[[-0.105,-0.105],[-0.105,0.105],[0.041,0.105],[0.041,-0.105]]"/>
+      <arg name="max_linear_velocity" value="0.22"/>
+      <arg name="max_angular_velocity" value="2.75"/>
+      <arg name="min_translational_velocity" value="0.11"/>
+      <arg name="min_angular_velocity" value="1.37"/>
+      <arg name="max_linear_acceleration" value="2.5"/>
+      <arg name="max_angular_acceleration" value="3.2"/>
+      <arg name="laser_max_range" value="3.5"/>
+      <arg name="odom_alpha1" value="0.1"/>
+      <arg name="odom_alpha2" value="0.1"/>
+      <arg name="odom_alpha3" value="0.1"/>
+      <arg name="odom_alpha4" value="0.1"/>
+      <arg name="obstacle_range" value="3.0"/>
+      <arg name="raytrace_range" value="3.5"/>
+      <arg name="inflation_radius" value="0.55"/>
+      <arg name="initial_pose_x" value="$(arg second_x)"/>
+      <arg name="initial_pose_y" value="$(arg second_y)"/>
+      <arg name="initial_pose_yaw" value="$(arg second_yaw)"/>
+    </include>
+  </group>
+</launch>

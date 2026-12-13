@@ -115,3 +115,76 @@ def test_unknown_graph_fields_cannot_silently_drop_robot_constraints(field):
         assert compiled.plan.subtasks[0].robot_id=="robot-a"
     finally:
         planner.plugin_host.dispose()
+
+
+def test_allowed_robot_ids_scoping_keeps_multi_node_unspecified_graph_on_requested_robot():
+    from fireclaw_core.mission.mission_deliberation import (
+        MissionDeliberationDecision,
+        MissionDeliberationPolicy,
+        MissionDeliberationRuntime,
+    )
+    from fireclaw_core.mission.mission_planner import MissionPlanningResult
+
+    registry, snapshot, node = setup()
+    second_node = replace(node, node_id="inspect", depends_on=("go",))
+    proposal = MissionGraphProposal(
+        intent="patrol",
+        command=node.command,
+        nodes=(node, second_node),
+    )
+
+    # Without allowed_robot_ids, two-robot load balancing assigns second_node to robot-b.
+    unscoped = MissionGraphCompiler(registry).compile(
+        proposal,
+        state_snapshot=snapshot,
+        mission_id="mission-1",
+        plan_id="plan-unscoped",
+    )
+    assert [subtask.robot_id for subtask in unscoped.plan.subtasks] == ["robot-b", "robot-a"]
+
+    # With allowed_robot_ids={"robot-a"}, all nodes stay pinned to robot-a even when node.robot_id is omitted.
+    scoped = MissionGraphCompiler(registry).compile(
+        proposal,
+        state_snapshot=snapshot,
+        mission_id="mission-1",
+        plan_id="plan-scoped",
+        allowed_robot_ids={"robot-a"},
+    )
+    assert [subtask.robot_id for subtask in scoped.plan.subtasks] == ["robot-a", "robot-a"]
+
+    # Explicit out-of-scope robot_id fails cleanly with scope blocker diagnostic.
+    with pytest.raises(MissionGraphCompilationError, match="robot_not_in_allowed_scope"):
+        compile_node(
+            registry,
+            snapshot,
+            replace(node, robot_id="robot-b"),
+            allowed_robot_ids={"robot-a"},
+        )
+
+    # Deliberation runtime honors single-robot planner_context.available_robots automatically.
+    class _SingleProposalPolicy(MissionDeliberationPolicy):
+        def decide(self, request):
+            return MissionDeliberationDecision.propose(
+                MissionPlanningResult(
+                    status="planned",
+                    message="planned",
+                    intent="patrol",
+                    graph_proposal=proposal,
+                )
+            )
+
+    runtime = MissionDeliberationRuntime(registry=registry, policy=_SingleProposalPolicy())
+    robot_a_only = [entry for entry in registry.enabled_entries() if entry.robot_id == "robot-a"]
+    deliberation = runtime.deliberate(
+        mission_id="mission-1",
+        command=node.command,
+        state_snapshot=snapshot,
+        planner_context=MissionPlannerContext(
+            available_robots=robot_a_only,
+            state_snapshot=snapshot.to_dict(),
+        ),
+    )
+    assert deliberation.status == "proposed"
+    assert deliberation.planning_result is not None
+    assert deliberation.planning_result.plan is not None
+    assert [s.robot_id for s in deliberation.planning_result.plan.subtasks] == ["robot-a", "robot-a"]

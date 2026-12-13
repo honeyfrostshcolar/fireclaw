@@ -402,23 +402,33 @@ def _target_evidence(
     target: MissionTarget,
 ) -> list[MissionEvidenceRequirement]:
     evidence: list[MissionEvidenceRequirement] = []
-    for field_name, value in (
-        ("floor", target.floor),
-        ("area_id", target.area_id),
-        ("entity_id", target.entity_id),
-    ):
-        if value is None:
-            continue
+    if target.floor is not None:
         evidence.append(
             MissionEvidenceRequirement(
-                kind=f"target_{field_name}_confirmed",
+                kind="target_floor_confirmed",
                 source="robot_gateway",
                 criteria={
-                    field_name: {"operator": "eq", "value": value},
+                    "floor": {"operator": "eq", "value": target.floor},
                 },
             )
         )
-    if target.pose is not None:
+    if target.pose is None:
+        for field_name, value in (
+            ("area_id", target.area_id),
+            ("entity_id", target.entity_id),
+        ):
+            if value is None:
+                continue
+            evidence.append(
+                MissionEvidenceRequirement(
+                    kind=f"target_{field_name}_confirmed",
+                    source="robot_gateway",
+                    criteria={
+                        field_name: {"operator": "eq", "value": value},
+                    },
+                )
+            )
+    else:
         evidence.append(
             MissionEvidenceRequirement(
                 kind="target_pose_confirmed",

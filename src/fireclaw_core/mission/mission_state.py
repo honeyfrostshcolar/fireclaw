@@ -258,7 +258,6 @@ class MissionStateSnapshotBuilder:
         previous_snapshot_id: str | None = None,
         captured_at: str | None = None,
     ) -> MissionStateSnapshot:
-        captured = captured_at or datetime.now(timezone.utc).isoformat()
         robots = tuple(
             self._robot_state(entry.robot_id, presence.get(entry.robot_id, {}))
             for entry in sorted(
@@ -275,10 +274,6 @@ class MissionStateSnapshotBuilder:
                 "environment fact",
             )
         )
-        environment_beliefs = self._environment_beliefs(
-            environment_facts,
-            captured_at=captured,
-        )
         reservations = tuple(
             self._provided_items(
                 self.resource_reservation_provider,
@@ -286,6 +281,11 @@ class MissionStateSnapshotBuilder:
                 MissionResourceReservation,
                 "resource reservation",
             )
+        )
+        captured = captured_at or datetime.now(timezone.utc).isoformat()
+        environment_beliefs = self._environment_beliefs(
+            environment_facts,
+            captured_at=captured,
         )
         evidence_ids = tuple(
             dict.fromkeys(

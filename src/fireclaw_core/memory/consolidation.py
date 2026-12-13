@@ -654,7 +654,7 @@ class FireClawConsolidationEngine:
                     relation_type="belongs_to",
                     relations=relations,
                 )
-                self._checkpoint(job, f"belongs_to:{event.event_id}")
+            self._checkpoint(job, "belongs_to")
 
             gist = self._ensure_derived_event(
                 event_id=job.gist_event_id,
@@ -687,7 +687,7 @@ class FireClawConsolidationEngine:
                     relation_type="summarizes",
                     relations=relations,
                 )
-                self._checkpoint(job, f"summarizes:{event.event_id}")
+            self._checkpoint(job, "summarizes")
 
             current = self._job_store.get(job.job_id)
             if current is not None and current.status == "completed":

@@ -9,6 +9,7 @@
 <launch>
   <arg name="model" default="burger"/>
   <arg name="rgb_camera" default="true"/>
+  <arg name="depth_camera" default="false"/>
   <arg name="gui" default="false"/>
   <arg name="headless" default="false"/>
   <arg name="paused" default="false"/>
@@ -30,7 +31,7 @@
   </include>
 
   <param name="robot_description"
-         command="$(find xacro)/xacro --inorder $(find fireclaw_turtlebot3_burger)/urdf/fireclaw_turtlebot3.urdf.xacro model:=$(arg model) rgb_camera:=$(arg rgb_camera)"/>
+         command="$(find xacro)/xacro --inorder $(find fireclaw_turtlebot3_burger)/urdf/fireclaw_turtlebot3.urdf.xacro model:=$(arg model) rgb_camera:=$(arg rgb_camera) depth_camera:=$(arg depth_camera)"/>
 
   <node pkg="gazebo_ros"
         type="spawn_model"

@@ -68,6 +68,7 @@ def entity_card(entity: dict[str, Any]) -> dict[str, Any]:
     card = {key: entity[key] for key in (
         "entity_id", "entity_kind", "canonical_name", "last_seen_at", "last_observed_pose",
         "latest_confidence", "freshness", "status", "detail_ref", "available_fields",
+        "can_authorize_action", "memory_scope", "standoff_pose",
     ) if key in entity}
     for key in ("source_mission_ids", "source_robot_ids", "evidence_event_ids"):
         values = entity.get(key, [])

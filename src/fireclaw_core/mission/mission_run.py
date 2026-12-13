@@ -331,6 +331,15 @@ class MissionRunManager:
             "plan_source": "sealed_plan_artifact",
         }
 
+    def active_run_ids(self) -> tuple[str, ...]:
+        """Return mission IDs of runs currently in an active lifecycle state."""
+        with self._lock:
+            return tuple(
+                run.mission_id
+                for run in self._runs.values()
+                if run.status in RUN_ACTIVE_STATUSES
+            )
+
     def get(self, mission_id: str) -> dict[str, Any]:
         with self._lock:
             run = self._runs.get(mission_id)

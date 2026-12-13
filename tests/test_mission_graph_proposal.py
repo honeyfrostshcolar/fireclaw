@@ -226,3 +226,189 @@ def test_proposal_validator_rejects_forward_dependency() -> None:
     errors = MissionGraphProposalValidator().validate(proposal)
 
     assert any("earlier declared nodes" in error for error in errors)
+
+
+def test_compiler_pins_dependent_visual_observation_without_robot_id_to_upstream_robot() -> None:
+    from fireclaw_core.mission.completion_contract import (
+        DEFAULT_TASK_TYPE_DEFINITIONS,
+        TaskTypeDefinition,
+        TaskTypeRegistry,
+    )
+
+    registry = RobotRegistry(
+        [
+            RobotRegistryEntry(
+                robot_id="robot-a",
+                base_url="http://robot-a.test",
+                capabilities=("navigate", "rgb_observation"),
+            ),
+            RobotRegistryEntry(
+                robot_id="robot-b",
+                base_url="http://robot-b.test",
+                capabilities=("navigate", "rgb_observation"),
+            ),
+        ]
+    )
+    snapshot = _snapshot(registry)
+    task_types = TaskTypeRegistry(
+        (
+            *DEFAULT_TASK_TYPE_DEFINITIONS,
+            TaskTypeDefinition(
+                task_type="visual_observation",
+                allowed_capabilities=("rgb_observation",),
+                success_skills=("capture_scene",),
+                default_timeout_seconds=180.0,
+                recovery_policy="abort",
+                reference_pose_parameter="observation_pose",
+            ),
+        )
+    )
+    nav = MissionGraphProposalNode(
+        node_id="nav_target",
+        task_type="navigation",
+        command="前往指定坐标",
+        target=MissionTarget(frame_id="map", pose={"x": 2.3, "y": -2.15}),
+        capability_required="navigate",
+        completion_goal="抵达目标点",
+    )
+    obs = MissionGraphProposalNode(
+        node_id="observe_target",
+        task_type="visual_observation",
+        command="用当前相机拍摄画面",
+        target=MissionTarget(
+            frame_id="map",
+            parameters={
+                "source": "current_camera",
+                "observation_pose": {"frame_id": "map", "x": 2.3, "y": -2.15},
+            },
+        ),
+        capability_required="rgb_observation",
+        completion_goal="获取目标图像",
+        depends_on=("nav_target",),
+    )
+
+    compiled = MissionGraphCompiler(registry, task_type_registry=task_types).compile(
+        MissionGraphProposal(intent="recon", command="去 (2.3, -2.15) 拍照", nodes=(nav, obs)),
+        state_snapshot=snapshot,
+        mission_id="mission-1",
+        plan_id="mission-1:plan:1",
+    )
+    nav_sub, obs_sub = compiled.plan.subtasks
+    assert obs_sub.robot_id == nav_sub.robot_id
+
+    misplaced_observation = replace(
+        obs,
+        target=MissionTarget(
+            frame_id="map",
+            parameters={
+                "source": "current_camera",
+                "observation_pose": {"frame_id": "map", "x": 2.6, "y": -1.75},
+            },
+        ),
+    )
+    with pytest.raises(MissionGraphCompilationError, match="preceding navigation 'nav_target'"):
+        MissionGraphCompiler(registry, task_type_registry=task_types).compile(
+            MissionGraphProposal(
+                intent="recon",
+                command="绕到箱子侧面拍照",
+                nodes=(nav, misplaced_observation),
+            ),
+            state_snapshot=snapshot,
+            mission_id="mission-1",
+            plan_id="mission-1:plan:mismatched",
+        )
+
+    # Negative control: explicit robot_id on visual_observation is still honored.
+    explicit_other = "robot-a" if nav_sub.robot_id == "robot-b" else "robot-b"
+    compiled_explicit = MissionGraphCompiler(registry, task_type_registry=task_types).compile(
+        MissionGraphProposal(
+            intent="recon",
+            command="去 (2.3, -2.15) 拍照",
+            nodes=(nav, replace(obs, robot_id=explicit_other)),
+        ),
+        state_snapshot=snapshot,
+        mission_id="mission-1",
+        plan_id="mission-1:plan:2",
+    )
+    assert compiled_explicit.plan.subtasks[1].robot_id == explicit_other
+
+
+def test_compiler_enriches_target_parameters_error_with_contract_schema() -> None:
+    from fireclaw_core.mission.completion_contract import (
+        DEFAULT_TASK_TYPE_DEFINITIONS,
+        TaskTypeDefinition,
+        TaskTypeRegistry,
+    )
+
+    registry = RobotRegistry(
+        [
+            RobotRegistryEntry(
+                robot_id="robot-a",
+                base_url="http://robot-a.test",
+                capabilities=("navigate", "rgb_observation"),
+            )
+        ]
+    )
+    snapshot = _snapshot(registry)
+    task_types = TaskTypeRegistry(
+        (
+            *DEFAULT_TASK_TYPE_DEFINITIONS,
+            TaskTypeDefinition(
+                task_type="visual_observation",
+                allowed_capabilities=("rgb_observation",),
+                success_skills=("capture_scene",),
+                default_timeout_seconds=180.0,
+                recovery_policy="abort",
+                reference_pose_parameter="observation_pose",
+                parameters_schema={
+                    "type": "object",
+                    "properties": {
+                        "source": {"type": "string", "const": "current_camera"},
+                        "observation_pose": {
+                            "type": "object",
+                            "properties": {
+                                "frame_id": {"type": "string", "const": "map"},
+                                "x": {"type": "number"},
+                                "y": {"type": "number"},
+                            },
+                            "required": ["frame_id", "x", "y"],
+                            "additionalProperties": False,
+                        },
+                    },
+                    "required": ["source", "observation_pose"],
+                    "additionalProperties": False,
+                },
+            ),
+        )
+    )
+    nav = MissionGraphProposalNode(
+        node_id="nav_nw",
+        task_type="navigation",
+        command="前往入口外",
+        target=MissionTarget(frame_id="map", pose={"x": -3.05, "y": 2.32}),
+        capability_required="navigate",
+        completion_goal="抵达入口外",
+    )
+    bad_obs = MissionGraphProposalNode(
+        node_id="observe_nw_smoke",
+        task_type="visual_observation",
+        command="拍照观察",
+        target=MissionTarget(frame_id="map", area_id="room_nw_electrical", pose={"x": -3.05, "y": 2.32}),
+        capability_required="rgb_observation",
+        completion_goal="获取图像",
+        depends_on=("nav_nw",),
+    )
+
+    with pytest.raises(MissionGraphCompilationError) as caught:
+        MissionGraphCompiler(registry, task_type_registry=task_types).compile(
+            MissionGraphProposal(intent="recon", command="看冒烟处", nodes=(nav, bad_obs)),
+            state_snapshot=snapshot,
+            mission_id="mission-1",
+            plan_id="mission-1:plan:3",
+        )
+    err_text = str(caught.value)
+    assert "target.parameters.source is required" in err_text
+    assert "current_camera" in err_text
+    assert "observation_pose" in err_text
+    assert "omit target.area_id/pose" in err_text
+

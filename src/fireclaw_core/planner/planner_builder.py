@@ -19,6 +19,7 @@ from fireclaw_core.policy.deployment import DeploymentProfile
 def build_planner(
     *,
     planner_type: str = "deterministic",
+    provider_name: str | None = None,
     provider_base_url: str | None = None,
     provider_api_key: str | None = None,
     provider_timeout_seconds: float = 60.0,
@@ -43,6 +44,7 @@ def build_planner(
             api_key=provider_api_key,
             timeout=provider_timeout_seconds,
             thinking=provider_thinking,
+            provider_name=provider_name,
             # FireClaw decisions select one operation; do not rely on prose
             # alone while the provider defaults to parallel Tool calls.
             parallel_tool_calls=False,
@@ -88,6 +90,7 @@ def build_planner(
 
 def build_provider_runtime(
     *,
+    provider_name: str | None = None,
     provider_base_url: str | None = None,
     provider_api_key: str | None = None,
     provider_timeout_seconds: float = 60.0,
@@ -106,6 +109,7 @@ def build_provider_runtime(
         api_key=provider_api_key,
         timeout=provider_timeout_seconds,
         thinking=provider_thinking,
+        provider_name=provider_name,
         parallel_tool_calls=False,
     )
     catalog = (

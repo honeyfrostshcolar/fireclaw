@@ -203,3 +203,73 @@ def test_sensor_lifecycle_failure_still_shuts_down_ros(operation):
     with pytest.raises(OSError, match='sensor lifecycle failure'):
         getattr(robot, operation + '_runtime')()
     assert events == ['runtime_stop']
+
+
+def test_navigation_projection_and_execution_recheck_live_bound_topics(stream_fixture, monkeypatch, tmp_path):
+    from pathlib import Path
+    from fireclaw_core.agent.agent import FireClawAgent
+    from fireclaw_core.agent.robot_profile import load_robot_capability_profile
+    from fireclaw_core.memory.memory import JsonlMemoryStore
+    from fireclaw_core.plugin.extension_loader import discover_fireclaw_extensions
+    from fireclaw_core.sensors.backends import create_profile_sensor_discovery_backend
+    from fireclaw_core.sensors.tool_matching import HardwareMatcher
+
+    fake, clock, subscribers, _ = stream_fixture
+    root = Path(__file__).resolve().parents[1]
+    profile = load_robot_capability_profile(root / "examples/robot_profiles/gazebo_turtlebot3.toml")
+    paths = [root / "extensions/navigation-move-base"]
+    manifests = [item.manifest for item in discover_fireclaw_extensions(paths).candidates]
+    matcher = HardwareMatcher.bind(manifests, mode="real", profile=profile, configs={})
+    backend = create_profile_sensor_discovery_backend(profile, matcher=matcher)
+    stream = backend.delegate
+    stream._rospy = fake._rospy
+    topics = {"/scan": "sensor_msgs/LaserScan", "/odom": "nav_msgs/Odometry",
+              "/move_base/status": "actionlib_msgs/GoalStatusArray", "/cmd_vel": "geometry_msgs/Twist",
+              "/map": "nav_msgs/OccupancyGrid"}
+    monkeypatch.setattr(stream, "_query_topics", lambda: topics)
+    monkeypatch.setattr(stream, "_query_interfaces", lambda current: {
+        "publishers": {key: ["/driver"] for key in current}, "subscribers": ["/cmd_vel"], "types": current,
+    })
+    stream._refresh_graph()
+    deliver(subscribers)
+    adapter = Ros1RobotAdapter(config=Ros1AdapterConfig(robot_id=profile.robot_id),
+                               sensor_discovery=backend, hardware_matcher=matcher)
+    monkeypatch.setattr(adapter, "_lookup_pose", lambda **kwargs: {
+        "x": 0, "y": 0, "yaw": 0, "frame_id": "map",
+    })
+    agent = FireClawAgent(robot=adapter, robot_profile=profile, dry_run=False,
+                          extension_paths=paths, plugin_services={"adapter": "ros1"},
+                          memory=JsonlMemoryStore(tmp_path / "audit.jsonl"))
+    name = "navigate_to_point"
+
+    def context(phase):
+        return agent._capability_policy_context(
+            phase=phase, structured_task=None, robot_state=adapter.get_robot_state(),
+        )
+
+    initial = context("planning")
+    assert name in initial.hardware_tools
+    assert agent.capability_policy.project([name], context=initial).after == (name,)
+    # Only odometry stops. Laser evidence is still healthy and cannot mask the lost stream.
+    clock["wall"] += 2.1
+    clock["ros"] += 2.1
+    for subscriber in subscribers:
+        if subscriber.topic != "/odom":
+            subscriber.callback(message(stamp=102.1))
+    latest = context("execution")
+    assert "lidar" in latest.runtime_state.available_sensors
+    assert not agent.capability_policy.project([name], context=context("planning")).after
+    decision = agent.capability_policy.evaluate(name, {"x": 1.0, "y": 2.0}, context=latest)
+    stage = next(stage for stage in decision.stages if stage.stage == "runtime_state")
+    assert stage.reason_code == "hardware_requirements_unmet"
+    assert stage.evidence["hardware_match"]["missing_signals"] == ["odometry"]
+    assert decision.status == "block"
+    deliver(subscribers, stamp=102.1)
+    assert agent.capability_policy.project([name], context=context("planning")).after == (name,)
+    # A failed state probe must not fall back to a static sensor list.
+    adapter.sensor_discovery = None
+    adapter.available_sensors = ["lidar"]
+    assert not agent.capability_policy.project([name], context=context("planning")).after
+    adapter.hardware_matcher = None
+    assert not agent.capability_policy.project([name], context=context("planning")).after
+    assert not adapter.commands

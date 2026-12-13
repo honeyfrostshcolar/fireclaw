@@ -406,6 +406,46 @@ def test_scene_validation_rejects_unbounded_or_unlocalized_output(tmp_path, muta
         module.parse_scene(json.dumps(scene))
 
 
+def test_parse_scene_normalizes_permille_integer_bboxes_and_rejects_mixed_or_pixel_scales(tmp_path):
+    service, *_ = _service(tmp_path)
+    module = sys.modules[type(service).__module__]
+    permille_scene = {
+        "summary": "图像中可见深蓝色圆柱与灰色地面。",
+        "entities": [
+            {
+                "name": "深蓝色圆柱体",
+                "entity_kind": "obstacle",
+                "confidence": 0.9,
+                "description": "位于画面中央的障碍物。",
+                "bbox": [290, 0, 595, 795],
+            },
+            {
+                "name": "地面",
+                "entity_kind": "room_or_zone",
+                "confidence": 0.8,
+                "description": "底部区域。",
+                "bbox": [0, 560, 1000, 1000],
+            },
+        ],
+    }
+    parsed = module.parse_scene(json.dumps(permille_scene, ensure_ascii=False))
+    assert parsed["entities"][0]["attributes"]["image_bbox_normalized"] == [0.29, 0.0, 0.595, 0.795]
+    assert parsed["entities"][1]["attributes"]["image_bbox_normalized"] == [0.0, 0.56, 1.0, 1.0]
+
+    for invalid_entities in (
+        [{"name": "float_gt_one", "entity_kind": "obstacle", "confidence": 0.8, "description": "d", "bbox": [1.5, 0.1, 2.0, 0.8]}],
+        [{"name": "pixel_gt_1000", "entity_kind": "obstacle", "confidence": 0.8, "description": "d", "bbox": [0, 100, 1280, 720]}],
+        [{"name": "neg_permille", "entity_kind": "obstacle", "confidence": 0.8, "description": "d", "bbox": [-10, 0, 500, 500]}],
+        [{"name": "inverted_permille", "entity_kind": "obstacle", "confidence": 0.8, "description": "d", "bbox": [600, 100, 300, 500]}],
+        [
+            {"name": "unit_box", "entity_kind": "obstacle", "confidence": 0.8, "description": "d", "bbox": [0.25, 0.1, 0.75, 0.9]},
+            {"name": "permille_box", "entity_kind": "obstacle", "confidence": 0.8, "description": "d", "bbox": [100, 100, 500, 500]},
+        ],
+    ):
+        with pytest.raises(ValueError, match="invalid_image_bbox"):
+            module.parse_scene(json.dumps({"summary": "ok", "entities": invalid_entities}))
+
+
 def test_archive_budget_does_not_delete_or_overwrite_existing_evidence(tmp_path):
     service, clock, calls, *_ = _service(tmp_path, max_archive_images=1)
     _event(service)
@@ -744,6 +784,52 @@ def test_burger_xacro_compiles_offline_camera_toggle_no_depth(tmp_path, enabled)
         assert cameras[0].find("plugin").attrib["filename"] == "libgazebo_ros_camera.so"
         assert cameras[0].findtext("plugin/imageTopicName") == "image_raw"
         assert cameras[0].findtext("camera/image/width") == "640"
+
+
+def test_burger_xacro_and_launch_expose_opt_in_depth_camera_toggle():
+    wrapper = ROOT / "robots/turtlebot3_burger/ros_ws/src/fireclaw_turtlebot3_burger/urdf/fireclaw_turtlebot3.urdf.xacro"
+    xacro_root = ET.parse(wrapper).getroot()
+    ns = {"xacro": "http://ros.org/wiki/xacro"}
+    depth_args = [
+        el for el in xacro_root.findall("xacro:arg", ns)
+        if el.attrib.get("name") == "depth_camera"
+    ]
+    assert len(depth_args) == 1 and depth_args[0].attrib.get("default") == "false"
+    depth_sensors = xacro_root.findall(".//sensor[@type='depth']")
+    assert len(depth_sensors) == 1
+    assert depth_sensors[0].find("plugin").attrib["filename"] == "libgazebo_ros_openni_kinect.so"
+    assert depth_sensors[0].findtext("plugin/depthImageTopicName") == "depth/image_raw"
+    assert depth_sensors[0].findtext("plugin/depthImageCameraInfoTopicName") == "depth/camera_info"
+
+    base_launch = ROOT / "robots/turtlebot3_burger/ros_ws/src/fireclaw_turtlebot3_burger/launch/robot_base.launch"
+    launch_root = ET.parse(base_launch).getroot()
+    assert any(
+        arg.attrib.get("name") == "depth_camera" and arg.attrib.get("default") == "false"
+        for arg in launch_root.findall("arg")
+    )
+    desc = launch_root.find("param[@name='robot_description']")
+    assert desc is not None and "depth_camera:=$(arg depth_camera)" in desc.attrib["command"]
+
+
+@pytest.mark.skipif(not Path("/opt/ros/noetic/bin/xacro").exists(), reason="optional local ROS xacro compiler")
+def test_burger_xacro_compiles_offline_depth_camera_enabled(tmp_path):
+    ros_cache = tmp_path / "ros-cache"
+    ros_cache.mkdir()
+    wrapper = ROOT / "robots/turtlebot3_burger/ros_ws/src/fireclaw_turtlebot3_burger/urdf/fireclaw_turtlebot3.urdf.xacro"
+    result = subprocess.run([
+        "bash", "-c",
+        "source /opt/ros/noetic/setup.bash; "
+        'export ROS_PACKAGE_PATH="$1/robots/turtlebot3_burger/ros_ws/src:${ROS_PACKAGE_PATH:-}"; '
+        '/opt/ros/noetic/bin/xacro "$2" model:=burger rgb_camera:=true depth_camera:=true',
+        "xacro-test", str(ROOT), str(wrapper),
+    ], env={**os.environ, "ROS_HOME": str(ros_cache)}, capture_output=True, text=True, timeout=20)
+    assert result.returncode == 0, result.stderr
+    root = ET.fromstring(result.stdout)
+    depths = root.findall("./gazebo/sensor[@type='depth']")
+    assert len(depths) == 1
+    assert not root.findall("./gazebo/sensor[@type='camera']")
+    assert depths[0].find("plugin").attrib["filename"] == "libgazebo_ros_openni_kinect.so"
+    assert depths[0].findtext("plugin/depthImageTopicName") == "depth/image_raw"
 
 
 def test_both_launches_use_one_owned_camera_description_without_upstream_overwrite():

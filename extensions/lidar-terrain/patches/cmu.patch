@@ -1,0 +1,86 @@
+--- a/src/terrain_analysis/src/terrainAnalysis.cpp
++++ b/src/terrain_analysis/src/terrainAnalysis.cpp
+@@ -7,2 +7,3 @@
+ #include <message_filters/subscriber.h>
++#include <message_filters/time_synchronizer.h>
+ #include <message_filters/synchronizer.h>
+@@ -222,13 +223,12 @@
+ 
+-  ros::Subscriber subOdometry = nh.subscribe<nav_msgs::Odometry>
+-                                ("/state_estimation", 5, odometryHandler);
+-
+-  ros::Subscriber subLaserCloud = nh.subscribe<sensor_msgs::PointCloud2>
+-                                  ("/registered_scan", 5, laserCloudHandler);
+-
+-  ros::Subscriber subJoystick = nh.subscribe<sensor_msgs::Joy> ("/joy", 5, joystickHandler);
+-
+-  ros::Subscriber subClearing = nh.subscribe<std_msgs::Float32> ("/map_clearing", 5, clearingHandler);
+-
+-  ros::Publisher pubLaserCloud = nh.advertise<sensor_msgs::PointCloud2> ("/terrain_map", 2);
++  ros::Time scanStamp;
++  message_filters::Subscriber<nav_msgs::Odometry> pose(nh, "odometry", 4);
++  message_filters::Subscriber<sensor_msgs::PointCloud2> cloud(nh, "registered", 4);
++  message_filters::TimeSynchronizer<nav_msgs::Odometry, sensor_msgs::PointCloud2> sync(pose, cloud, 8);
++  sync.registerCallback(boost::bind<void>([&](const nav_msgs::OdometryConstPtr& odom, const sensor_msgs::PointCloud2ConstPtr& scan) {
++    scanStamp = scan->header.stamp;
++    odometryHandler(odom);
++    laserCloudHandler(scan);
++  }, boost::placeholders::_1, boost::placeholders::_2));
++  ros::Publisher pubLaserCloud = nh.advertise<sensor_msgs::PointCloud2> ("terrain", 2);
+ 
+@@ -574,4 +574,4 @@
+       pcl::toROSMsg(*terrainCloudElev, terrainCloud2);
+-      terrainCloud2.header.stamp = ros::Time().fromSec(laserCloudTime);
+-      terrainCloud2.header.frame_id = "map";
++      terrainCloud2.header.stamp = scanStamp;
++      terrainCloud2.header.frame_id = "fireclaw_lidar_origin";
+       pubLaserCloud.publish(terrainCloud2);
+--- a/src/local_planner/src/localPlanner.cpp
++++ b/src/local_planner/src/localPlanner.cpp
+@@ -33,3 +33,4 @@
+ 
+-#define PLOTPATHSET 1
++#define PLOTPATHSET 0
++#include "preview.hpp"
+ 
+@@ -538,24 +539,3 @@
+ 
+-  ros::Subscriber subOdometry = nh.subscribe<nav_msgs::Odometry>
+-                                ("/state_estimation", 5, odometryHandler);
+-
+-  ros::Subscriber subLaserCloud = nh.subscribe<sensor_msgs::PointCloud2>
+-                                  ("/registered_scan", 5, laserCloudHandler);
+-
+-  ros::Subscriber subTerrainCloud = nh.subscribe<sensor_msgs::PointCloud2>
+-                                    ("/terrain_map", 5, terrainCloudHandler);
+-
+-  ros::Subscriber subJoystick = nh.subscribe<sensor_msgs::Joy> ("/joy", 5, joystickHandler);
+-
+-  ros::Subscriber subGoal = nh.subscribe<geometry_msgs::PointStamped> ("/way_point", 5, goalHandler);
+-
+-  ros::Subscriber subSpeed = nh.subscribe<std_msgs::Float32> ("/speed", 5, speedHandler);
+-
+-  ros::Subscriber subBoundary = nh.subscribe<geometry_msgs::PolygonStamped> ("/navigation_boundary", 5, boundaryHandler);
+-
+-  ros::Subscriber subAddedObstacles = nh.subscribe<sensor_msgs::PointCloud2> ("/added_obstacles", 5, addedObstaclesHandler);
+-
+-  ros::Subscriber subCheckObstacle = nh.subscribe<std_msgs::Bool> ("/check_obstacle", 5, checkObstacleHandler);
+-
+-  ros::Publisher pubPath = nh.advertise<nav_msgs::Path> ("/path", 5);
++  PreviewBridge preview(nh, odometryHandler, terrainCloudHandler);
+   nav_msgs::Path path;
+@@ -609,3 +589,3 @@
+ 
+-    if (newLaserCloud || newTerrainCloud) {
++    if (newTerrainCloud && preview.begin(vehicleX, vehicleY, vehicleYaw, goalX, goalY)) {
+       if (newLaserCloud) {
+@@ -853,3 +833,3 @@
+           path.header.frame_id = "vehicle";
+-          pubPath.publish(path);
++          preview.publish(path, *terrainCloud, vehicleX, vehicleY, vehicleYaw);
+ 
+@@ -925,3 +905,3 @@
+         path.header.frame_id = "vehicle";
+-        pubPath.publish(path);
++        preview.publish(path, *terrainCloud, vehicleX, vehicleY, vehicleYaw);
+ 

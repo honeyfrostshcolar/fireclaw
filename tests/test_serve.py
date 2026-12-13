@@ -185,3 +185,22 @@ def test_start_server_wires_default_mission_planning_audit_sink(tmp_path: Path):
         assert sink.path == data_dir / "mission-planning-audit.jsonl"
     finally:
         gw.stop()
+
+
+def test_start_server_forwards_provider_name_to_llm_planner(tmp_path: Path):
+    data_dir = tmp_path / "data"
+    gw = start_server(
+        data_dir=data_dir,
+        port=0,
+        planner_type="llm",
+        provider_base_url="http://127.0.0.1:18080/mission",
+        provider_api_key="test-key",
+        provider_name="openrouter",
+        provider_thinking=False,
+        model="nvidia/nemotron-3.5-super-vl:free",
+    )
+    try:
+        assert gw.mission_agent.planner._provider_runtime._provider._openrouter_reasoning is True
+        assert gw.mission_agent.mission_deliberation_runtime.limits.max_iterations >= 8
+    finally:
+        gw.stop()

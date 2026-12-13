@@ -7,10 +7,11 @@
 
 from __future__ import annotations
 
+import os
+import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-import sys
 from typing import Any
 
 _HISTORY_LENGTH = 500
@@ -49,6 +50,13 @@ class ConsoleInput:
         if self._readline is not None and text.strip():
             self._readline.add_history(text)
 
+    def history(self) -> Iterator[str]:
+        if self._readline is not None:
+            for index in range(1, self._readline.get_current_history_length() + 1):
+                item = self._readline.get_history_item(index)
+                if item:
+                    yield item
+
     def prompt(self, text: str) -> str:
         if self._prompt_session is not None:
             from prompt_toolkit.formatted_text import ANSI
@@ -66,7 +74,7 @@ class ConsoleInput:
         Other consoles keep their readline input. Pipes/tests keep plain input;
         only a live Mission terminal needs an asynchronous redraw-capable editor.
         """
-        if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        if not (sys.stdin.isatty() and sys.stdout.isatty()) or os.environ.get("TERM", "").lower() == "dumb":
             yield
             return
 
@@ -75,11 +83,8 @@ class ConsoleInput:
         from prompt_toolkit.patch_stdout import patch_stdout
 
         history = InMemoryHistory()
-        if self._readline is not None:
-            for index in range(1, self._readline.get_current_history_length() + 1):
-                item = self._readline.get_history_item(index)
-                if item:
-                    history.append_string(item)
+        for item in self.history():
+            history.append_string(item)
         session = PromptSession(history=history)
         self._prompt_session = session
         try:

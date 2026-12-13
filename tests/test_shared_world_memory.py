@@ -515,3 +515,288 @@ def test_robot_startup_warns_without_scope_but_scoped_startup_does_not(tmp_path,
         scoped = FireClawGateway(replace(config, world_scope=SCOPE))
     assert scoped.embodied_memory.world_scope == SCOPE
     assert "shared-world memory is unavailable" not in caplog.text
+
+
+def test_locate_and_standoff_match_bilingual_attribute_descriptions_and_abstain_when_stale(tmp_path):
+    store, service, pipeline, facade = _stack(tmp_path, scope=SCOPE)
+    producer = EmbodiedMemoryProducer(store, producer_type="perception", producer_id="camera")
+    img_ev = producer.record_event(
+        mission_id="task-A",
+        event_id="img-rgb-1",
+        event_type="observation",
+        evidence_kind="sensor_evidence",
+        sensor_id="rgb_camera",
+        confidence=1.0,
+        runtime_mode="simulation",
+        source_type="rgb_image",
+        robot_id="gazebo_turtlebot3",
+        observed_at=T0,
+        payload={"sha256": "abc123"},
+    )
+    ev1 = producer.record_event(
+        mission_id="task-A",
+        event_id="obs-rgb-1",
+        event_type="observation",
+        evidence_kind="cognitive_artifact",
+        method_id="fireclaw.rgb-vlm:v1",
+        derived_from=(img_ev.event_id,),
+        runtime_mode="simulation",
+        source_type="rgb_vlm_scene",
+        robot_id="gazebo_turtlebot3",
+        observed_at=T0,
+        payload={
+            "observation_kind": "rgb_vlm_scene",
+            "authority": "advisory",
+            "position_status": "grounded",
+            "camera_pose": {"frame_id": "map", "x": -1.65, "y": -0.72, "z": 0.14},
+            "entities": [
+                {
+                    "name": "fire_extinguisher_red",
+                    "entity_kind": "equipment",
+                    "confidence": 0.72,
+                    "pose": {"frame_id": "map", "x": -0.75, "y": -0.72, "z": 0.22, "uncertainty_radius_m": 0.15},
+                    "attributes": {
+                        "description": "红色灭火器 / red fire extinguisher cylinder",
+                        "position_status": "grounded",
+                    },
+                }
+            ],
+        },
+    )
+    pipeline.process_observation(ev1)
+    ents = service.list_entities(mission_id="task-A")
+    assert len(ents) == 1
+    assert ents[0].properties == {}
+
+    new_ctx = MemoryAccessContext(
+        mission_id="task-B",
+        runtime_mode="simulation",
+        requester_id="mission-agent",
+        scopes=frozenset({"state.read"}),
+    )
+    located = facade.locate_entity(new_ctx, name="红色灭火器")
+    assert located["count"] == 1
+    assert located["abstained"] is False
+    assert isinstance(located["locations"][0].get("standoff_pose"), dict)
+
+    targets = facade.list_grounded_standoff_targets(new_ctx)
+    assert len(targets) == 1
+    assert "红色灭火器" in targets[0]["aliases"]
+
+    service.mark_entity_stale(
+        mission_id="task-A",
+        entity_id=ents[0].entity_id,
+        reason="clear_view_revisit_miss_x2",
+        observed_at=T1,
+    )
+    stale_located = facade.locate_entity(new_ctx, name="红色灭火器")
+    assert stale_located["count"] == 0
+    assert stale_located["abstained"] is True
+    assert facade.list_grounded_standoff_targets(new_ctx) == []
+
+
+def test_locate_and_standoff_prefer_crisp_observation_over_newer_coarse_smear(tmp_path):
+    store, service, pipeline, facade = _stack(tmp_path, scope=SCOPE)
+    producer = EmbodiedMemoryProducer(store, producer_type="perception", producer_id="camera")
+    img_ev = producer.record_event(
+        mission_id="task-A",
+        event_id="img-rgb-sort",
+        event_type="observation",
+        evidence_kind="sensor_evidence",
+        sensor_id="rgb_camera",
+        confidence=1.0,
+        runtime_mode="simulation",
+        source_type="rgb_image",
+        robot_id="gazebo_turtlebot3",
+        observed_at=T0,
+        payload={"sha256": "abc123"},
+    )
+
+    # 1) Earlier crisp detection (uncertainty_radius_m=0.15)
+    ev_crisp = producer.record_event(
+        mission_id="task-A",
+        event_id="obs-crisp-1",
+        event_type="observation",
+        evidence_kind="cognitive_artifact",
+        method_id="fireclaw.rgb-vlm:v1",
+        derived_from=(img_ev.event_id,),
+        runtime_mode="simulation",
+        source_type="rgb_vlm_scene",
+        robot_id="gazebo_turtlebot3",
+        observed_at=T0,
+        payload={
+            "observation_kind": "rgb_vlm_scene",
+            "authority": "advisory",
+            "position_status": "grounded",
+            "camera_pose": {"frame_id": "map", "x": -1.65, "y": -0.72, "z": 0.14},
+            "entities": [
+                {
+                    "name": "fire_extinguisher_red_crisp",
+                    "entity_kind": "equipment",
+                    "confidence": 0.85,
+                    "pose": {"frame_id": "map", "x": -0.75, "y": -0.72, "z": 0.22, "uncertainty_radius_m": 0.15},
+                    "attributes": {
+                        "description": "红色灭火器 / crisp",
+                        "position_status": "grounded",
+                    },
+                }
+            ],
+        },
+    )
+    pipeline.process_observation(ev_crisp)
+
+    # 2) Later coarse motion-smear detection (uncertainty_radius_m=0.35 > 0.25)
+    ev_coarse = producer.record_event(
+        mission_id="task-A",
+        event_id="obs-coarse-2",
+        event_type="observation",
+        evidence_kind="cognitive_artifact",
+        method_id="fireclaw.rgb-vlm:v1",
+        derived_from=(img_ev.event_id,),
+        runtime_mode="simulation",
+        source_type="rgb_vlm_scene",
+        robot_id="gazebo_turtlebot3",
+        observed_at=T1,
+        payload={
+            "observation_kind": "rgb_vlm_scene",
+            "authority": "advisory",
+            "position_status": "grounded",
+            "camera_pose": {"frame_id": "map", "x": -1.20, "y": -0.72, "z": 0.14},
+            "entities": [
+                {
+                    "name": "fire_extinguisher_red_ghost",
+                    "entity_kind": "equipment",
+                    "confidence": 0.72,
+                    "pose": {"frame_id": "map", "x": -0.09, "y": -0.58, "z": 0.22, "uncertainty_radius_m": 0.35},
+                    "attributes": {
+                        "description": "红色灭火器 / ghost smear",
+                        "position_status": "grounded",
+                    },
+                }
+            ],
+        },
+    )
+    pipeline.process_observation(ev_coarse)
+
+    ctx_b = MemoryAccessContext(
+        mission_id="task-B",
+        runtime_mode="simulation",
+        requester_id="mission-agent",
+        scopes=frozenset({"state.read"}),
+    )
+    located = facade.locate_entity(ctx_b, name="红色灭火器")
+    assert located["count"] == 2
+    assert located["locations"][0]["canonical_name"] == "fire_extinguisher_red_crisp"
+    targets = facade.list_grounded_standoff_targets(ctx_b)
+    assert [item["canonical_name"] for item in targets] == [
+        "fire_extinguisher_red_crisp",
+        "fire_extinguisher_red_ghost",
+    ]
+
+    # 3) A still-newer crisp detection beats the earlier crisp one.
+    t2 = "2026-12-09T02:00:00+00:00"
+    ev_crisp_new = producer.record_event(
+        mission_id="task-A",
+        event_id="obs-crisp-3",
+        event_type="observation",
+        evidence_kind="cognitive_artifact",
+        method_id="fireclaw.rgb-vlm:v1",
+        derived_from=(img_ev.event_id,),
+        runtime_mode="simulation",
+        source_type="rgb_vlm_scene",
+        robot_id="gazebo_turtlebot3",
+        observed_at=t2,
+        payload={
+            "observation_kind": "rgb_vlm_scene",
+            "authority": "advisory",
+            "position_status": "grounded",
+            "camera_pose": {"frame_id": "map", "x": -1.55, "y": -0.72, "z": 0.14},
+            "entities": [
+                {
+                    "name": "fire_extinguisher_red_relocated",
+                    "entity_kind": "equipment",
+                    "confidence": 0.88,
+                    "pose": {"frame_id": "map", "x": -0.80, "y": -0.60, "z": 0.22, "uncertainty_radius_m": 0.18},
+                    "attributes": {
+                        "description": "红色灭火器 / relocated crisp",
+                        "position_status": "grounded",
+                    },
+                }
+            ],
+        },
+    )
+    pipeline.process_observation(ev_crisp_new)
+
+    located_after = facade.locate_entity(ctx_b, name="红色灭火器")
+    assert located_after["locations"][0]["canonical_name"] == "fire_extinguisher_red_relocated"
+    targets_after = facade.list_grounded_standoff_targets(ctx_b)
+    assert targets_after[0]["canonical_name"] == "fire_extinguisher_red_relocated"
+    assert targets_after[-1]["canonical_name"] == "fire_extinguisher_red_ghost"
+
+
+def test_locate_entity_caps_default_limit_and_expands_explicit_limit(tmp_path):
+    store, service, pipeline, facade = _stack(tmp_path, scope=SCOPE)
+    producer = EmbodiedMemoryProducer(store, producer_type="perception", producer_id="camera")
+    img_ev = producer.record_event(
+        mission_id="task-A",
+        event_id="img-rgb-limit",
+        event_type="observation",
+        evidence_kind="sensor_evidence",
+        sensor_id="rgb_camera",
+        confidence=1.0,
+        runtime_mode="simulation",
+        source_type="rgb_image",
+        robot_id="gazebo_turtlebot3",
+        observed_at=T0,
+        payload={"sha256": "abc123"},
+    )
+    for idx in range(6):
+        ev = producer.record_event(
+            mission_id="task-A",
+            event_id=f"obs-limit-{idx}",
+            event_type="observation",
+            evidence_kind="cognitive_artifact",
+            method_id="fireclaw.rgb-vlm:v1",
+            derived_from=(img_ev.event_id,),
+            runtime_mode="simulation",
+            source_type="rgb_vlm_scene",
+            robot_id="gazebo_turtlebot3",
+            observed_at=f"2026-12-09T01:00:0{idx}+00:00",
+            payload={
+                "observation_kind": "rgb_vlm_scene",
+                "authority": "advisory",
+                "position_status": "grounded",
+                "camera_pose": {"frame_id": "map", "x": -1.65, "y": -0.72, "z": 0.14},
+                "entities": [
+                    {
+                        "name": f"fire_extinguisher_red_{idx}",
+                        "entity_kind": "equipment",
+                        "confidence": 0.85,
+                        "pose": {
+                            "frame_id": "map",
+                            "x": -0.75,
+                            "y": -0.72 + idx * 0.5,
+                            "z": 0.22,
+                            "uncertainty_radius_m": 0.15,
+                        },
+                        "attributes": {
+                            "description": f"红色灭火器 / instance {idx}",
+                            "position_status": "grounded",
+                        },
+                    }
+                ],
+            },
+        )
+        pipeline.process_observation(ev)
+
+    ctx_b = MemoryAccessContext(
+        mission_id="task-B",
+        runtime_mode="simulation",
+        requester_id="mission-agent",
+        scopes=frozenset({"state.read"}),
+    )
+    default_res = facade.locate_entity(ctx_b, name="红色灭火器")
+    assert default_res["count"] == 4
+    expanded_res = facade.locate_entity(ctx_b, name="红色灭火器", limit=10)
+    assert expanded_res["count"] == 6
+

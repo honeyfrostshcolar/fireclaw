@@ -88,6 +88,8 @@ class ConsolidationJobStore:
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
         self._lock = threading.RLock()
+        self._cached_jobs: dict[str, ConsolidationJob] | None = None
+        self._cache_sig: tuple[int, int] | None = None
 
     def ensure_job(
         self,
@@ -195,7 +197,13 @@ class ConsolidationJobStore:
 
     def _jobs_by_id(self) -> dict[str, ConsolidationJob]:
         if not self.path.exists():
+            self._cached_jobs = {}
+            self._cache_sig = None
             return {}
+        stat = self.path.stat()
+        sig = (stat.st_size, stat.st_mtime_ns)
+        if self._cached_jobs is not None and self._cache_sig == sig:
+            return dict(self._cached_jobs)
         jobs: dict[str, ConsolidationJob] = {}
         with self.path.open("r", encoding="utf-8") as handle:
             for line in handle:
@@ -210,7 +218,9 @@ class ConsolidationJobStore:
                 except (TypeError, ValueError):
                     continue
                 jobs[job.job_id] = job
-        return jobs
+        self._cached_jobs = jobs
+        self._cache_sig = sig
+        return dict(jobs)
 
     def _append(self, job: ConsolidationJob) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -219,6 +229,10 @@ class ConsolidationJobStore:
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
+        if self._cached_jobs is not None:
+            self._cached_jobs[job.job_id] = job
+            stat = self.path.stat()
+            self._cache_sig = (stat.st_size, stat.st_mtime_ns)
 
 
 def _utc_now() -> str:

@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 from fireclaw_plugin_sdk import (GatewayServiceSpec, ObservationHost, PluginApi, ToolSpec,
-    PhysicalToolSpec, TaskTypeSpec, TASK_TYPE_SERVICE_PREFIX)
-from .frames import Ros1RgbSource
+    PhysicalToolSpec, TaskInputBindingSpec, TaskTypeSpec, TASK_TYPE_SERVICE_PREFIX)
+from .frames import Ros1RgbSource, Ros1RgbdSource
 from .runtime import ObservationPolicy, VisualObservationService
 
 SERVICE = "fireclaw.perception.rgb-vlm.runtime"
@@ -43,9 +43,20 @@ def register(api: PluginApi) -> None:
     if service is None:
         if api.services.get("adapter") != "ros1":
             return
-        service = VisualObservationService(host, Ros1RgbSource(
-            policy.topic, policy.sample_interval_seconds, policy.max_image_bytes,
-        ), policy)
+        if policy.depth_grounding_enabled and host.depth_grounding_enabled and api.mode == "simulation":
+            source = Ros1RgbdSource(
+                policy.topic,
+                policy.depth_topic,
+                policy.camera_info_topic,
+                policy.map_frame,
+                policy.sample_interval_seconds,
+                policy.max_image_bytes,
+            )
+        else:
+            source = Ros1RgbSource(
+                policy.topic, policy.sample_interval_seconds, policy.max_image_bytes,
+            )
+        service = VisualObservationService(host, source, policy)
     api.register_service(SERVICE, service)
     api.register_service(LIFECYCLE, GatewayServiceSpec(
         start=service.start, stop=service.stop, on_robot_event=service.on_robot_event,
@@ -75,6 +86,14 @@ def register(api: PluginApi) -> None:
         # remain the deployment boundary; this tool is absent in real mode.
         dry_run_only=False,allow_real_robot=True,idempotent=False,timeout_seconds=130,
         required_sensors=("rgb_camera",),
+        task_input_bindings=(
+            TaskInputBindingSpec(
+                "source",
+                (("parameters", "source"), ("source",)),
+                required=True,
+                coercion="string",
+            ),
+        ),
         resource_locks=("rgb_camera",), success_evidence=("visual_observation_completed",),task_type="visual_observation",
         metadata={"kind":"primitive","primitive_capability":"rgb_observation","image_only":True,
                   "authority":"advisory","robot_motion":False,"deployment_modes":["simulation"]}))
@@ -95,3 +114,38 @@ def register(api: PluginApi) -> None:
         input_schema={"type": "object", "properties": {}, "additionalProperties": False},
         handler=lambda _args: service.status(), **common,
     ))
+    def inspect_kf(arguments):
+        if not isinstance(arguments, dict):
+            raise ValueError("inspect_entity_keyframe arguments must be an object")
+        return service.inspect_keyframes(
+            scope,
+            entity_id=str(arguments.get("entity_id") or ""),
+            question=str(arguments.get("question") or ""),
+            relative_paths=arguments.get("relative_paths"),
+            trigger=arguments.get("trigger"),
+            limit=arguments.get("limit"),
+        )
+    if policy.keyframe_reinspection_enabled:
+        api.register_tool(ToolSpec(
+            name="inspect_entity_keyframe",
+            description="Stage-2 bounded visual Q&A over stored keyframes for an entity. Read-only, shares VLM budgets, never authorizes motion.",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "entity_id": {"type": "string", "minLength": 1},
+                    "question": {"type": "string", "minLength": 1, "maxLength": 300},
+                    "relative_paths": {
+                        "type": "array",
+                        "items": {"type": "string", "minLength": 1},
+                        "maxItems": policy.max_reinspection_frames,
+                    },
+                    "trigger": {"type": "string", "minLength": 1},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": policy.max_reinspection_frames},
+                },
+                "required": ["entity_id", "question"],
+                "additionalProperties": False,
+            },
+            handler=inspect_kf,
+            max_execution_seconds=service.completion_timeout_seconds + 5,
+            **common,
+        ))

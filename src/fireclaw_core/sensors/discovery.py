@@ -89,6 +89,8 @@ class SensorFinding:
     confirmation_stale: bool = False
     health_status: SensorHealthStatus | None = None
     health_reason: str | None = None
+    frame_id: str | None = None
+    encoding: str | None = None
 
     def to_dict(self) -> dict[str, object]:
         payload: dict[str, object] = {
@@ -107,6 +109,10 @@ class SensorFinding:
             payload["health_status"] = self.health_status
         if self.health_reason is not None:
             payload["health_reason"] = self.health_reason
+        if self.frame_id is not None:
+            payload["frame_id"] = self.frame_id
+        if self.encoding is not None:
+            payload["encoding"] = self.encoding
         return payload
 
 
@@ -117,6 +123,7 @@ class SensorDiscoveryReport:
     runtime_fingerprint: DiscoveryFingerprint | None = None
     profile_fingerprint: DiscoveryFingerprint | None = None
     fingerprint_comparison: FingerprintComparison | None = None
+    interfaces: dict[str, object] | None = None
 
     def verified_sensors(self) -> list[str]:
         seen: set[str] = set()
@@ -135,6 +142,8 @@ class SensorDiscoveryReport:
         }
         if self.runtime_fingerprint is not None:
             payload["runtime_fingerprint"] = self.runtime_fingerprint.to_dict()
+        if self.interfaces is not None:
+            payload["interfaces"] = self.interfaces
         if self.profile_fingerprint is not None:
             payload["profile_fingerprint"] = self.profile_fingerprint.to_dict()
         if self.fingerprint_comparison is not None:

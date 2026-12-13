@@ -1,0 +1,28 @@
+{
+  "schema_version": "1",
+  "runtime_id": "ros1.lidar_terrain",
+  "providers": [
+    {
+      "kind": "system_ros1",
+      "ros_distro": "noetic",
+      "packages": ["fireclaw_lidar_terrain", "pointcloud_to_laserscan"],
+      "architectures": ["x86_64", "aarch64"]
+    }
+  ],
+  "launch": {
+    "file": "ros_ws/src/fireclaw_lidar_terrain/launch/observe.launch",
+    "arguments": [
+      {"name": "points", "binding": "lidar.points", "type": "string"},
+      {"name": "lidar_frame", "binding": "lidar.frame", "type": "string"},
+      {"name": "namespace", "binding": "lidar.namespace", "type": "string"},
+      {"name": "min_height", "binding": "lidar.min_height", "type": "number"},
+      {"name": "max_height", "binding": "lidar.max_height", "type": "number"}
+    ]
+  },
+  "assets": ["sources.json", "patches/cmu.patch", "patches/scan.patch"],
+  "readiness": [
+    {"kind": "ros1_package", "name": "fireclaw_lidar_terrain"},
+    {"kind": "ros1_package", "name": "pointcloud_to_laserscan"},
+    {"kind": "ros1_topic", "binding": "lidar.points"}
+  ]
+}

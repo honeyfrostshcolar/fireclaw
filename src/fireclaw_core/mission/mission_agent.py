@@ -4,7 +4,8 @@ import logging
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, is_dataclass, replace
-from typing import TYPE_CHECKING, Any, Callable, Protocol
+from threading import RLock
+from typing import TYPE_CHECKING, Any, Callable, Protocol, Sequence
 from uuid import uuid4
 from datetime import datetime, timezone
 
@@ -22,12 +23,19 @@ from fireclaw_core.gateway.control import (
 )
 from fireclaw_core.infra.log_redaction import redact_dict
 from fireclaw_core.memory.mission_memory_facade import MemoryAccessContext
+from fireclaw_core.memory.semantic_zone_graph import DEFAULT_MAP_OBSERVED_AT
 from fireclaw_core.memory.context_sources import ContextSourceReader
 from fireclaw_core.memory.evidence_reads import EvidenceReadSnapshots, content_hash
 from fireclaw_core.memory.mission_memory_tools import (
     CURRENT_CONTEXT_TOOL,
+    GET_KEYFRAMES_TOOL,
+    LOCATE_ENTITY_TOOL,
+    QUERY_ENTITIES_TOOL,
+    QUERY_SEMANTIC_ZONES_TOOL,
     QUERY_WORLD_ENTITIES_TOOL,
     READ_WORLD_EVIDENCE_TOOL,
+    RESOLVE_SEMANTIC_TARGET_TOOL,
+    SUGGEST_REVISIT_TARGETS_TOOL,
     MissionMemoryTools,
 )
 from fireclaw_core.memory.memory_lifecycle import MissionMemoryLifecycleStore
@@ -86,10 +94,12 @@ from fireclaw_core.mission.plan_artifact import (
     validate_plan_target_binding,
 )
 from fireclaw_core.mission.mission_state import (
+    MissionEnvironmentFact,
     MissionStateSnapshot,
     MissionStateSnapshotBuilder,
     MissionStateSnapshotValidator,
 )
+from fireclaw_core.mission.world_state_belief import WorldStateObservation
 from fireclaw_core.mission.task_graph import (
     MissionTaskGraph,
     MissionTaskGraphValidator,
@@ -179,6 +189,9 @@ class MissionAgent:
         consolidation_coordinator: Any | None = None,
         working_memory_hydration_report: Any | None = None,
         mission_scheduler_config: MissionSchedulerConfig | None = None,
+        periodic_consolidation_interval_seconds: float = 60.0,
+        periodic_consolidation_event_stride: int = 10,
+        monotonic_fn: Callable[[], float] = time.monotonic,
     ) -> None:
         self.registry = registry
         self.profile_skill_chains_by_robot = profile_skill_chains_by_robot or {}
@@ -263,6 +276,8 @@ class MissionAgent:
         self._active_task_graphs: dict[str, MissionTaskGraph] = {}
         self._revision_event_memory_refs: dict[tuple[str, str], str | None] = {}
         self._mission_reports: dict[str, dict[str, Any]] = {}
+        self._zone_belief_lock = RLock()
+        self._recorded_zone_observations: dict[tuple[str, str, str], WorldStateObservation] = {}
         self.dispatch_recovery_report: list[dict[str, Any]] = []
         self.subagent_registry = subagent_registry
         self._session_lineage_store = session_lineage_store
@@ -307,6 +322,16 @@ class MissionAgent:
         )
         self.working_memory_hydration_report = working_memory_hydration_report
         self.mission_scheduler_config = mission_scheduler_config
+        self.periodic_consolidation_interval_seconds = max(0.0, float(periodic_consolidation_interval_seconds))
+        self.periodic_consolidation_event_stride = max(1, int(periodic_consolidation_event_stride))
+        self._monotonic = monotonic_fn
+        self._created_monotonic = float(self._monotonic())
+        self._periodic_consolidation_marks: dict[tuple[str, str, str | None, str | None], float] = {}
+        self._install_zone_belief_fact_provider(self.mission_state_snapshot_builder)
+        if self.mission_plan_revision_coordinator is not None:
+            self._install_zone_belief_fact_provider(
+                self.mission_plan_revision_coordinator.state_snapshot_builder
+            )
 
     @property
     def session_lineage_store(self) -> JsonlSessionLineageStore | None:
@@ -354,24 +379,191 @@ class MissionAgent:
         )
         return self.mission_memory_tools.execute(name, arguments, access=access)
 
-    def _world_memory_reader(
-        self, mission_id: str, operator: OperatorContext | None = None,
-        *, tool_name: str = QUERY_WORLD_ENTITIES_TOOL,
-    ) -> Callable[..., dict[str, Any]] | None:
-        tools = self.mission_memory_tools
-        if (tools is None or tools.facade.world_scope is None
-                or self.embodied_runtime_mode is None):
+    def _memory_access_context(
+        self,
+        mission_id: str,
+        operator: OperatorContext | None = None,
+    ) -> MemoryAccessContext | None:
+        if self.embodied_runtime_mode is None:
             return None
         caller = operator or self.operator
-        access = MemoryAccessContext(
+        return MemoryAccessContext(
             mission_id=mission_id,
             runtime_mode=self.embodied_runtime_mode,
             requester_id=caller.operator_id if caller else "mission-agent",
             scopes=frozenset(caller.control_scopes if caller else {"state.read"}),
         )
+
+    def _world_memory_reader(
+        self, mission_id: str, operator: OperatorContext | None = None,
+        *, tool_name: str = QUERY_WORLD_ENTITIES_TOOL,
+    ) -> Callable[..., dict[str, Any]] | None:
+        tools = self.mission_memory_tools
+        if tools is None or tools.facade.world_scope is None:
+            return None
+        access = self._memory_access_context(mission_id, operator)
+        if access is None:
+            return None
         def read(*, max_chars: int = 5500, **arguments: Any) -> dict[str, Any]:
             return tools.execute(tool_name, arguments, access=access, max_chars=max_chars)
         return read
+
+    def _mission_memory_reader(
+        self, mission_id: str, operator: OperatorContext | None = None,
+    ) -> Callable[[str, dict[str, Any]], dict[str, Any]] | None:
+        tools = self.mission_memory_tools
+        if tools is None:
+            return None
+        access = self._memory_access_context(mission_id, operator)
+        if access is None:
+            return None
+        allowed_tools = frozenset({
+            SUGGEST_REVISIT_TARGETS_TOOL,
+            QUERY_SEMANTIC_ZONES_TOOL,
+            RESOLVE_SEMANTIC_TARGET_TOOL,
+            LOCATE_ENTITY_TOOL,
+            QUERY_ENTITIES_TOOL,
+            CURRENT_CONTEXT_TOOL,
+            GET_KEYFRAMES_TOOL,
+        })
+
+        def read(tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+            if tool_name not in allowed_tools:
+                raise ValueError(f"Unsupported mission deliberation memory tool: {tool_name}")
+            return tools.execute(tool_name, arguments, access=access)
+
+        return read
+
+    def _memory_grounded_targets(
+        self, mission_id: str, operator: OperatorContext | None = None,
+    ) -> list[dict[str, Any]]:
+        tools = self.mission_memory_tools
+        if tools is None:
+            return []
+        access = self._memory_access_context(mission_id, operator)
+        if access is None:
+            return []
+        return tools.facade.list_grounded_standoff_targets(access)
+
+    def record_zone_belief_update(
+        self,
+        observations: Sequence[WorldStateObservation],
+    ) -> None:
+        """Record dynamic portal/zone observations, keeping latest reading per (subject, kind, source)."""
+        if isinstance(observations, (str, bytes, bytearray)):
+            raise TypeError("observations must be a sequence of WorldStateObservation")
+        items = list(observations)
+        for item in items:
+            if not isinstance(item, WorldStateObservation):
+                raise TypeError(
+                    f"Expected WorldStateObservation, got {type(item).__name__}"
+                )
+            if _parse_iso_dt(item.observed_at) is None:
+                raise ValueError(
+                    f"WorldStateObservation {item.observation_id!r} observed_at "
+                    "must be a timezone-aware ISO-8601 timestamp"
+                )
+        with self._zone_belief_lock:
+            for obs in items:
+                key = (obs.subject_id, obs.kind, obs.source)
+                existing = self._recorded_zone_observations.get(key)
+                if existing is None or not _is_strictly_older_iso(
+                    obs.observed_at,
+                    existing.observed_at,
+                ):
+                    self._recorded_zone_observations[key] = obs
+
+    def _zone_belief_facts(
+        self,
+        mission_id: str,
+        operator: OperatorContext | None = None,
+        *,
+        reference_ts: str | None = None,
+    ) -> tuple[MissionEnvironmentFact, ...]:
+        """Collect synced SemanticZoneGraph observations merged with recorded updates."""
+        with self._zone_belief_lock:
+            recorded = dict(self._recorded_zone_observations)
+
+        graph_observations: list[WorldStateObservation] = []
+        tools = self.mission_memory_tools
+        zone_graph = tools.facade.zone_graph if tools is not None else None
+        if zone_graph is not None:
+            if self.embodied_runtime_mode is not None:
+                access = self._memory_access_context(mission_id, operator)
+                if access is not None:
+                    tools.facade._sync_zone_graph(access)
+            graph_observations = list(zone_graph.to_belief_observations())
+
+        if not graph_observations and not recorded:
+            return ()
+
+        eval_ts = reference_ts or datetime.now(timezone.utc).isoformat()
+        recorded_subject_kinds = {
+            (obs.subject_id, obs.kind) for obs in recorded.values()
+        }
+        combined: dict[tuple[str, str, str], WorldStateObservation] = {}
+        for obs in graph_observations:
+            key = (obs.subject_id, obs.kind, obs.source)
+            is_static_map_prior = (
+                obs.observed_at == DEFAULT_MAP_OBSERVED_AT
+                or (
+                    bool(obs.evidence_ids)
+                    and all(eid.startswith("map:") for eid in obs.evidence_ids)
+                )
+            )
+            if is_static_map_prior:
+                obs = replace(
+                    obs,
+                    observed_at=(
+                        DEFAULT_MAP_OBSERVED_AT
+                        if (obs.subject_id, obs.kind) in recorded_subject_kinds
+                        else eval_ts
+                    ),
+                )
+            combined[key] = obs
+
+        for key, rec_obs in recorded.items():
+            existing = combined.get(key)
+            if existing is None or not _is_strictly_older_iso(
+                rec_obs.observed_at,
+                existing.observed_at,
+            ):
+                combined[key] = rec_obs
+
+        return tuple(
+            MissionEnvironmentFact(
+                fact_id=obs.observation_id,
+                kind=obs.kind,
+                value=obs.value,
+                source=obs.source,
+                observed_at=obs.observed_at,
+                evidence_ids=obs.evidence_ids,
+                confidence=obs.confidence,
+                expires_at=obs.expires_at,
+                subject_id=obs.subject_id,
+            )
+            for _, obs in sorted(combined.items())
+        )
+
+    def _install_zone_belief_fact_provider(
+        self,
+        builder: MissionStateSnapshotBuilder | None,
+    ) -> None:
+        if builder is None:
+            return
+        existing = builder.environment_fact_provider
+        if getattr(existing, "_includes_zone_beliefs", False):
+            return
+
+        def _composed(mission_id: str) -> list[MissionEnvironmentFact]:
+            base_facts = list(existing(mission_id)) if existing is not None else []
+            zone_facts = self._zone_belief_facts(mission_id)
+            if not zone_facts:
+                return base_facts
+            return list(_merge_environment_facts(tuple(base_facts), zone_facts))
+
+        setattr(_composed, "_includes_zone_beliefs", True)
+        builder.environment_fact_provider = _composed
 
     def context_source_reader(
         self, mission_id: str, operator: OperatorContext | None = None, *,
@@ -568,7 +760,59 @@ class MissionAgent:
                 force=True,
             )
             return None
+        self._maybe_request_periodic_consolidation(
+            mission_id=mission_id,
+            robot_id=robot_id,
+            subtask_id=subtask_id,
+            event_type=event_type,
+            latest_event_id=event.event_id,
+        )
         return event.event_id
+
+    def _maybe_request_periodic_consolidation(
+        self,
+        *,
+        mission_id: str,
+        robot_id: str | None,
+        subtask_id: str | None,
+        event_type: str,
+        latest_event_id: str,
+    ) -> None:
+        if (
+            event_type in {"episode", "gist", "lesson", "outcome"}
+            or self.consolidation_coordinator is None
+            or self.embodied_memory_producer is None
+            or self.embodied_runtime_mode is None
+            or not hasattr(self.consolidation_coordinator, "request_periodic_boundary")
+        ):
+            return
+        try:
+            scope_kind = "subtask" if subtask_id is not None else "mission"
+            key = (mission_id, scope_kind, robot_id, subtask_id)
+            now = float(self._monotonic())
+            last_ts = self._periodic_consolidation_marks.get(key, self._created_monotonic)
+            elapsed = max(0.0, now - last_ts)
+            if elapsed < self.periodic_consolidation_interval_seconds:
+                return
+            through_sequence = len(
+                self.embodied_memory_producer.store.list_events(mission_id=mission_id)
+            )
+            boundary = self.consolidation_coordinator.request_periodic_boundary(
+                mission_id=mission_id,
+                runtime_mode=self.embodied_runtime_mode,
+                scope_kind=scope_kind,
+                robot_id=robot_id,
+                subtask_id=subtask_id,
+                latest_event_id=latest_event_id,
+                through_sequence=through_sequence,
+                elapsed_seconds=elapsed,
+                min_interval_seconds=self.periodic_consolidation_interval_seconds,
+                min_new_events=self.periodic_consolidation_event_stride,
+            )
+            if boundary is not None:
+                self._periodic_consolidation_marks[key] = now
+        except Exception:
+            logger.warning("Failed to evaluate periodic consolidation boundary", exc_info=True)
 
     def _add_embodied_relation(
         self,
@@ -706,11 +950,31 @@ class MissionAgent:
         presence: dict[str, dict[str, Any]],
     ) -> MissionStateSnapshot:
         previous = self._latest_mission_state_ref(mission_id)
-        return self.mission_state_snapshot_builder.build(
+        snapshot = self.mission_state_snapshot_builder.build(
             mission_id=mission_id,
             presence=presence,
             version=1 if previous is None else previous[0] + 1,
             previous_snapshot_id=None if previous is None else previous[1],
+        )
+        if getattr(
+            self.mission_state_snapshot_builder.environment_fact_provider,
+            "_includes_zone_beliefs",
+            False,
+        ):
+            return snapshot
+        zone_facts = self._zone_belief_facts(
+            mission_id,
+            reference_ts=snapshot.captured_at,
+        )
+        if not zone_facts:
+            return snapshot
+        merged_facts = _merge_environment_facts(
+            snapshot.environment_facts,
+            zone_facts,
+        )
+        return self.mission_state_snapshot_builder.with_environment_facts(
+            snapshot,
+            merged_facts,
         )
 
     def refresh_mission_state_snapshot(
@@ -877,40 +1141,20 @@ class MissionAgent:
             shared_world_entities=list(memory_context_result.shared_world_entities),
             world_memory_reader=self._world_memory_reader(mission_id, operator_context),
             world_evidence_reader=self._world_memory_reader(mission_id, operator_context, tool_name=READ_WORLD_EVIDENCE_TOOL),
+            mission_memory_reader=self._mission_memory_reader(mission_id, operator_context),
         )
         emit_stage("planner_context", planner_context_started)
-
-        def validate_target_binding_with_snapshot(
-            plan: MissionPlan,
-        ) -> list[str]:
-            """Validate relative targets against this preview's frozen pose evidence.
-
-            ``MissionDeliberationRuntime`` intentionally accepts generic
-            one-argument proposal validators.  Passing the bare
-            ``validate_plan_target_binding`` function here used to discard the
-            already-built ``state_snapshot`` and made a valid relative target
-            look unbound.  Keep the generic runtime contract while closing
-            over the immutable snapshot captured for this preview.
-            """
-
-            return validate_plan_target_binding(
-                plan,
-                state_snapshot=state_snapshot,
-                task_type_registry=self.task_type_registry,
-            )
-
-        def validate_current_plan_2d(plan: MissionPlan) -> list[str]:
-            return validate_plan_2d(plan, task_type_registry=self.task_type_registry)
 
         result = self.mission_deliberation_runtime.deliberate(
             mission_id=mission_id,
             command=normalized_command,
             state_snapshot=state_snapshot,
             planner_context=context,
-            proposal_validators=(
-                validate_target_binding_with_snapshot,
-                validate_current_plan_2d,
-            ),
+            proposal_validators=self._build_snapshot_validators_factory(
+                mission_id,
+                operator_context,
+            )(state_snapshot),
+            allowed_robot_ids=normalized_robot_ids,
             event_sink=event_sink,
         )
         trace_started = time.monotonic()
@@ -927,6 +1171,41 @@ class MissionAgent:
         )
         emit_stage("mission_trace_persist", trace_started)
         return result
+
+    def _build_snapshot_validators_factory(
+        self,
+        mission_id: str,
+        operator_context: OperatorContext | None = None,
+        *,
+        enforce_2d: bool = True,
+    ) -> Callable[[MissionStateSnapshot], tuple[Callable[[MissionPlan], list[str]], ...]]:
+        """Build per-snapshot proposal validators shared across preview and revision paths."""
+        memory_grounded_targets = self._memory_grounded_targets(mission_id, operator_context)
+
+        def _validators(
+            snapshot: MissionStateSnapshot,
+        ) -> tuple[Callable[[MissionPlan], list[str]], ...]:
+            binding_snapshot = {
+                **snapshot.to_dict(),
+                "memory_grounded_targets": memory_grounded_targets,
+            }
+
+            def validate_target_binding_with_snapshot(plan: MissionPlan) -> list[str]:
+                return validate_plan_target_binding(
+                    plan,
+                    state_snapshot=binding_snapshot,
+                    task_type_registry=self.task_type_registry,
+                )
+
+            if not enforce_2d:
+                return (validate_target_binding_with_snapshot,)
+
+            def validate_current_plan_2d(plan: MissionPlan) -> list[str]:
+                return validate_plan_2d(plan, task_type_registry=self.task_type_registry)
+
+            return (validate_target_binding_with_snapshot, validate_current_plan_2d)
+
+        return _validators
 
     def _record_mission_state_snapshot(
         self,
@@ -1226,6 +1505,7 @@ class MissionAgent:
                 shared_world_entities=list(memory_context_result.shared_world_entities),
                 world_memory_reader=self._world_memory_reader(mission_id),
                 world_evidence_reader=self._world_memory_reader(mission_id, tool_name=READ_WORLD_EVIDENCE_TOOL),
+                mission_memory_reader=self._mission_memory_reader(mission_id),
                 source_reader=self.context_source_reader(mission_id),
             )
             assert self.mission_deliberation_runtime is not None
@@ -1367,8 +1647,10 @@ class MissionAgent:
             shared_world_entities=list(memory_context_result.shared_world_entities),
             world_memory_reader=self._world_memory_reader(event.mission_id),
             world_evidence_reader=self._world_memory_reader(event.mission_id, tool_name=READ_WORLD_EVIDENCE_TOOL),
+            mission_memory_reader=self._mission_memory_reader(event.mission_id),
             source_reader=self.context_source_reader(event.mission_id),
         )
+        is_2d_graph = any(node.target.frame_id == "map" for node in graph.nodes)
         result = self.mission_plan_revision_coordinator.coordinate(
             event=event,
             current_graph=graph,
@@ -1376,6 +1658,11 @@ class MissionAgent:
             planner_context=planner_context,
             snapshot_version=previous[0] + 1,
             previous_snapshot_id=previous[1],
+            proposal_validators_factory=self._build_snapshot_validators_factory(
+                event.mission_id,
+                self.operator,
+                enforce_2d=is_2d_graph,
+            ),
         )
         snapshot_event_id: str | None = None
         if result.state_snapshot is not None:
@@ -1510,7 +1797,59 @@ class MissionAgent:
                 force=True,
             )
             return None
+        self._maybe_request_periodic_consolidation(
+            mission_id=mission_id,
+            robot_id=robot_id,
+            subtask_id=subtask_id,
+            event_type=event_type,
+            latest_event_id=event.event_id,
+        )
         return event.event_id
+
+    def _maybe_request_periodic_consolidation(
+        self,
+        *,
+        mission_id: str,
+        robot_id: str | None,
+        subtask_id: str | None,
+        event_type: str,
+        latest_event_id: str,
+    ) -> None:
+        if (
+            event_type in {"episode", "gist", "lesson", "outcome"}
+            or self.consolidation_coordinator is None
+            or self.embodied_memory_producer is None
+            or self.embodied_runtime_mode is None
+            or not hasattr(self.consolidation_coordinator, "request_periodic_boundary")
+        ):
+            return
+        try:
+            scope_kind = "subtask" if subtask_id is not None else "mission"
+            key = (mission_id, scope_kind, robot_id, subtask_id)
+            now = float(self._monotonic())
+            last_ts = self._periodic_consolidation_marks.get(key, self._created_monotonic)
+            elapsed = max(0.0, now - last_ts)
+            if elapsed < self.periodic_consolidation_interval_seconds:
+                return
+            through_sequence = len(
+                self.embodied_memory_producer.store.list_events(mission_id=mission_id)
+            )
+            boundary = self.consolidation_coordinator.request_periodic_boundary(
+                mission_id=mission_id,
+                runtime_mode=self.embodied_runtime_mode,
+                scope_kind=scope_kind,
+                robot_id=robot_id,
+                subtask_id=subtask_id,
+                latest_event_id=latest_event_id,
+                through_sequence=through_sequence,
+                elapsed_seconds=elapsed,
+                min_interval_seconds=self.periodic_consolidation_interval_seconds,
+                min_new_events=self.periodic_consolidation_event_stride,
+            )
+            if boundary is not None:
+                self._periodic_consolidation_marks[key] = now
+        except Exception:
+            logger.warning("Failed to evaluate periodic consolidation boundary", exc_info=True)
 
     def _record_mission_planning_audit(
         self,
@@ -2231,6 +2570,7 @@ class MissionAgent:
             shared_world_entities=list(memory_context_result.shared_world_entities),
             world_memory_reader=self._world_memory_reader(mission_id),
             world_evidence_reader=self._world_memory_reader(mission_id, tool_name=READ_WORLD_EVIDENCE_TOOL),
+            mission_memory_reader=self._mission_memory_reader(mission_id),
             source_reader=self.context_source_reader(mission_id),
         )
         deliberation_result = self.mission_deliberation_runtime.deliberate(
@@ -3217,3 +3557,71 @@ def _operator_context(value: OperatorContext | dict[str, Any]) -> OperatorContex
     if isinstance(value, OperatorContext):
         return value
     return operator_from_payload(value)
+
+
+def _parse_iso_dt(value: str | None) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        return None
+    return parsed.astimezone(timezone.utc)
+
+
+def _is_strictly_older_iso(candidate: str, current: str) -> bool:
+    cand_dt = _parse_iso_dt(candidate)
+    curr_dt = _parse_iso_dt(current)
+    if cand_dt is not None and curr_dt is not None:
+        return cand_dt < curr_dt
+    return False
+
+
+def _merge_environment_facts(
+    base_facts: tuple[MissionEnvironmentFact, ...],
+    zone_facts: tuple[MissionEnvironmentFact, ...],
+) -> tuple[MissionEnvironmentFact, ...]:
+    """Merge zone belief facts into base facts without duplicate keys or fact IDs."""
+    if not zone_facts:
+        return base_facts
+    merged: list[MissionEnvironmentFact] = []
+    index_by_key: dict[tuple[str | None, str, str], int] = {}
+    index_by_id: dict[str, int] = {}
+
+    def _upsert(fact: MissionEnvironmentFact) -> None:
+        key = (fact.subject_id, fact.kind, fact.source)
+        existing_idx = (
+            index_by_key.get(key)
+            if fact.subject_id is not None
+            else None
+        )
+        if existing_idx is None:
+            existing_idx = index_by_id.get(fact.fact_id)
+        if existing_idx is None:
+            idx = len(merged)
+            merged.append(fact)
+            if fact.subject_id is not None:
+                index_by_key[key] = idx
+            index_by_id[fact.fact_id] = idx
+            return
+        current = merged[existing_idx]
+        if not _is_strictly_older_iso(fact.observed_at, current.observed_at):
+            if current.fact_id != fact.fact_id:
+                index_by_id.pop(current.fact_id, None)
+            if (
+                current.subject_id is not None
+                and (current.subject_id, current.kind, current.source) != key
+            ):
+                index_by_key.pop((current.subject_id, current.kind, current.source), None)
+            merged[existing_idx] = fact
+            if fact.subject_id is not None:
+                index_by_key[key] = existing_idx
+            index_by_id[fact.fact_id] = existing_idx
+
+    for item in base_facts:
+        _upsert(item)
+    for item in zone_facts:
+        _upsert(item)
+    return tuple(merged)

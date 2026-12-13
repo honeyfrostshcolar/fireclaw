@@ -82,8 +82,11 @@ def test_console_input_survives_missing_history_file(monkeypatch, tmp_path) -> N
     assert console.history_enabled is True
 
 
-def test_background_output_preserves_plain_input_for_pipes(monkeypatch):
-    monkeypatch.setattr("sys.stdin.isatty", lambda: False)
+@pytest.mark.parametrize(("tty", "term"), [(False, "xterm-256color"), (True, "dumb")])
+def test_background_output_preserves_plain_input_for_pipes_and_basic_terminals(monkeypatch, tty, term):
+    monkeypatch.setenv("TERM", term)
+    monkeypatch.setattr("sys.stdin.isatty", lambda: tty)
+    monkeypatch.setattr("sys.stdout.isatty", lambda: tty)
     monkeypatch.setattr("builtins.input", lambda _: "管道输入")
     monkeypatch.setattr("fireclaw_core.mission.console_input._load_readline", lambda: None)
     console = ConsoleInput()
@@ -99,6 +102,7 @@ def test_interactive_background_editor_keeps_existing_history(monkeypatch):
 
     fake = _FakeReadline()
     fake.history = ["之前的中文任务"]
+    monkeypatch.setenv("TERM", "xterm-256color")
     monkeypatch.setattr("fireclaw_core.mission.console_input._load_readline", lambda: fake)
     monkeypatch.setattr("sys.stdin.isatty", lambda: True)
     monkeypatch.setattr("sys.stdout.isatty", lambda: True)

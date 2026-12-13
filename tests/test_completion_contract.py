@@ -597,3 +597,33 @@ def test_incomplete_result_gets_one_persisted_result_recheck(tmp_path) -> None:
     assert checkpoint is not None
     assert checkpoint.node_executions[0].recovery_attempt == 1
     assert checkpoint.node_executions[0].recovery_action == "recheck"
+
+
+def test_target_evidence_uses_pose_confirmation_when_pose_is_grounded() -> None:
+    compiler = CompletionContractCompiler()
+    posed_contract = compiler.compile(
+        task_type="navigation",
+        capability_required="navigation",
+        target=MissionTarget(
+            frame_id="map",
+            entity_id="portal_east_south",
+            pose={"x": 0.45, "y": -2.15, "yaw": 0.0},
+        ),
+        completion_goal="抵达东屋南门安全绕行入口",
+    )
+    posed_kinds = {item.kind for item in posed_contract.success_evidence}
+    assert "target_pose_confirmed" in posed_kinds
+    assert "target_entity_id_confirmed" not in posed_kinds
+
+    symbolic_contract = compiler.compile(
+        task_type="navigation",
+        capability_required="navigation",
+        target=MissionTarget(
+            frame_id="map",
+            floor=2,
+            entity_id="portal_east_south",
+        ),
+        completion_goal="核查目标状态",
+    )
+    symbolic_kinds = {item.kind for item in symbolic_contract.success_evidence}
+    assert {"target_floor_confirmed", "target_entity_id_confirmed"} <= symbolic_kinds

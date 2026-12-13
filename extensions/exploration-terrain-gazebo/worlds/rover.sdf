@@ -1,0 +1,68 @@
+<?xml version="1.0"?>
+<sdf version="1.6">
+  <model name="rescue_rover">
+    <pose>0 0 0.122 0 0 0</pose>
+    <link name="chassis">
+      <inertial>
+        <pose>-0.035 0 0.03 0 0 0</pose>
+        <mass>11</mass>
+        <inertia><ixx>0.18</ixx><iyy>0.30</iyy><izz>0.39</izz></inertia>
+      </inertial>
+      <collision name="body">
+        <pose>0 0 0.055 0 0 0</pose>
+        <geometry><box><size>0.40 0.28 0.106</size></box></geometry>
+      </collision>
+      <visual name="body">
+        <pose>0 0 0.055 0 0 0</pose>
+        <geometry><box><size>0.40 0.28 0.106</size></box></geometry>
+        <material><ambient>0.76 0.09 0.04 1</ambient><diffuse>0.82 0.11 0.03 1</diffuse></material>
+      </visual>
+      <visual name="stripe">
+        <pose>0 0 0.075 0 0 0</pose>
+        <geometry><box><size>0.405 0.285 0.025</size></box></geometry>
+        <material><ambient>1 0.9 0.60 1</ambient></material>
+      </visual>
+      <visual name="mast">
+        <pose>0 0 0.29 0 0 0</pose>
+        <geometry><cylinder><radius>0.028</radius><length>0.37</length></cylinder></geometry>
+      </visual>
+      <visual name="lidar">
+        <pose>0 0 0.48 0 0 0</pose>
+        <geometry><cylinder><radius>0.066</radius><length>0.07</length></cylinder></geometry>
+        <material><ambient>0.07 0.08 0.08 1</ambient><diffuse>0.08 0.09 0.09 1</diffuse></material>
+      </visual>
+      <sensor name="multi_ring" type="ray">
+        <pose>0 0 0.48 0 0 0</pose>
+        <always_on>true</always_on><update_rate>8</update_rate>
+        <ray>
+          <scan>
+            <horizontal><samples>360</samples><resolution>1</resolution><min_angle>-3.14159265</min_angle><max_angle>3.12413936</max_angle></horizontal>
+            <vertical><samples>32</samples><resolution>1</resolution><min_angle>-1.22173</min_angle><max_angle>0.349066</max_angle></vertical>
+          </scan>
+          <range><min>0.18</min><max>4.8</max><resolution>0.005</resolution></range>
+        </ray>
+        <plugin name="lidar_returns" filename="libfireclaw_gazebo_rings.so"/>
+      </sensor>
+      <sensor name="rescue_rgbd" type="depth">
+        <pose>0.21 0 0.365 0 0 0</pose>
+        <always_on>true</always_on><update_rate>6</update_rate>
+        <camera>
+          <horizontal_fov>1.64</horizontal_fov>
+          <image><width>480</width><height>360</height><format>R8G8B8</format></image>
+          <clip><near>0.08</near><far>4.2</far></clip>
+        </camera>
+        <plugin name="rescue_rgbd" filename="libgazebo_ros_openni_kinect.so">
+          <robotNamespace>/</robotNamespace><cameraName>camera</cameraName>
+          <alwaysOn>true</alwaysOn><updateRate>6</updateRate>
+          <imageTopicName>image_raw</imageTopicName><cameraInfoTopicName>camera_info</cameraInfoTopicName>
+          <depthImageTopicName>depth/image_raw</depthImageTopicName>
+          <depthImageCameraInfoTopicName>depth/camera_info</depthImageCameraInfoTopicName>
+          <pointCloudTopicName>depth/points</pointCloudTopicName>
+          <frameName>terrain_optical</frameName>
+          <pointCloudCutoff>0.16</pointCloudCutoff><pointCloudCutoffMax>4.2</pointCloudCutoffMax>
+        </plugin>
+      </sensor>
+    </link>
+    <plugin name="training_drive" filename="libfireclaw_gazebo_wheels.so"/>
+  </model>
+</sdf>

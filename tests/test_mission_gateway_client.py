@@ -213,6 +213,7 @@ class TestMissionGatewayClient:
             assert error.retryable is False
         finally:
             server.shutdown()
+            server.server_close()
 
     def test_preview_then_confirm_plan(self) -> None:
         preview = {
@@ -261,6 +262,7 @@ class TestMissionGatewayClient:
             }
         finally:
             server.shutdown()
+            server.server_close()
 
     def test_answer_planning_clarification_uses_bound_session(self) -> None:
         responses = {
@@ -287,6 +289,7 @@ class TestMissionGatewayClient:
             }
         finally:
             server.shutdown()
+            server.server_close()
 
     def test_direct_submit_is_rejected_before_network(self) -> None:
         server, base_url, captured = _start_echo_server({})
@@ -297,6 +300,7 @@ class TestMissionGatewayClient:
             assert captured == []
         finally:
             server.shutdown()
+            server.server_close()
 
     def test_get_mission_trace(self) -> None:
         responses = {
@@ -312,6 +316,7 @@ class TestMissionGatewayClient:
             assert result["mission_id"] == "m-1"
         finally:
             server.shutdown()
+            server.server_close()
 
     def test_get_mission_run_status_uses_bounded_view(self) -> None:
         responses = {
@@ -334,6 +339,7 @@ class TestMissionGatewayClient:
             assert captured[-1]["query"] == "view=status"
         finally:
             server.shutdown()
+            server.server_close()
 
     def test_get_mission_events(self) -> None:
         responses = {
@@ -349,6 +355,7 @@ class TestMissionGatewayClient:
             assert result["mission_id"] == "m-1"
         finally:
             server.shutdown()
+            server.server_close()
 
     def test_cancel_mission(self) -> None:
         responses = {
@@ -364,6 +371,7 @@ class TestMissionGatewayClient:
             assert result["status"] == "cancel_requested"
         finally:
             server.shutdown()
+            server.server_close()
 
     def test_request_approval(self) -> None:
         responses = {
@@ -382,6 +390,7 @@ class TestMissionGatewayClient:
             assert req["body"]["risk_level"] == "high"
         finally:
             server.shutdown()
+            server.server_close()
 
     def test_get_fleet_state(self) -> None:
         responses = {
@@ -398,6 +407,7 @@ class TestMissionGatewayClient:
             assert result["entries"][0]["robot_id"] == "robot-1"
         finally:
             server.shutdown()
+            server.server_close()
 
     def test_get_readiness(self) -> None:
         responses = {
@@ -417,6 +427,7 @@ class TestMissionGatewayClient:
             assert result["runtime_mode"] == "simulation"
         finally:
             server.shutdown()
+            server.server_close()
 
     def test_get_health(self) -> None:
         responses = {
@@ -436,6 +447,7 @@ class TestMissionGatewayClient:
             assert result["service"] == "mission_gateway"
         finally:
             server.shutdown()
+            server.server_close()
 
     def test_get_fleet_doctor(self) -> None:
         responses = {
@@ -451,6 +463,7 @@ class TestMissionGatewayClient:
             assert result["status"] == "healthy"
         finally:
             server.shutdown()
+            server.server_close()
 
     def test_sends_auth_headers(self) -> None:
         """Verify only the authenticated Bearer credential is sent."""
@@ -470,6 +483,7 @@ class TestMissionGatewayClient:
             assert "X-Operator-Id" not in req["headers"]
         finally:
             server.shutdown()
+            server.server_close()
 
     def test_no_auth_headers_when_no_token(self) -> None:
         """Verify no Authorization header when api_token is None."""
@@ -489,6 +503,7 @@ class TestMissionGatewayClient:
             assert "X-Operator-Id" not in req["headers"]
         finally:
             server.shutdown()
+            server.server_close()
 
     def test_confirm_plan_rejects_incomplete_preview(self) -> None:
         responses = {
@@ -508,6 +523,7 @@ class TestMissionGatewayClient:
             assert captured == []
         finally:
             server.shutdown()
+            server.server_close()
 
 
 # ---------------------------------------------------------------------------
@@ -916,6 +932,7 @@ class TestMissionGatewayClientIntegration:
             assert events[0]["event_type"] == "ev.1"
         finally:
             server.shutdown()
+            server.server_close()
 
     def test_client_stream_preview_mission_posts_and_parses_final(self) -> None:
         captured: list[dict[str, Any]] = []
@@ -969,6 +986,7 @@ class TestMissionGatewayClientIntegration:
             ))
         finally:
             server.shutdown()
+            server.server_close()
 
         assert captured == [{
             "path": "/plan-mission/stream",
@@ -1024,6 +1042,7 @@ class TestMissionGatewayClientIntegration:
             assert last_seq2 == 6
         finally:
             server.shutdown()
+            server.server_close()
 
     def test_client_auth_real(self) -> None:
         """Test client sends auth headers to real gateway."""

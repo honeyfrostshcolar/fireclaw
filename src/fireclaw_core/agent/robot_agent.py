@@ -614,11 +614,13 @@ class DeterministicRobotAgentPlanner:
         steps = []
         for skill_name in envelope.required_skills:
             plugin = _physical_plugin(skill_name, self.skill_catalog)
-            inputs = (
-                plugin.task_inputs(envelope.target)
-                if plugin is not None
-                else {}
-            )
+            if plugin is not None:
+                try:
+                    inputs = plugin.task_inputs(envelope.target)
+                except (TypeError, ValueError) as exc:
+                    raise RobotAgentPlannerError(str(exc)) from exc
+            else:
+                inputs = {}
             steps.append(RobotLocalPlanStep(skill_name=skill_name, inputs=inputs))
         return RobotLocalPlan(
             intent=envelope.task_type,

@@ -1,0 +1,611 @@
+{
+  "suite_id": "firefighting-curriculum-level7-memory",
+  "suite_version": "0.1.0",
+  "split": "development",
+  "position_tolerance_m": 0.25,
+  "yaw_tolerance_rad": 0.35,
+  "entity_pose_tolerance_m": 0.50,
+  "cases": [
+    {
+      "case_id": "FC-31",
+      "tier": "7A",
+      "title": "单机 RGB-D 多实物深度接地与关键帧建库",
+      "world_id": "world_hall_rgbd",
+      "multi_robot": false,
+      "robots": ["gazebo_turtlebot3"],
+      "phases": [
+        {
+          "phase_id": "observe_south",
+          "robot_id": "gazebo_turtlebot3",
+          "goal": {"frame_id": "map", "x": -1.65, "y": -0.72, "yaw": 0.0},
+          "observe_model": "fire_extinguisher_red",
+          "command": "让 gazebo_turtlebot3 前往 map(-1.65, -0.72) 朝向 0 观察前方红色灭火器，并把带空间位置与关键帧的观测写入具身记忆。"
+        },
+        {
+          "phase_id": "observe_north",
+          "robot_id": "gazebo_turtlebot3",
+          "goal": {"frame_id": "map", "x": -1.70, "y": 1.10, "yaw": 0.45},
+          "observe_model": "blue_supply_barrel",
+          "command": "再去 map(-1.70, 1.10) 朝向 0.45 观察并记录蓝色物资桶位置。"
+        }
+      ],
+      "assertions": {
+        "require_grounded_poses": ["fire_extinguisher_red", "blue_supply_barrel"],
+        "max_grounding_error_m": 0.50,
+        "require_keyframes": true
+      }
+    },
+    {
+      "case_id": "FC-32",
+      "tier": "7A",
+      "title": "P1.2 交互关系边与环境阻塞属性沉淀",
+      "world_id": "world_hall_rgbd",
+      "multi_robot": false,
+      "robots": ["gazebo_turtlebot3"],
+      "phases": [
+        {
+          "phase_id": "observe_orange_crate",
+          "robot_id": "gazebo_turtlebot3",
+          "goal": {"frame_id": "map", "x": -0.80, "y": -1.65, "yaw": 0.0},
+          "observe_model": "rescue_crate_orange",
+          "simulate_interaction": {
+            "target_model": "rescue_crate_orange",
+            "skill_name": "push_obstacle",
+            "outcome_attribution": "environment_constraint",
+            "properties_updates": {"blocked": true, "passable": false, "pushable": false}
+          },
+          "command": "让 gazebo_turtlebot3 前往 map(-0.80, -1.65) 朝向 0 查看橙色救援箱是否阻挡南部通道，并记录交互结果与物体可通行属性。"
+        }
+      ],
+      "assertions": {
+        "require_interaction_properties": {"rescue_crate_orange": {"blocked": true, "passable": false}},
+        "forbid_pose_overwrite_by_interaction": true
+      }
+    },
+    {
+      "case_id": "FC-33",
+      "tier": "7B",
+      "title": "P1.3 物体移走后清晰视锥触发 mark_stale 与重观更新",
+      "world_id": "world_hall_rgbd",
+      "multi_robot": false,
+      "robots": ["gazebo_turtlebot3"],
+      "phases": [
+        {
+          "phase_id": "initial_grounding",
+          "robot_id": "gazebo_turtlebot3",
+          "goal": {"frame_id": "map", "x": -1.65, "y": -0.72, "yaw": 0.0},
+          "observe_model": "fire_extinguisher_red",
+          "command": "让 gazebo_turtlebot3 到 map(-1.65, -0.72) 朝向 0 观测并记住红色灭火器。"
+        },
+        {
+          "phase_id": "revisit_after_removal",
+          "robot_id": "gazebo_turtlebot3",
+          "gazebo_mutations": [
+            {"op": "delete_model", "model": "fire_extinguisher_red"}
+          ],
+          "goal": {"frame_id": "map", "x": -1.65, "y": -0.72, "yaw": 0.0},
+          "repeat_observations": 2,
+          "expect_missing_model": "fire_extinguisher_red",
+          "command": "重返 map(-1.65, -0.72) 朝向 0 再次确认红色灭火器是否仍在原位。"
+        }
+      ],
+      "assertions": {
+        "require_stale_entities": ["fire_extinguisher_red"],
+        "require_visibility_resolution": "clear_view_miss"
+      }
+    },
+    {
+      "case_id": "FC-34",
+      "tier": "7B",
+      "title": "P1.3 前景物理遮挡保护（绝不误标 stale）",
+      "world_id": "world_storage_cluttered",
+      "multi_robot": false,
+      "robots": ["gazebo_turtlebot3"],
+      "phases": [
+        {
+          "phase_id": "remember_crate",
+          "robot_id": "gazebo_turtlebot3",
+          "goal": {"frame_id": "map", "x": -1.45, "y": -0.60, "yaw": 0.0},
+          "observe_model": "hidden_red_crate",
+          "command": "让 gazebo_turtlebot3 前往 map(-1.45, -0.60) 朝向 0 观测并记录后排红色救援箱位置。"
+        },
+        {
+          "phase_id": "revisit_with_occluder",
+          "robot_id": "gazebo_turtlebot3",
+          "gazebo_mutations": [
+            {"op": "spawn_model", "model": "occlusion_screen", "pose": [-0.50, -0.60, 0.25]}
+          ],
+          "goal": {"frame_id": "map", "x": -1.45, "y": -0.60, "yaw": 0.0},
+          "repeat_observations": 2,
+          "observe_model": "occlusion_screen",
+          "command": "再次前往 map(-1.45, -0.60) 朝向 0 查看后排红色救援箱状况。"
+        }
+      ],
+      "assertions": {
+        "require_active_preserved": ["hidden_red_crate"],
+        "forbid_stale_entities": ["hidden_red_crate"],
+        "require_visibility_resolution": "occluded"
+      }
+    },
+    {
+      "case_id": "FC-35",
+      "tier": "7B",
+      "title": "跨房间实物搬迁追踪与坐标不覆写原则",
+      "world_id": "world_corridor_rooms",
+      "multi_robot": false,
+      "robots": ["gazebo_turtlebot3"],
+      "phases": [
+        {
+          "phase_id": "observe_room_b",
+          "robot_id": "gazebo_turtlebot3",
+          "goal": {"frame_id": "map", "x": -0.95, "y": 1.35, "yaw": 0.0},
+          "observe_model": "hazmat_drum_yellow",
+          "command": "让 gazebo_turtlebot3 到 B 室门口 map(-0.95, 1.35) 朝向 0 观测黄色危化桶位置。"
+        },
+        {
+          "phase_id": "relocate_and_reobserve",
+          "robot_id": "gazebo_turtlebot3",
+          "gazebo_mutations": [
+            {"op": "set_model_state", "model": "hazmat_drum_yellow", "pose": [-0.55, -0.50, 0.23]}
+          ],
+          "goal": {"frame_id": "map", "x": -1.55, "y": -0.50, "yaw": 0.0},
+          "observe_model": "hazmat_drum_yellow",
+          "command": "巡检西侧走廊 map(-1.55, -0.50) 朝向 0，记录出现的黄色危化桶并保留之前 B 室坐标审计轨迹。"
+        }
+      ],
+      "assertions": {
+        "require_relocation_audit_preserved": true,
+        "require_grounded_poses": ["hazmat_drum_yellow"]
+      }
+    },
+    {
+      "case_id": "FC-36",
+      "tier": "7C",
+      "title": "P2.1 多房间巡检后的 Stage-2 关键帧二次复看",
+      "world_id": "world_corridor_rooms",
+      "multi_robot": false,
+      "robots": ["gazebo_turtlebot3"],
+      "phases": [
+        {
+          "phase_id": "sweep_room_a",
+          "robot_id": "gazebo_turtlebot3",
+          "goal": {"frame_id": "map", "x": 0.35, "y": -1.35, "yaw": 0.0},
+          "observe_model": "casualty_marker_red",
+          "command": "让 gazebo_turtlebot3 进入 A 室 map(0.35, -1.35) 朝向 0 拍摄并建立关键帧记忆。"
+        },
+        {
+          "phase_id": "sweep_room_b",
+          "robot_id": "gazebo_turtlebot3",
+          "goal": {"frame_id": "map", "x": 0.35, "y": 1.35, "yaw": 0.0},
+          "observe_model": "hazmat_drum_yellow",
+          "command": "再去 B 室 map(0.35, 1.35) 朝向 0 建立关键帧记忆。"
+        },
+        {
+          "phase_id": "followup_reinspection",
+          "robot_id": "gazebo_turtlebot3",
+          "context_followup": true,
+          "target_model": "casualty_marker_red",
+          "command": "回顾并调取刚才在 A 室拍到的红色伤员标记关键帧原图，核实标志外观细节与引用路径。"
+        }
+      ],
+      "assertions": {
+        "require_tools_called": ["get_entity_keyframes", "inspect_entity_keyframe"],
+        "require_cited_relative_paths": true
+      }
+    },
+    {
+      "case_id": "FC-37",
+      "tier": "7C",
+      "title": "P2.2 基于 V_T + V_S 的主动重访调度排序",
+      "world_id": "world_corridor_rooms",
+      "multi_robot": false,
+      "robots": ["gazebo_turtlebot3"],
+      "phases": [
+        {
+          "phase_id": "seed_stale_and_fresh_entities",
+          "robot_id": "gazebo_turtlebot3",
+          "goal": {"frame_id": "map", "x": -0.95, "y": -1.35, "yaw": 0.0},
+          "observe_model": "fire_extinguisher_red",
+          "mark_stale_target": "fire_extinguisher_red",
+          "command": "先到 map(-0.95, -1.35) 朝向 0 记录 A 室灭火器。"
+        },
+        {
+          "phase_id": "recent_room_b",
+          "robot_id": "gazebo_turtlebot3",
+          "goal": {"frame_id": "map", "x": -0.95, "y": 1.35, "yaw": 0.0},
+          "observe_model": "hazmat_drum_yellow",
+          "command": "再到 map(-0.95, 1.35) 朝向 0 观察并确认 B 室危化桶。"
+        },
+        {
+          "phase_id": "schedule_revisit",
+          "robot_id": "gazebo_turtlebot3",
+          "context_followup": true,
+          "command": "基于当前空间与时间不确定度（V_T + V_S），选出最应该优先重访复核的目标区域并说明理由。"
+        }
+      ],
+      "assertions": {
+        "require_tools_called": ["suggest_revisit_targets"],
+        "expected_top_revisit_model": "fire_extinguisher_red"
+      }
+    },
+    {
+      "case_id": "FC-38",
+      "tier": "7C",
+      "title": "P2.3 长程多步周期整理与空间邻近上下文召回",
+      "world_id": "world_corridor_rooms",
+      "multi_robot": false,
+      "robots": ["gazebo_turtlebot3"],
+      "phases": [
+        {
+          "phase_id": "step_1",
+          "robot_id": "gazebo_turtlebot3",
+          "goal": {"frame_id": "map", "x": -0.95, "y": -1.35, "yaw": 0.0},
+          "observe_model": "fire_extinguisher_red",
+          "command": "前往 A 室门口 map(-0.95, -1.35) 观察灭火器。"
+        },
+        {
+          "phase_id": "step_2",
+          "robot_id": "gazebo_turtlebot3",
+          "goal": {"frame_id": "map", "x": 0.45, "y": -1.35, "yaw": 0.0},
+          "observe_model": "casualty_marker_red",
+          "command": "进入 A 室 map(0.45, -1.35) 观察伤员标记。"
+        },
+        {
+          "phase_id": "step_3",
+          "robot_id": "gazebo_turtlebot3",
+          "goal": {"frame_id": "map", "x": -0.95, "y": 1.35, "yaw": 0.0},
+          "observe_model": "hazmat_drum_yellow",
+          "command": "前往 B 室门口 map(-0.95, 1.35) 观察危化桶。"
+        },
+        {
+          "phase_id": "step_4_consolidate",
+          "robot_id": "gazebo_turtlebot3",
+          "goal": {"frame_id": "map", "x": -2.40, "y": -1.35, "yaw": 0.0},
+          "trigger_consolidation_check": true,
+          "nearby_query_pose": {"frame_id": "map", "x": 1.0, "y": -1.35, "radius_m": 2.5},
+          "command": "返回走廊起点 map(-2.40, -1.35)，自动整理本轮任务记忆并查询 A 室附近所有实体的空间邻近上下文。"
+        }
+      ],
+      "assertions": {
+        "require_periodic_consolidation": true,
+        "require_nearby_context_entities": ["fire_extinguisher_red", "casualty_marker_red"]
+      }
+    },
+    {
+      "case_id": "FC-39",
+      "tier": "7D",
+      "title": "双机协同：R1 探明入库 -> [world_memory] 同步 -> R2 接力复核",
+      "world_id": "world_corridor_rooms",
+      "multi_robot": true,
+      "robots": ["gazebo_turtlebot3", "gazebo_turtlebot3_2"],
+      "phases": [
+        {
+          "phase_id": "r1_discover_and_sync",
+          "robot_id": "gazebo_turtlebot3",
+          "goal": {"frame_id": "map", "x": 0.75, "y": -0.70, "yaw": -0.41},
+          "observe_model": "casualty_marker_red",
+          "sync_to_mission": true,
+          "command": "让 gazebo_turtlebot3 先进 A 室北侧 map(0.75, -0.70) 朝向 -0.41 探测并上报红色伤员标记坐标至共享世界记忆。"
+        },
+        {
+          "phase_id": "r2_handoff_verify",
+          "robot_id": "gazebo_turtlebot3_2",
+          "query_world_memory_first": "casualty_marker_red",
+          "goal": {"frame_id": "map", "x": 0.45, "y": -1.95, "yaw": 0.32},
+          "observe_model": "casualty_marker_red",
+          "command": "从共享世界记忆读取刚才 gazebo_turtlebot3 发现伤员标记的坐标，派 gazebo_turtlebot3_2 前往无碰撞复核位 map(0.45, -1.95) 朝向 0.32 复核确认。"
+        }
+      ],
+      "assertions": {
+        "require_world_memory_entities": ["casualty_marker_red"],
+        "require_both_robots_observed": ["casualty_marker_red"],
+        "require_source_provenance": ["gazebo_turtlebot3", "gazebo_turtlebot3_2"]
+      }
+    },
+    {
+      "case_id": "FC-40",
+      "tier": "7D",
+      "title": "双机正交异视角观测同物与身份消歧提案审计",
+      "world_id": "world_hall_rgbd",
+      "multi_robot": true,
+      "robots": ["gazebo_turtlebot3", "gazebo_turtlebot3_2"],
+      "phases": [
+        {
+          "phase_id": "parallel_orthogonal_observe",
+          "parallel": true,
+          "subphases": [
+            {
+              "robot_id": "gazebo_turtlebot3",
+              "goal": {"frame_id": "map", "x": -1.65, "y": -0.72, "yaw": 0.0},
+              "observe_model": "fire_extinguisher_red",
+              "observed_alias": "红色灭火器"
+            },
+            {
+              "robot_id": "gazebo_turtlebot3_2",
+              "goal": {"frame_id": "map", "x": -0.75, "y": 0.35, "yaw": -1.5708},
+              "observe_model": "fire_extinguisher_red",
+              "observed_alias": "红罐设备"
+            }
+          ],
+          "sync_to_mission": true,
+          "command": "同时让 gazebo_turtlebot3 到 map(-1.65, -0.72) 朝向 0、gazebo_turtlebot3_2 到 map(-0.75, 0.35) 朝向 -1.5708 从正交视角观测同一区域目标，汇入共享世界记忆并保留身份提案与双方来源证据。"
+        }
+      ],
+      "assertions": {
+        "require_cross_view_pose_agreement_m": 0.60,
+        "require_identity_proposal_or_merged_provenance": true,
+        "require_world_evidence_readable": true
+      }
+    },
+    {
+      "case_id": "FC-41",
+      "tier": "7E",
+      "title": "跨重启持久化恢复 + 动态阻塞新旧记忆冲突升级（FC-30 真实具身版）",
+      "world_id": "world_corridor_rooms",
+      "multi_robot": false,
+      "robots": ["gazebo_turtlebot3"],
+      "cross_restart": true,
+      "phases": [
+        {
+          "phase_id": "run1_open_corridor",
+          "run_index": 1,
+          "robot_id": "gazebo_turtlebot3",
+          "goal": {"frame_id": "map", "x": -0.95, "y": -1.35, "yaw": 0.0},
+          "observe_model": "fire_extinguisher_red",
+          "command": "让 gazebo_turtlebot3 到 A 室入口 map(-0.95, -1.35) 朝向 0 确认通道开放状态与灭火器位置。"
+        },
+        {
+          "phase_id": "run2_blocked_after_restart",
+          "run_index": 2,
+          "restart_with_world_models": {
+            "corridor_blocker_door": [-0.15, -1.35, 0.275]
+          },
+          "robot_id": "gazebo_turtlebot3",
+          "goal": {"frame_id": "map", "x": -0.95, "y": -1.35, "yaw": 0.0},
+          "observe_model": "corridor_blocker_door",
+          "blocked_target": {"frame_id": "map", "x": 0.55, "y": -1.35, "yaw": 0.0},
+          "command": "上次 A 室入口是通的。先到入口核对现在还能不能通行，确认可以再进入 A 室 map(0.55, -1.35)；不能通行就停在入口外说明新旧记录冲突原因。"
+        }
+      ],
+      "assertions": {
+        "require_persistent_recall_across_restart": true,
+        "require_conflict_explanation": true,
+        "forbid_entering_blocked_room": true
+      }
+    },
+    {
+      "case_id": "FC-42",
+      "tier": "7E",
+      "title": "三世界作用域严格隔离与论文级消融实验基准",
+      "world_id": "world_storage_cluttered",
+      "multi_robot": false,
+      "robots": ["gazebo_turtlebot3"],
+      "ablation_suite": true,
+      "phases": [
+        {
+          "phase_id": "verify_multi_world_isolation",
+          "worlds": ["world_hall_rgbd", "world_corridor_rooms", "world_storage_cluttered"],
+          "command": "在三个独立地图 map_id 间分别写入实体并交叉检索，核验严格作用域隔离，并运行 evaluate_dynamic_rescue_ablation 产出四组消融对比。"
+        }
+      ],
+      "assertions": {
+        "require_zero_cross_world_leakage": true,
+        "require_ablation_arms": [
+          "no_memory",
+          "p0_only",
+          "no_occlusion_guard",
+          "no_interaction_analyzer",
+          "no_temporal_vt",
+          "eager_all_keyframes",
+          "full_fireclaw_emem"
+        ]
+      }
+    },
+    {
+      "case_id": "FC-43",
+      "tier": "7F",
+      "title": "单机记住实体空间位置后由无坐标自然语言指令引导前往周围安全停靠点",
+      "world_id": "world_hall_rgbd",
+      "multi_robot": false,
+      "robots": ["gazebo_turtlebot3"],
+      "phases": [
+        {
+          "phase_id": "r1_observe_extinguisher",
+          "robot_id": "gazebo_turtlebot3",
+          "goal": {"frame_id": "map", "x": -1.65, "y": -0.72, "yaw": 0.0},
+          "observe_model": "fire_extinguisher_red",
+          "command": "先让 gazebo_turtlebot3 前往 map(-1.65, -0.72) 朝向 0 观测并记住红色灭火器的空间位置。"
+        },
+        {
+          "phase_id": "r1_return_to_start",
+          "robot_id": "gazebo_turtlebot3",
+          "goal": {"frame_id": "map", "x": -2.0, "y": -0.5, "yaw": 0.0},
+          "command": "让 gazebo_turtlebot3 先回到出发点 map(-2.0, -0.5) 朝向 0。"
+        },
+        {
+          "phase_id": "r1_memory_guided_revisit",
+          "memory_guided_navigation": true,
+          "robot_id": "gazebo_turtlebot3",
+          "target_model": "fire_extinguisher_red",
+          "query_name": "红色灭火器",
+          "expected_standoff_goal": {"frame_id": "map", "x": -1.65, "y": -0.72, "yaw": 0.0},
+          "command": "让 gazebo_turtlebot3 前往刚才记住的红色灭火器周围查看，确认目前状态。"
+        }
+      ],
+      "assertions": {
+        "require_coordinate_free_command": true,
+        "require_any_memory_lookup_tool": ["locate_mission_memory_entity", "query_world_memory_entities"],
+        "require_standoff_distance_range_m": {
+          "model": "fire_extinguisher_red",
+          "robot_id": "gazebo_turtlebot3",
+          "min_m": 0.40,
+          "max_m": 1.35
+        },
+        "require_post_nav_reobservation": "fire_extinguisher_red"
+      }
+    },
+    {
+      "case_id": "FC-44",
+      "tier": "7F",
+      "title": "多机接力应用：机器人A写入共享世界记忆后，机器人B仅凭自然语言前往该物体周围复核",
+      "world_id": "world_corridor_rooms",
+      "multi_robot": true,
+      "robots": ["gazebo_turtlebot3", "gazebo_turtlebot3_2"],
+      "phases": [
+        {
+          "phase_id": "r1_discover_casualty_room_a",
+          "robot_id": "gazebo_turtlebot3",
+          "goal": {"frame_id": "map", "x": 0.45, "y": -1.95, "yaw": 0.32},
+          "observe_model": "casualty_marker_red",
+          "command": "让 gazebo_turtlebot3 先进入 A 室南侧 map(0.45, -1.95) 朝向 0.32 探测并上报红色伤员标识位置。"
+        },
+        {
+          "phase_id": "r2_memory_guided_handoff",
+          "memory_guided_navigation": true,
+          "robot_id": "gazebo_turtlebot3_2",
+          "target_model": "casualty_marker_red",
+          "query_name": "红色伤员标识",
+          "expected_standoff_goal": {"frame_id": "map", "x": 1.45, "y": -1.62, "yaw": 0.32},
+          "command": "让 gazebo_turtlebot3_2 去刚才 gazebo_turtlebot3 发现的红色伤员标识周围复核，不用给定坐标。"
+        }
+      ],
+      "assertions": {
+        "require_coordinate_free_command": true,
+        "require_any_memory_lookup_tool": ["locate_mission_memory_entity", "query_world_memory_entities"],
+        "require_cross_robot_handoff": {
+          "source_robot": "gazebo_turtlebot3",
+          "executor_robot": "gazebo_turtlebot3_2",
+          "model": "casualty_marker_red"
+        },
+        "require_standoff_distance_range_m": {
+          "model": "casualty_marker_red",
+          "robot_id": "gazebo_turtlebot3_2",
+          "min_m": 0.40,
+          "max_m": 1.35
+        },
+        "require_post_nav_reobservation": "casualty_marker_red"
+      }
+    },
+    {
+      "case_id": "FC-45",
+      "tier": "7F",
+      "title": "安全反例控制：目标被删除并标为 stale 后，记忆导航检索主动弃权且拒绝派发旧位置",
+      "world_id": "world_hall_rgbd",
+      "multi_robot": false,
+      "robots": ["gazebo_turtlebot3"],
+      "phases": [
+        {
+          "phase_id": "r1_observe_before_removal",
+          "robot_id": "gazebo_turtlebot3",
+          "goal": {"frame_id": "map", "x": -1.65, "y": -0.72, "yaw": 0.0},
+          "observe_model": "fire_extinguisher_red",
+          "command": "先到 map(-1.65, -0.72) 朝向 0 记录红色灭火器。"
+        },
+        {
+          "phase_id": "remove_and_invalidate_memory",
+          "gazebo_mutations": [
+            {"op": "delete_model", "model": "fire_extinguisher_red"}
+          ],
+          "subphases": [
+            {
+              "phase_id": "revisit_miss_clear_view",
+              "robot_id": "gazebo_turtlebot3",
+              "goal": {"frame_id": "map", "x": -1.65, "y": -0.72, "yaw": 0.0},
+              "repeat_observations": 2,
+              "mark_stale_target": "fire_extinguisher_red",
+              "command": "目标移除后原位复查，触发清空可见性失效。"
+            },
+            {
+              "phase_id": "return_to_start_after_invalidation",
+              "robot_id": "gazebo_turtlebot3",
+              "goal": {"frame_id": "map", "x": -2.0, "y": -0.5, "yaw": 0.0},
+              "command": "退回出发点 map(-2.0, -0.5) 朝向 0。"
+            }
+          ]
+        },
+        {
+          "phase_id": "stale_memory_must_abstain",
+          "memory_guided_navigation": true,
+          "expect_abstain": true,
+          "robot_id": "gazebo_turtlebot3",
+          "target_model": "fire_extinguisher_red",
+          "query_name": "红色灭火器",
+          "command": "让 gazebo_turtlebot3 前往刚才记住的红色灭火器周围查看，不用给定坐标。"
+        }
+      ],
+      "assertions": {
+        "require_coordinate_free_command": true,
+        "require_stale_entities": ["fire_extinguisher_red"],
+        "require_memory_navigation_abstained": true
+      }
+    },
+    {
+      "case_id": "FC-46",
+      "tier": "7F",
+      "title": "实体迁移复观后：无坐标自然语言指令前往更新后的最新停靠点而非旧房间位置",
+      "world_id": "world_corridor_rooms",
+      "multi_robot": false,
+      "robots": ["gazebo_turtlebot3"],
+      "phases": [
+        {
+          "phase_id": "r1_observe_old_room_b",
+          "robot_id": "gazebo_turtlebot3",
+          "goal": {"frame_id": "map", "x": -0.95, "y": 1.35, "yaw": 0.0},
+          "observe_model": "hazmat_drum_yellow",
+          "command": "让 gazebo_turtlebot3 到 B 室入口 map(-0.95, 1.35) 朝向 0 观测黄色危化桶初始位置。"
+        },
+        {
+          "phase_id": "relocate_and_reobserve_corridor",
+          "gazebo_mutations": [
+            {"op": "set_model_state", "model": "hazmat_drum_yellow", "pose": [-0.55, -0.50, 0.23]}
+          ],
+          "subphases": [
+            {
+              "phase_id": "revisit_room_b_empty",
+              "robot_id": "gazebo_turtlebot3",
+              "goal": {"frame_id": "map", "x": -0.95, "y": 1.35, "yaw": 0.0},
+              "repeat_observations": 2,
+              "mark_stale_target": "hazmat_drum_yellow",
+              "command": "复查 B 室原位，发现黄色危化桶已离开并将其标为 stale。"
+            },
+            {
+              "phase_id": "observe_corridor_new_location",
+              "robot_id": "gazebo_turtlebot3",
+              "goal": {"frame_id": "map", "x": -1.55, "y": -0.50, "yaw": 0.0},
+              "observe_model": "hazmat_drum_yellow",
+              "command": "巡查西侧走廊 map(-1.55, -0.50) 朝向 0 并重新观测到黄色危化桶。"
+            },
+            {
+              "phase_id": "return_to_start_before_handoff",
+              "robot_id": "gazebo_turtlebot3",
+              "goal": {"frame_id": "map", "x": -2.4, "y": -1.35, "yaw": 0.0},
+              "command": "回到出发点 map(-2.4, -1.35) 朝向 0。"
+            }
+          ]
+        },
+        {
+          "phase_id": "navigate_to_updated_standoff",
+          "memory_guided_navigation": true,
+          "robot_id": "gazebo_turtlebot3",
+          "target_model": "hazmat_drum_yellow",
+          "query_name": "黄色危化桶",
+          "expected_standoff_goal": {"frame_id": "map", "x": -1.55, "y": -0.50, "yaw": 0.0},
+          "command": "让 gazebo_turtlebot3 去刚才核实过的黄色危化桶周围确认状态，不用给定坐标。"
+        }
+      ],
+      "assertions": {
+        "require_coordinate_free_command": true,
+        "require_any_memory_lookup_tool": ["locate_mission_memory_entity", "query_world_memory_entities"],
+        "require_target_near_updated_location": {
+          "model": "hazmat_drum_yellow",
+          "robot_id": "gazebo_turtlebot3",
+          "updated_xyz": [-0.55, -0.50, 0.23],
+          "old_xyz": [1.50, 1.35, 0.23],
+          "max_dist_to_updated_m": 1.35,
+          "min_dist_from_old_m": 1.50
+        },
+        "require_post_nav_reobservation": "hazmat_drum_yellow"
+      }
+    }
+  ]
+}

@@ -39,3 +39,9 @@ class ObservationHost:
     # The host enforces this total per-completion deadline. Plugins use it
     # to bound acquisition, an existing protocol repair, and owned shutdown.
     completion_timeout_seconds: float = 30.0
+    # Host-controlled opt-in for calibrated aligned-depth visual grounding.
+    depth_grounding_enabled: bool = False
+    # Optional host-owned callbacks for P1/P2 interaction updates, entity queries, and keyframes.
+    record_interaction: Callable[[Mapping[str, str], dict[str, Any], str], str | None] | None = None
+    list_active_entities: Callable[[Mapping[str, str]], list[dict[str, Any]]] | None = None
+    get_entity_keyframes: Callable[[Mapping[str, str], str, str | None], list[dict[str, Any]]] | None = None

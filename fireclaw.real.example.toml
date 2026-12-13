@@ -82,6 +82,9 @@ loop_timeout_seconds = 600
 
 [robot]
 id = "firebot-01"
+# Confirm the operating terrain before choosing planar navigation.
+# Use "uneven" or "unknown" to exclude the current planar navigation runtime.
+terrain = "planar"
 base_url = "https://robot-host.example.internal:8765"
 adapter = "ros1"
 ros1_config = "/opt/firebot/config/fireclaw_ros1.yaml"
@@ -124,6 +127,10 @@ robot_launch = "/opt/firebot/launch/robot_base.launch"
 map_file = "/opt/firebot/maps/site.yaml"
 scan_topic = "/scan"
 scan_frame = "laser"
+# Only for a previously validated external PointCloud2 -> LaserScan converter.
+# Both settings are required together. The converter must publish scan_topic.
+# projection_source_topic = "/roof/points"
+# projection_node = "/sensors/cloud_to_scan"
 cmd_vel_topic = "/cmd_vel"
 odom_topic = "/odom"
 map_frame = "map"

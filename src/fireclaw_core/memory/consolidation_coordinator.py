@@ -105,6 +105,67 @@ class MemoryConsolidationCoordinator:
             through_sequence=through_sequence,
         )
 
+    def request_periodic_boundary(
+        self,
+        *,
+        mission_id: str,
+        runtime_mode: str,
+        scope_kind: str,
+        robot_id: str | None,
+        subtask_id: str | None,
+        latest_event_id: str,
+        through_sequence: int,
+        elapsed_seconds: float,
+        min_interval_seconds: float = 60.0,
+        min_new_events: int = 10,
+    ) -> ConsolidationBoundary | None:
+        """Reserve a periodic mid-run boundary when elapsed time and event stride suffice."""
+        if runtime_mode not in MEMORY_RUNTIME_MODES:
+            raise ValueError(
+                f"Invalid runtime_mode: {runtime_mode}. "
+                f"Must be one of: {sorted(MEMORY_RUNTIME_MODES)}"
+            )
+        if scope_kind not in {"subtask", "mission"}:
+            raise ValueError(f"Invalid scope_kind: {scope_kind}")
+        if not mission_id.strip():
+            raise ValueError("mission_id must not be empty")
+        if not latest_event_id.strip():
+            raise ValueError("latest_event_id must not be empty")
+        if through_sequence <= 0:
+            raise ValueError("through_sequence must be positive")
+        if min_interval_seconds < 0 or min_new_events < 1:
+            raise ValueError("Periodic thresholds must have non-negative interval and positive stride")
+        if elapsed_seconds < min_interval_seconds:
+            return None
+        scope = (mission_id, runtime_mode, scope_kind, robot_id, subtask_id)
+        watermark = self._state_store.watermark(
+            mission_id, runtime_mode, robot_id, subtask_id, scope_kind=scope_kind
+        )
+        reserved_tail = max(
+            (
+                b.through_sequence
+                for b in self._state_store.boundaries().values()
+                if b.scope_key() == scope
+            ),
+            default=0,
+        )
+        after_sequence = max(
+            watermark.through_sequence if watermark is not None else 0,
+            reserved_tail,
+        )
+        if through_sequence - after_sequence < min_new_events:
+            return None
+        return self._state_store.reserve_boundary(
+            mission_id=mission_id,
+            runtime_mode=runtime_mode,
+            scope_kind=scope_kind,
+            robot_id=robot_id,
+            subtask_id=subtask_id,
+            terminal_event_id=latest_event_id,
+            trigger_reason="periodic_runtime",
+            through_sequence=through_sequence,
+        )
+
     def run_pending_once(self, *, max_boundaries: int = 8) -> CoordinatorRunResult:
         """Process up to max_boundaries pending boundaries under file lease."""
         processed = 0

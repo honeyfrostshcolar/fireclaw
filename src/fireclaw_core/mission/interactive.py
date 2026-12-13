@@ -26,6 +26,15 @@ from fireclaw_core.mission.terminal_renderer import (
     TerminalAgentRenderer,
     sanitize_terminal_text,
 )
+from fireclaw_core.mission.tui.app import (
+    FireClawTui,
+    PromptMode,
+    TuiStartupError,
+    run_tui_session,
+    supports_tui,
+)
+from fireclaw_core.mission.tui.icons import icon
+from fireclaw_core.mission.tui.surface import active_surface
 
 TERMINAL_MISSION_STATUSES = {
     "succeeded",
@@ -60,21 +69,21 @@ _TERMINAL_STATUS_LABELS = {
 }
 
 _MISSION_OPERATION_LABELS = {
-    "answer_operator": "💬 回答操作员",
-    "inspect_history": "📖 查阅历史任务",
-    "finalize_history": "📝 收尾记忆查询回答",
-    "query_world_entities": "🌐 查阅共享实体记忆",
-    "read_world_evidence": "📖 读取原始记忆证据",
-    "read_context_source": "📖 展开上下文原文",
-    "assemble_context": "🧩 组装可信规划上下文",
-    "inspect_state": "🔍 探查机器人状态",
-    "propose_plan": "🛡️ 制定并校验计划",
-    "request_clarification": "❓ 发起操作员澄清",
-    "request_observation": "👁️ 请求主动观测",
-    "execute_agent_tool": "⚡ 执行 Agent Tool",
-    "escalate": "⚠️ 升级人工介入",
-    "policy_error": "🛑 模型决策失败",
-    "invalid_decision": "🛑 拒绝无效决策",
+    "answer_operator": "回答操作员",
+    "inspect_history": "查阅历史任务",
+    "finalize_history": "收尾记忆查询回答",
+    "query_world_entities": "查阅共享实体记忆",
+    "read_world_evidence": "读取原始记忆证据",
+    "read_context_source": "展开上下文原文",
+    "assemble_context": "组装可信规划上下文",
+    "inspect_state": "探查机器人状态",
+    "propose_plan": "制定并校验计划",
+    "request_clarification": "发起操作员澄清",
+    "request_observation": "请求主动观测",
+    "execute_agent_tool": "执行 Agent Tool",
+    "escalate": "升级人工介入",
+    "policy_error": "模型决策失败",
+    "invalid_decision": "拒绝无效决策",
 }
 
 _MISSION_OUTCOME_LABELS = {
@@ -367,6 +376,8 @@ def _supports_color() -> bool:
         return False
     if os.environ.get("FORCE_COLOR"):
         return True
+    if os.environ.get("TERM", "").lower() == "dumb":
+        return False
     return hasattr(sys.stdout, "isatty") and sys.stdout.isatty()
 
 
@@ -723,7 +734,7 @@ class MissionPlanningMonitor:
             self.last_heartbeat_elapsed = elapsed
             self.renderer.render_thought(
                 f"正在推理下一步动作（总用时 {elapsed:.1f} 秒）",
-                label="Thought · " + self._turn_header().removeprefix("🤖 "),
+                label="Thought · " + self._turn_header(),
             )
             self._update_status(
                 f"模型正在生成结构化决策（总用时 {elapsed:.1f} 秒）"
@@ -750,7 +761,7 @@ class MissionPlanningMonitor:
                 return
             self.renderer.render_thought(
                 f"{activity}（总用时 {elapsed:.1f} 秒）",
-                label="Thought · " + self._turn_header().removeprefix("🤖 "),
+                label="Thought · " + self._turn_header(),
             )
             return
         if event_type == "mission_agent.operation.started":
@@ -942,11 +953,11 @@ class MissionPlanningMonitor:
 
     def _turn_header(self) -> str:
         if self.current_iteration is None:
-            return "🤖 Mission Agent · 规划中"
+            return "Mission Agent · 规划中"
         if self.max_iterations is None:
-            return f"🤖 Mission Agent · 回合 {self.current_iteration}"
+            return f"Mission Agent · 回合 {self.current_iteration}"
         return (
-            f"🤖 Mission Agent · 回合 {self.current_iteration}"
+            f"Mission Agent · 回合 {self.current_iteration}"
             f"（上限 {self.max_iterations}）"
         )
 
@@ -954,7 +965,7 @@ class MissionPlanningMonitor:
     def _operation_label(operation: str) -> str:
         return _MISSION_OPERATION_LABELS.get(
             operation,
-            f"⚙️ {operation or 'unknown'}",
+            operation or "unknown",
         )
 
     @staticmethod
@@ -1041,7 +1052,7 @@ def _run_planning_phase(
             ):
                 raise
             MissionTerminalRenderer(style=style).activity(
-                "⚠️ Mission Agent · 实时流不可用",
+                "Mission Agent · 实时流不可用",
                 ["Gateway 不支持规划事件流，本轮回退为兼容模式。"],
                 tone="yellow",
             )
@@ -1063,6 +1074,7 @@ class LiveExecutionMonitor:
         self.show_details = bool(show_details)
         self._lock = threading.RLock()
         self._started = False
+        self._status: Any | None = None
         self._task_contexts: dict[str, dict[str, Any]] = {}
         self._last_secondary_signature: tuple[Any, ...] | None = None
         self._feedback_display_state: dict[
@@ -1244,6 +1256,8 @@ class LiveExecutionMonitor:
     def set_message(self, message: str) -> None:
         with self._lock:
             self.message = message
+            if self._status is not None:
+                self.renderer.update_status(self._status, message, label="任务执行")
 
     def print_line(self, line: str, *, stream: Any | None = None) -> None:
         if stream is not None and stream is not self.renderer.stream:
@@ -1265,6 +1279,9 @@ class LiveExecutionMonitor:
             if self._started:
                 return
             self._started = True
+            if _active_tui() is not None:
+                self._status = self.renderer.status(self.message, label="任务执行")
+                self._status.start()
         self.renderer.render_thought(
             self.message,
             label="Thought · Mission 调度",
@@ -1273,6 +1290,9 @@ class LiveExecutionMonitor:
     def stop(self) -> None:
         with self._lock:
             self._started = False
+            if self._status is not None:
+                self._status.stop()
+                self._status = None
 
     def _show_feedback(
         self,
@@ -1434,7 +1454,7 @@ class LiveExecutionMonitor:
             if resume_flags:
                 details.append("；".join(resume_flags))
             self.renderer.render_primary_status(
-                "🛡️ 执行授权通过",
+                "执行授权通过",
                 details,
                 tone="success",
             )
@@ -1922,8 +1942,8 @@ def _format_event_block(
     if event_type == "ros.log":
         severity = _sanitize_terminal_text(payload.get("severity") or "WARN").upper()
         node = _sanitize_terminal_text(payload.get("node") or "unknown")
-        icon = "🛑" if severity in {"ERROR", "FATAL"} else "⚠️"
-        tone = "red" if severity in {"ERROR", "FATAL"} else "yellow"
+        failed = severity in {"ERROR", "FATAL"}
+        tone = "red" if failed else "yellow"
         lines = _event_context_lines(
             event,
             payload,
@@ -1935,10 +1955,10 @@ def _format_event_block(
         dropped_before = payload.get("dropped_before")
         if isinstance(dropped_before, int) and dropped_before > 0:
             lines.append(f"采集队列此前丢弃 {dropped_before} 条日志；请检查 Robot Gateway 负载。")
-        return f"{icon} ROS {severity} · {node}", lines, tone
+        return f"{icon('error' if failed else 'warning')} ROS {severity} · {node}", lines, tone
 
     if event_type == "action.feedback":
-        header = "🤖 Robot Agent"
+        header = "Robot Agent"
         if robot_id:
             header += f" · {robot_id}"
         lines = _event_context_lines(
@@ -1955,7 +1975,7 @@ def _format_event_block(
         return header, lines, "blue"
 
     if event_type == "skill.succeeded":
-        header = "🤖 Robot Agent"
+        header = "Robot Agent"
         if robot_id:
             header += f" · {robot_id}"
         lines = _event_context_lines(
@@ -1968,7 +1988,7 @@ def _format_event_block(
         return header, lines, "green"
 
     is_mission_event = event_type.startswith("mission.")
-    header = "🧭 Mission Agent" if is_mission_event else "🤖 Robot Agent"
+    header = "Mission Agent" if is_mission_event else "Robot Agent"
     if is_mission_event and mission_id:
         header += f" · {_compact_identifier(mission_id)}"
     elif robot_id:
@@ -2068,23 +2088,15 @@ def _display_thinking_trail(data: dict[str, Any], style: _Style | None = None) -
                 it = obs.get("iteration", 0)
                 obs_by_iter.setdefault(it, []).append(obs)
 
-    op_labels = {
-        "inspect_state": "🔍 探查状态",
-        "propose_plan": "🛡️ 制定并校验计划",
-        "request_clarification": "❓ 发起操作员澄清",
-        "request_observation": "👁️ 请求主动观测",
-        "execute_agent_tool": "⚡ 执行工具",
-        "escalate": "⚠️ 升级人工介入",
-    }
-
     trail_lines: list[str] = []
+    trail_labels = {**_MISSION_OPERATION_LABELS, "inspect_state": "探查状态", "execute_agent_tool": "执行工具"}
     total_attempts = len(attempts)
     for i, att in enumerate(attempts, start=1):
         if not isinstance(att, dict):
             continue
         it_num = att.get("iteration", i)
-        op = att.get("operation", "think")
-        op_name = op_labels.get(op, f"⚙️ {op}")
+        op = str(att.get("operation") or "think")
+        op_name = trail_labels.get(op, op)
         reason = att.get("reason_code")
         dur_ms = att.get("duration_ms")
         dur_text = f" ({dur_ms:.0f}ms)" if isinstance(dur_ms, (int, float)) and dur_ms > 0 else ""
@@ -2100,7 +2112,7 @@ def _display_thinking_trail(data: dict[str, Any], style: _Style | None = None) -
                 kind = str(obs.get("kind") or "")
                 obs_data = obs.get("data") or {}
                 obs_summary = _summarize_observation(kind, obs_data if isinstance(obs_data, dict) else {})
-                trail_lines.append(f"  👁️ 观察：{obs_summary}")
+                trail_lines.append(f"  {icon('info')} 观察：{obs_summary}")
     MissionTerminalRenderer(style=style).render_thought(
         f"共 {total_attempts} 个结构化决策回合",
         label="Thought · Mission Agent 思考轨迹",
@@ -2158,8 +2170,21 @@ def _prompt(text: str) -> str:
     return _get_console_input().prompt(text)
 
 
-def _operator_prompt(prompt_text: str, *, label: str = "🧑 操作员") -> str:
-    print(_GLOBAL_STYLE.bold(_GLOBAL_STYLE.blue(label)))
+def _active_tui() -> FireClawTui | None:
+    surface = active_surface()
+    return surface if isinstance(surface, FireClawTui) else None
+
+
+def _operator_prompt(
+    prompt_text: str, *, label: str = "操作员", mode: PromptMode = "operator",
+) -> str:
+    tui = _active_tui()
+    if tui is not None:
+        raw = tui.prompt(label=label, mode=mode)
+        if mode != "danger":
+            _get_console_input().add(raw)
+        return raw
+    print(_GLOBAL_STYLE.bold(_GLOBAL_STYLE.blue(f"{icon('operator')} {label}")))
     return _prompt(_GLOBAL_STYLE.bold(_GLOBAL_STYLE.blue(prompt_text)))
 
 
@@ -2174,6 +2199,8 @@ def run_interactive(
     api_token: str | None = None,
     tls: GatewayTlsClientConfig | None = None,
     show_details: bool = False,
+    *,
+    plain: bool = False,
 ) -> None:
     style = _GLOBAL_STYLE
     api_token = resolve_gateway_api_token(api_token)
@@ -2184,17 +2211,11 @@ def run_interactive(
         tls=tls,
     )
     set_timing_sink = getattr(client, 'set_timing_sink', None)
-    history_path = getattr(_get_console_input(), 'history_path', None)
+    console_input = _get_console_input()
+    history_path = getattr(console_input, 'history_path', None)
     if callable(set_timing_sink) and history_path is not None:
         from fireclaw_core.mission.console_timing import ConsoleTimingRecorder
         set_timing_sink(ConsoleTimingRecorder(Path(history_path).with_name('console-timing.jsonl')))
-    print()
-    print(style.bold(style.cyan("═" * 55)))
-    print(style.bold(style.cyan("  🔥 FireClaw 具身智能任务控制台")))
-    print(style.gray(f"  Mission Gateway：{server_url}"))
-    print(style.gray("  输入 help 查看命令；输入 quit 退出。"))
-    print(style.bold(style.cyan("═" * 55)))
-    print()
     # Report retrieval must not inherit a long planning/SSE timeout. The
     # session owns one poller and stops it before restoring terminal output.
     report_client = MissionGatewayClient(
@@ -2207,8 +2228,31 @@ def run_interactive(
             "报告通知", [message], tone="warning",
         ),
     )
-    with _get_console_input().background_output(), reports:
+
+    def run_operator() -> None:
         _run_operator_loop(client, report_client, reports, style=style, show_details=show_details)
+
+    if not plain and supports_tui():
+        try:
+            run_tui_session(
+                run_operator,
+                server_url=server_url,
+                show_details=show_details,
+                history=console_input.history(),
+                readiness_fetch=report_client.get_readiness,
+                contexts=(reports,),
+            )
+            return
+        except TuiStartupError:
+            print("全屏界面启动失败，继续使用滚动终端。", file=sys.stderr)
+
+    print()
+    print(style.bold(style.cyan(f"  {icon('agent')} FireClaw 具身智能任务控制台")))
+    print(style.gray(f"  Mission Gateway：{server_url}"))
+    print(style.gray("  输入 help 查看命令；输入 quit 退出。"))
+    print()
+    with console_input.background_output(), reports:
+        run_operator()
 
 
 def _run_operator_loop(
@@ -2219,10 +2263,18 @@ def _run_operator_loop(
     style: _Style,
     show_details: bool,
 ) -> None:
-    last_mission_id: str | None = None
+    tui = _active_tui()
+    last_mission_id = tui.mission_id if tui is not None else None
+
+    def remember_mission(mission_id: str) -> None:
+        nonlocal last_mission_id
+        last_mission_id = mission_id
+        if tui is not None:
+            tui.set_mission(mission_id)
+
     while True:
         try:
-            raw = _operator_prompt("  › ")
+            raw = _operator_prompt(f"  {icon('operator')} ")
             print()
         except (EOFError, KeyboardInterrupt):
             print()
@@ -2266,6 +2318,7 @@ def _run_operator_loop(
             if not target_id:
                 print("当前没有已知任务。用法：follow <mission_id>")
                 continue
+            remember_mission(target_id)
             print(style.cyan(f"正在重新接入任务监控：{target_id}...\n"))
             try:
                 _follow_mission_stream(
@@ -2275,10 +2328,9 @@ def _run_operator_loop(
                     show_details=show_details,
                     report_delivery=reports,
                 )
-                last_mission_id = target_id
             except KeyboardInterrupt:
                 print(style.yellow("\n已停止本地观察；远端任务仍在该机器人上自主安全执行。"))
-                print(style.gray(f"💡 提示：输入 follow 继续追踪该任务进度，或输入 cancel 取消该任务 ({target_id})。"))
+                print(style.gray(f"输入 follow 继续追踪该任务进度，或输入 cancel 取消该任务 ({target_id})。"))
             continue
         if action == "cancel":
             target_id = arg or last_mission_id
@@ -2306,13 +2358,14 @@ def _run_operator_loop(
                     style=style,
                     show_details=show_details,
                     report_delivery=reports,
+                    on_submitted=remember_mission,
                 )
-                if mid:
-                    last_mission_id = mid
+                if mid and mid != last_mission_id:
+                    remember_mission(mid)
             except KeyboardInterrupt:
-                print(style.yellow("\n已停止本地观察；远端任务仍在该机器人上自主安全执行。"))
+                print(style.yellow("\n已停止本地观察；已下发的任务可在机器人上继续执行。"))
                 if last_mission_id:
-                    print(style.gray(f"💡 提示：输入 follow 继续追踪该任务进度，或输入 cancel 取消该任务 ({last_mission_id})。"))
+                    print(style.gray(f"输入 follow 继续追踪该任务进度，或输入 cancel 取消该任务 ({last_mission_id})。"))
 
 
 def _follow_mission_stream(
@@ -2475,7 +2528,7 @@ def _display_final_report(
     if report.get("generated_by") == "deterministic_fallback":
         lines.append("模型报告不可用或未配置；以上为根据执行记录生成的确定性报告。")
     MissionTerminalRenderer(style=style or _GLOBAL_STYLE).render_final_response(
-        "\n".join(lines), title=f"📄 任务报告 · {clean(mission_id, 256)}",
+        "\n".join(lines), title=f"任务报告 · {clean(mission_id, 256)}",
     )
 
 
@@ -2492,6 +2545,7 @@ def _submit_and_follow(
     style: _Style | None = None,
     show_details: bool = False,
     report_delivery: MissionReportDelivery | None = None,
+    on_submitted: Callable[[str], None] | None = None,
 ) -> str | None:
     style = style or _GLOBAL_STYLE
     phase_streamed = False
@@ -2540,7 +2594,7 @@ def _submit_and_follow(
             else ""
         )
         MissionTerminalRenderer(style=style).block(
-            f"🤖 Mission Agent · 追问{round_label}",
+            f"Mission Agent · 追问{round_label}",
             question.splitlines(),
             tone="magenta",
         )
@@ -2549,8 +2603,9 @@ def _submit_and_follow(
                 clarify_fn(preview)
                 if clarify_fn is not None
                 else _operator_prompt(
-                    "  › （输入 cancel 放弃本次规划） ",
-                    label="🧑 操作员 · 回答",
+                    f"  {icon('operator')} 输入回答（cancel 放弃规划） ",
+                    label="回答追问",
+                    mode="answer",
                 )
             )
         except (EOFError, KeyboardInterrupt):
@@ -2634,17 +2689,18 @@ def _submit_and_follow(
     if callable(record_timing):
         record_timing('confirmation_prompt_started', **timing_identity)
     prompt_started = time.monotonic()
-    confirmed = (
-        confirm_fn(preview)
-        if confirm_fn is not None
-        else _operator_prompt(
-            "  › 确认执行？输入 yes：[y/N] ",
-            label="🧑 操作员 · 安全确认",
-        )
-        .strip()
-        .lower()
-        in {"y", "yes"}
-    )
+    if confirm_fn is not None:
+        confirmed = confirm_fn(preview)
+    else:
+        try:
+            decision = _operator_prompt(
+                f"  {icon('operator')} 确认执行？[y/N] ",
+                label="安全确认",
+                mode="danger",
+            )
+            confirmed = decision.strip().lower() in {"y", "yes"}
+        except (EOFError, KeyboardInterrupt):
+            confirmed = False
     if callable(record_timing):
         record_timing('confirmation_input_received', **timing_identity, confirmed=bool(confirmed),
                       duration_ms=round((time.monotonic() - prompt_started) * 1000, 3))
@@ -2669,6 +2725,8 @@ def _submit_and_follow(
     if not isinstance(mission_id, str) or not mission_id:
         print(f"任务未提交：{result.get('message') or status}")
         return None
+    if on_submitted is not None:
+        on_submitted(mission_id)
     MissionTerminalRenderer(style=style).render_final_response(
         f"任务已提交：{mission_id}（{status}）",
         tone="success",
@@ -2722,7 +2780,7 @@ def _display_plan_preview(preview: dict[str, Any], style: _Style | None = None) 
         if target_text is not None:
             lines.append(f"   目标：{target_text}")
     MissionTerminalRenderer(style=style).render_primary_status(
-        "📋 任务预览（尚未执行）",
+        "任务预览（尚未执行）",
         lines,
         tone="primary",
     )
@@ -2751,7 +2809,7 @@ def _display_planning_timing(
     entries = _planning_timing_entries(timing)
     if entries:
         MissionTerminalRenderer(style=style).block(
-            "⏱️ Mission Agent · 阶段耗时",
+            "Mission Agent · 阶段耗时",
             [f"{label}：{seconds:.3f} 秒" for label, seconds in entries],
             tone="cyan",
             muted=True,

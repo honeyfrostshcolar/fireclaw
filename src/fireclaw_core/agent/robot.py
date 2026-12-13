@@ -12,6 +12,7 @@ from fireclaw_core.ros.ros1_template import render_ros1_template
 from fireclaw_core.ros.ros1_transport import Ros1Transport
 from fireclaw_core.ros.ros1_runtime import Ros1RuntimeLifecycle
 from fireclaw_core.sensors.backends import SensorDiscoveryBackend, ensure_real_mode_backend_allowed
+from fireclaw_core.sensors.tool_matching import HardwareMatcher
 
 
 @dataclass
@@ -208,6 +209,7 @@ class Ros1RobotAdapter:
     pose_base_frame: str = "base_footprint"
     pose_lookup_timeout_seconds: float = 0.5
     pose_startup_timeout_seconds: float = 2.0
+    hardware_matcher: HardwareMatcher | None = None
     # Compatibility-only fallback for explicitly configured ROS dry runs. A
     # real adapter must never present a configured pose as live TF evidence.
     initial_pose: dict[str, Any] | None = None
@@ -350,6 +352,17 @@ class Ros1RobotAdapter:
                             rospy.Time(0),
                             rospy.Duration(0),
                         )
+                        if self.hardware_matcher is not None:
+                            # A cached map pose must not outlive live sensor evidence.
+                            stamp = float(transform.header.stamp.to_sec())
+                            age = float(rospy.Time.now().to_sec()) - stamp
+                            if stamp <= 0 or not -0.5 <= age <= 2.0:
+                                continue
+                            laser = self.hardware_matcher.bindings.navigation.get("scan_frame")
+                            if laser and not self._tf_buffer.can_transform(
+                                base_frame, laser, rospy.Time(0), rospy.Duration(0),
+                            ):
+                                continue
                         translation = transform.transform.translation
                         rotation = transform.transform.rotation
                         yaw = atan2(
@@ -401,6 +414,17 @@ class Ros1RobotAdapter:
         elif self.available_sensors:
             available_sensors = list(self.available_sensors)
         runtime_status = self.runtime_lifecycle.snapshot().status
+        pose = self._lookup_pose(timeout_seconds=0.0)
+        if self.hardware_matcher is not None:
+            sensor_diagnostics = dict(sensor_diagnostics or {})
+            interfaces = sensor_diagnostics.get("interfaces", {})
+            sensor_diagnostics["tool_matching"] = self.hardware_matcher.evaluate(
+                observations=sensor_diagnostics.get("findings", ()),
+                publishers=interfaces.get("publishers", {}),
+                subscribers=interfaces.get("subscribers", ()),
+                types=interfaces.get("types", {}),
+                pose=pose,
+            )
         return RobotState(
             robot_id=self.robot_id,
             mode=self.mode,
@@ -414,7 +438,7 @@ class Ros1RobotAdapter:
             available_sensors=available_sensors,
             supports_real_execution=True,
             sensor_diagnostics=sensor_diagnostics,
-            pose=self._lookup_pose(timeout_seconds=0.0),
+            pose=pose,
         )
 
     def emergency_stop(self, reason: str | None = None) -> RobotActionResult:

@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from typing import Protocol
 
 from fireclaw_core.sensors.discovery import SensorDiscoveryReport, SensorFinding
+from fireclaw_core.sensors.tool_matching import HardwareMatcher
 
 
 class SensorDiscoveryBackend(Protocol):
@@ -69,21 +70,31 @@ def ensure_real_mode_backend_allowed(
         raise ValueError("Static sensor discovery backend is not allowed for real mode")
 
 
-def create_profile_sensor_discovery_backend(profile: object) -> SensorDiscoveryBackend | None:
+def create_profile_sensor_discovery_backend(
+    profile: object, *, matcher: HardwareMatcher | None = None,
+) -> SensorDiscoveryBackend | None:
     """Create the appropriate sensor discovery backend for a robot profile."""
     sensor_discovery = getattr(profile, "sensor_discovery", None)
-    if sensor_discovery is None or not sensor_discovery.enabled:
+    if sensor_discovery is None and matcher is None:
         return None
-    adapter = getattr(profile, "adapter", "")
+    if sensor_discovery is not None and not sensor_discovery.enabled:
+        return None
+    adapter = getattr(profile, "adapter", "ros1" if matcher else "")
     if adapter == "ros1":
         from fireclaw_core.ros.ros1_sensor_stream import Ros1SensorStream
 
+        bindings = matcher.sensor_rules() if matcher else ()
         return Ros1SensorDiscoveryBackend(
             Ros1SensorStream(
-                extra_rules=sensor_discovery.rules,
-                timeout_seconds=sensor_discovery.message_timeout_seconds,
+                extra_rules=getattr(sensor_discovery, "rules", ()) + bindings,
+                timeout_seconds=getattr(sensor_discovery, "message_timeout_seconds", 2.0),
                 profile_fingerprint=getattr(profile, "discovery_fingerprint", None),
-                topic_namespace=sensor_discovery.topic_namespace,
+                topic_namespace=getattr(sensor_discovery, "topic_namespace", None),
+                interface_topics=(
+                    (matcher.map_topic, matcher.command_topic, *matcher.runtime_topics(),
+                     *(rule.topic_pattern for rule in bindings))
+                    if matcher else ()
+                ),
             )
         )
     if adapter in {"simulator", "dry_run", "mock"}:

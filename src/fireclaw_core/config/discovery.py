@@ -31,6 +31,10 @@ class DiscoveryReport:
     matched_actions: dict[str, str] = field(default_factory=dict)
     offline_fallback_recommendations: list[str] = field(default_factory=list)
     reason: Optional[str] = None
+    published_topics: list[str] = field(default_factory=list)
+    subscribed_topics: list[str] = field(default_factory=list)
+    publishers: dict[str, list[str]] = field(default_factory=dict)
+    subscribers: dict[str, list[str]] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -40,6 +44,10 @@ class DiscoveryReport:
             "active_services": list(self.active_services),
             "matched_topics": dict(self.matched_topics),
             "matched_actions": dict(self.matched_actions),
+            "published_topics": list(self.published_topics),
+            "subscribed_topics": list(self.subscribed_topics),
+            "publishers": dict(self.publishers),
+            "subscribers": dict(self.subscribers),
             "offline_fallback_recommendations": list(self.offline_fallback_recommendations),
             "reason": self.reason,
         }
@@ -65,6 +73,8 @@ class RosGraphDiscoverer:
                 raise RuntimeError(f"ROS Master getSystemState returned invalid status: {state_resp}")
 
             system_state = state_resp[2]
+            published_topics = _topics_with_registered_nodes(system_state[0])
+            subscribed_topics = _topics_with_registered_nodes(system_state[1])
             services_raw = system_state[2] if len(system_state) > 2 else []
             active_services = [
                 s[0] if isinstance(s, (list, tuple)) else str(s)
@@ -95,6 +105,10 @@ class RosGraphDiscoverer:
                 active_services=active_services,
                 matched_topics=matched_topics,
                 matched_actions=matched_actions,
+                published_topics=published_topics,
+                subscribed_topics=subscribed_topics,
+                publishers={topic: list(nodes) for topic, nodes in system_state[0] if nodes},
+                subscribers={topic: list(nodes) for topic, nodes in system_state[1] if nodes},
             )
 
         except (socket.error, OSError, TimeoutError, xmlrpc.client.Error, Exception) as exc:
@@ -182,3 +196,10 @@ class RosGraphDiscoverer:
                     matched["pointcloud_topic"] = topic
 
         return matched
+
+
+def _topics_with_registered_nodes(entries: list[list[Any]]) -> list[str]:
+    return sorted({
+        topic for topic, nodes in entries
+        if isinstance(topic, str) and isinstance(nodes, (list, tuple)) and nodes
+    })

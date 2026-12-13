@@ -21,11 +21,12 @@ import inspect
 import json
 import re
 import sys
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from types import ModuleType
 from typing import Any, Literal, Mapping, Sequence
 
+from fireclaw_core.sensors.tool_matching import ToolRequirement
 from fireclaw_core.plugin.plugin_host import (
     FireClawPluginApi,
     FireClawPluginHost,
@@ -62,6 +63,7 @@ class FireClawExtensionManifest:
     skills: tuple[str, ...] = ()
     runtime: str | None = None
     config_schema: dict[str, Any] = field(default_factory=dict)
+    hardware_requirements: dict[str, ToolRequirement] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -77,6 +79,9 @@ class FireClawExtensionManifest:
             "skills": list(self.skills),
             "runtime": self.runtime,
             "config_schema": dict(self.config_schema),
+            "hardware_requirements": {
+                name: asdict(rule) for name, rule in self.hardware_requirements.items()
+            },
         }
 
 
@@ -377,6 +382,11 @@ def _read_manifest(path: Path, root: Path) -> FireClawExtensionCandidate:
     enabled_by_default = raw.get("enabled_by_default", raw.get("enabledByDefault", True))
     if not isinstance(enabled_by_default, bool):
         raise ValueError("enabled_by_default must be boolean")
+    requirements = raw.get("hardware_requirements", {})
+    if not isinstance(requirements, dict) or any(
+        not re.fullmatch(r"[a-z][a-z0-9_]{0,127}", name) for name in requirements
+    ):
+        raise ValueError("hardware_requirements must map tool names to requirements")
     return FireClawExtensionCandidate(
         manifest=FireClawExtensionManifest(
             plugin_id=plugin_id,
@@ -391,6 +401,7 @@ def _read_manifest(path: Path, root: Path) -> FireClawExtensionCandidate:
             skills=skills,
             runtime=runtime,
             config_schema=dict(config_schema),
+            hardware_requirements={name: ToolRequirement.parse(rule) for name, rule in requirements.items()},
         ),
         root_dir=root,
         manifest_path=path,

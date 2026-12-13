@@ -16,14 +16,19 @@ import re
 import sys
 import threading
 from collections.abc import Iterable, Mapping
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from rich.console import Console
 from rich.status import Status
 from rich.text import Text
 
+from fireclaw_core.mission.tui.surface import StatusHandle, active_surface
+
+if TYPE_CHECKING:
+    from fireclaw_core.mission.tui.chat_log import EntryKind
 
 __all__ = ["TerminalAgentRenderer", "sanitize_terminal_text"]
+
 
 ToolPhase = Literal["called", "ran", "explored"]
 RenderTone = Literal["primary", "success", "warning", "error"]
@@ -57,7 +62,7 @@ def sanitize_terminal_text(value: Any) -> str:
     text = _ANSI_ESCAPE_RE.sub("", str(value or ""))
     return "".join(
         character
-        if character in {"\n", "\t"} or ord(character) >= 32
+        if character in {"\n", "\t"} or (ord(character) >= 32 and not 127 <= ord(character) <= 159)
         else " "
         for character in text.replace("\r", " ")
     ).strip()
@@ -101,7 +106,23 @@ class TerminalAgentRenderer:
 
     @property
     def is_interactive(self) -> bool:
-        return bool(self.console.is_terminal)
+        return active_surface() is not None or bool(self.console.is_terminal)
+
+    @staticmethod
+    def _route(kind: EntryKind, title: Any, lines: Iterable[Any], **kwargs: Any) -> bool:
+        """Deliver to the full-screen TUI when one is active.
+
+        Returns ``True`` when the entry was consumed by the TUI surface, so
+        the scrollback (plain) rendering path must not also print it.
+        """
+
+        surface = active_surface()
+        if surface is None:
+            return False
+        from fireclaw_core.mission.tui.chat_log import ChatEntry
+
+        surface.add_entry(ChatEntry.make(kind, title, lines, **kwargs))
+        return True
 
     def render_thought(
         self,
@@ -113,6 +134,8 @@ class TerminalAgentRenderer:
         """Render concise reasoning progress as a low-prominence trace row."""
 
         body = self._lines(message, details)
+        if self._route("thought", sanitize_terminal_text(label) or "Thought", body):
+            return
         self._render_activity(
             f"• {sanitize_terminal_text(label) or 'Thought'}",
             body,
@@ -142,6 +165,14 @@ class TerminalAgentRenderer:
         if output is not None:
             body.append("Output: " + self._compact_value(output))
         body.extend(self._lines(None, details))
+        if self._route(
+            "tool",
+            sanitize_terminal_text(name) or "tool",
+            body,
+            tool_phase=phase,
+            failed=bool(failed),
+        ):
+            return
         style = "dim red" if failed else "dim"
         self._render_activity(
             f"• {phase_label} {sanitize_terminal_text(name) or 'tool'}",
@@ -160,9 +191,13 @@ class TerminalAgentRenderer:
         """Render an operator-relevant status without marking it as final."""
 
         resolved_tone = tone if tone in _PRIMARY_STYLES else "primary"
+        header = sanitize_terminal_text(title) or "FireClaw"
+        body = self._lines(None, lines)
+        if self._route("status", header, body, tone=resolved_tone):
+            return
         self._render_activity(
-            f"• {sanitize_terminal_text(title) or 'FireClaw'}",
-            self._lines(None, lines),
+            f"• {header}",
+            body,
             header_style=_PRIMARY_STYLES[resolved_tone],
             body_style=_PRIMARY_BODY_STYLES[resolved_tone],
         )
@@ -178,6 +213,13 @@ class TerminalAgentRenderer:
 
         resolved_tone = tone if tone in _PRIMARY_STYLES else "primary"
         message_lines = self._lines(message)
+        if self._route(
+            "final",
+            sanitize_terminal_text(title) if title is not None else "",
+            message_lines,
+            tone=resolved_tone,
+        ):
+            return
         if title is None and message_lines:
             header = f"• {message_lines.pop(0)}"
         else:
@@ -189,9 +231,16 @@ class TerminalAgentRenderer:
             body_style=_PRIMARY_STYLES[resolved_tone],
         )
 
-    def status(self, message: Any, *, label: str = "Working") -> Status:
+    def status(self, message: Any, *, label: str = "Working") -> Status | StatusHandle:
         """Create a transient dim Rich status row for ongoing work."""
 
+        surface = active_surface()
+        if surface is not None:
+            return StatusHandle(
+                surface,
+                sanitize_terminal_text(label) or "Working",
+                sanitize_terminal_text(message),
+            )
         return self.console.status(
             self._status_text(message, label=label),
             spinner="dots",
@@ -200,11 +249,17 @@ class TerminalAgentRenderer:
 
     @staticmethod
     def update_status(
-        status: Status,
+        status: Status | StatusHandle,
         message: Any,
         *,
         label: str = "Working",
     ) -> None:
+        if isinstance(status, StatusHandle):
+            status.set(
+                sanitize_terminal_text(label) or "Working",
+                sanitize_terminal_text(message),
+            )
+            return
         status.update(
             TerminalAgentRenderer._status_text(message, label=label)
         )

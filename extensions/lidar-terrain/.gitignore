@@ -1,0 +1,3 @@
+/ros_ws/vendor/
+/ros_ws/.catkin_workspace
+/ros_ws/src/pointcloud_to_laserscan/

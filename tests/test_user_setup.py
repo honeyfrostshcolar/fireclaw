@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 from fireclaw_core.agent.robot_profile import load_robot_capability_profile
+from fireclaw_core.config.discovery import DiscoveryReport
 from fireclaw_core.deployment import load_runtime_deployment_profile
 from fireclaw_core.gateway.config import load_config
 from fireclaw_core.memory.world_scope import WorldMemoryScope
@@ -346,6 +347,13 @@ def test_interactive_real_setup_prompts_for_reviewed_profile(
 ) -> None:
     observed: dict[str, object] = {}
     profile = tmp_path / "reviewed-real.toml"
+    probes = []
+
+    def offline(_self):
+        probes.append(True)
+        return DiscoveryReport(discovered=False, master_uri="http://localhost:11311")
+
+    monkeypatch.setattr("fireclaw_core.config.discovery.RosGraphDiscoverer.probe_ros_master", offline)
 
     def fake_setup(**kwargs):
         observed.update(kwargs)
@@ -364,6 +372,7 @@ def test_interactive_real_setup_prompts_for_reviewed_profile(
     prompts: list[str] = []
 
     def answer(prompt: str) -> str:
+        assert "车端硬件检查" in output.getvalue()
         prompts.append(prompt)
         return str(profile)
 
@@ -390,21 +399,32 @@ def test_interactive_real_setup_prompts_for_reviewed_profile(
     assert observed["mode"] == "real"
     assert observed["profile_path"] == profile
     assert observed["deploy"] is False
+    assert probes == [True]
+    assert observed["real_hardware_snapshot"].report["ros1"]["graph_available"] is False
+    assert output.getvalue().count("车端硬件检查") == 1
     assert "人工审查" in prompts[0]
+
+
+def _vehicle_profile_fixture(generated: Path, tmp_path: Path) -> Path:
+    """Parser fixture only. This file has no approved hardware safety configuration."""
+    profile = tmp_path / "test-vehicle.toml"
+    profile.write_text(
+        generated.read_text(encoding="utf-8")
+        .replace('template_id = "gazebo-turtlebot3-burger-v1"', 'template_id = "vehicle-fixture"')
+        .replace('mode = "simulation"', 'mode = "real"'),
+        encoding="utf-8",
+    )
+    return profile
 
 
 def test_real_setup_is_passive_and_writes_unapplied_discovery_draft(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setenv("PATH", str(tmp_path))
     simulation, _, _ = _configured_setup(tmp_path / "source")
-    generated = Path(simulation["profile_path"])
-    text = generated.read_text(encoding="utf-8")
-    text = text.replace(
-        'template_id = "gazebo-turtlebot3-burger-v1"',
-        'template_id = "reviewed-real-profile"',
-    ).replace('mode = "simulation"', 'mode = "real"')
-    real_profile = tmp_path / "reviewed-real.toml"
-    real_profile.write_text(text, encoding="utf-8")
+    real_profile = _vehicle_profile_fixture(Path(simulation["profile_path"]), tmp_path)
+    text = real_profile.read_text(encoding="utf-8")
 
     calls: list[tuple[str, object]] = []
 
@@ -416,6 +436,8 @@ def test_real_setup_is_passive_and_writes_unapplied_discovery_draft(
                     "discovered": True,
                     "master_uri": "http://operator:secret@127.0.0.1:11311",
                     "active_topics": [["/laser", "sensor_msgs/LaserScan"]],
+                    "published_topics": ["/laser"],
+                    "subscribed_topics": ["/cmd_vel"],
                     "active_services": [],
                     "matched_topics": {"laser_scan_topic": "/laser"},
                     "matched_actions": {},
@@ -452,6 +474,85 @@ def test_real_setup_is_passive_and_writes_unapplied_discovery_draft(
     draft = json.loads(Path(result["draft_path"]).read_text(encoding="utf-8"))
     assert draft["applied"] is False
     assert "secret@" not in draft["discovery"]["master_uri"]
+    assert draft["hardware_check"] == result["hardware_check"]
+    check = result["hardware_check"]
+    assert check["ros1"]["signals"][0]["evidence"] == "publisher_registered"
+    assert {row["topic"]: row["evidence"] for row in check["configured_navigation"]} == {
+        "/scan": "not_observed",
+        "/odom": "not_observed",
+        "/cmd_vel": "subscriber_registered",
+    }
+    assert check["motion_authorized"] is False
+    assert real_profile.read_text(encoding="utf-8") == text
+
+
+def test_hardware_only_compares_reviewed_profile_without_switching_active_vehicle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from fireclaw_core.mission.mission_cli import main
+
+    previous, _, _ = _configured_setup(tmp_path)
+    state = Path(previous["active_profile_state"])
+    previous_state = state.read_bytes()
+    generated = Path(previous["profile_path"])
+    profile = _vehicle_profile_fixture(generated, tmp_path)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    scans = []
+
+    def discover(_self):
+        scans.append(True)
+        return DiscoveryReport(
+            True, "http://localhost:11311",
+            active_topics=[("/scan", "sensor_msgs/LaserScan")],
+            published_topics=["/scan"],
+        )
+
+    monkeypatch.setattr("fireclaw_core.config.discovery.RosGraphDiscoverer.probe_ros_master", discover)
+    root = state.parent.parent
+    args = ["setup", "--hardware-only", "--json", "--runtime-root", str(root), "--profile"]
+    assert main([*args, str(generated)]) == 2
+    assert json.loads(capsys.readouterr().out)["code"] == "simulation_profile_for_real_forbidden"
+    assert scans == []
+    assert main([*args, str(profile)]) == 0
+    report = json.loads(capsys.readouterr().out)["hardware_check"]
+    assert scans == [True]
+    assert "navigation" in report["declared_capabilities"]
+    assert report["configured_navigation"][0]["evidence"] == "publisher_registered"
+    assert report["configured_navigation"][1]["evidence"] == "not_observed"
+    assert state.read_bytes() == previous_state
+    assert not (root / "drafts").exists()
+
+
+def test_real_setup_reports_preflight_blockers_without_activating_profile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fireclaw_core.mission.mission_cli import build_parser
+
+    previous, _, _ = _configured_setup(tmp_path)
+    state = Path(previous["active_profile_state"])
+    previous_state = state.read_bytes()
+    profile = _vehicle_profile_fixture(Path(previous["profile_path"]), tmp_path)
+    probes = []
+
+    def offline(_self):
+        probes.append(True)
+        return DiscoveryReport(discovered=False, master_uri="http://localhost:11311")
+
+    monkeypatch.setattr("fireclaw_core.config.discovery.RosGraphDiscoverer.probe_ros_master", offline)
+    # The menu now auto-connects read-only inputs. Explicit real mode retains
+    # the commissioning path and all of its preflight/activation checks.
+    args = build_parser().parse_args(["setup", "--mode", "real", "--runtime-root", str(state.parent.parent)])
+    answers = iter([str(profile)])
+    output = StringIO()
+    handle_setup(args, out=output, input_fn=lambda prompt: next(answers), stdin_is_tty=True)
+    assert probes == [True]
+    assert output.getvalue().count("车端硬件检查") == 1
+    assert "车端配置预检存在阻断项" in output.getvalue()
+    assert "plugin.selected" in output.getvalue()
+    assert "设置完成" not in output.getvalue()
+    assert state.read_bytes() == previous_state
 
 
 def test_handle_setup_simulation_completes_start_and_open_once(

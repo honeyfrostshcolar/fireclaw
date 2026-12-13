@@ -1,0 +1,46 @@
+<launch>
+  <!-- Simulation/replay only. The input must be a level, forward-facing LiDAR. -->
+  <arg name="points" default="/points"/>
+  <arg name="lidar_frame"/>
+  <arg name="namespace" default="/fireclaw_lidar"/>
+  <arg name="min_height" default="-0.40"/>
+  <arg name="max_height" default="0.30"/>
+  <group ns="$(arg namespace)">
+    <node pkg="fireclaw_lidar_terrain" type="lidar_mapper" name="mapper" required="true">
+      <param name="lidar_frame" value="$(arg lidar_frame)" type="str"/>
+      <remap from="input" to="$(arg points)"/>
+    </node>
+    <node pkg="pointcloud_to_laserscan" type="pointcloud_to_laserscan_node" name="projection">
+      <remap from="cloud_in" to="filtered"/>
+      <param name="min_height" value="$(arg min_height)" type="double"/>
+      <param name="max_height" value="$(arg max_height)" type="double"/>
+      <param name="range_min" value="0.20"/>
+      <param name="range_max" value="20.0"/>
+      <param name="scan_time" value="0.10"/>
+      <param name="concurrency_level" value="1"/>
+    </node>
+    <node pkg="fireclaw_lidar_terrain" type="terrain_analysis" name="analysis">
+      <param name="considerDrop" value="true"/>
+      <param name="noDataObstacle" value="true"/>
+      <param name="minRelZ" value="-1.50"/>
+      <param name="maxRelZ" value="0.80"/>
+      <param name="noDecayDis" value="0.0"/>
+      <param name="decayTime" value="0.6"/>
+      <param name="voxelTimeUpdateThre" value="0.20"/>
+      <param name="minBlockPointNum" value="5"/>
+    </node>
+    <node pkg="fireclaw_lidar_terrain" type="terrain_preview" name="planner">
+      <param name="pathFolder" value="$(find fireclaw_lidar_terrain)/paths"/>
+      <param name="autonomyMode" value="true"/>
+      <param name="twoWayDrive" value="false"/>
+      <param name="useTerrainAnalysis" value="true"/>
+      <param name="checkObstacle" value="true"/>
+      <param name="obstacleHeightThre" value="0.15"/>
+      <param name="terrainVoxelSize" value="0.08"/>
+      <param name="pointPerPathThre" value="1"/>
+      <param name="minPathScale" value="1.0"/>
+      <param name="minPathRange" value="2.0"/>
+      <param name="useCost" value="true"/>
+    </node>
+  </group>
+</launch>

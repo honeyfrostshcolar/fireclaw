@@ -35,10 +35,11 @@ def test_terminal_returns_to_input_before_report_fetch_then_delivers_late_report
                                        style=interactive._Style(enabled=False))
     before = capsys.readouterr().out
     assert "[完成] 已完成" in before and "现在可以继续输入" in before
-    assert "📄 任务报告" not in before and calls == []
+    report_title = "任务报告 · mission-1"
+    assert report_title not in before and calls == []
     delivery.poll_once()
     after = capsys.readouterr().out
-    assert "📄 任务报告" in after and "mission-1" in after and "已完成真实导航" in after
+    assert report_title in after and "已完成真实导航" in after
     delivery.poll_once()
     assert calls == ["mission-1"] and capsys.readouterr().out == ""
 

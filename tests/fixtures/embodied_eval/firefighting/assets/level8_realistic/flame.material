@@ -1,0 +1,38 @@
+vertex_program FireClaw/FlameVertex glsl
+{
+  source flame.vert
+}
+
+fragment_program FireClaw/FlameFragment glsl
+{
+  source flame.frag
+}
+
+material FireClaw/Flame
+{
+  technique
+  {
+    pass
+    {
+      lighting off
+      cull_hardware none
+      cull_software none
+      depth_write off
+      scene_blend alpha_blend
+
+      vertex_program_ref FireClaw/FlameVertex
+      {
+      }
+      fragment_program_ref FireClaw/FlameFragment
+      {
+        param_named flameAtlas int 0
+        param_named simulationTime float 0.0
+      }
+      texture_unit
+      {
+        texture flame_atlas.png
+        tex_address_mode clamp
+      }
+    }
+  }
+}

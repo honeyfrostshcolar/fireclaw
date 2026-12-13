@@ -1,0 +1,44 @@
+# Single-robot simulation or recorded PointCloud2 playback only.
+[robot]
+id = "lidar-replay"
+adapter = "ros1"
+ros1_config = "ros1.yaml"
+base_url = "http://127.0.0.1:8765"
+data_dir = "../../../results/lidar-terrain/robot"
+terrain = "uneven"
+capabilities = ["lidar_mapping", "terrain_observation", "terrain_preview"]
+enabled_skills = ["save_lidar_map", "inspect_lidar_terrain", "preview_terrain_path"]
+llm_exposed_skills = ["save_lidar_map", "inspect_lidar_terrain", "preview_terrain_path"]
+primitive_skills = ["save_lidar_map", "inspect_lidar_terrain", "preview_terrain_path"]
+
+[robot.sensor_discovery]
+enabled = true
+message_timeout_seconds = 2.0
+
+[capability_skill_chains]
+lidar_mapping = ["save_lidar_map"]
+terrain_observation = ["inspect_lidar_terrain"]
+terrain_preview = ["preview_terrain_path"]
+
+[deployment]
+mode = "simulation"
+
+[deployment.ros1]
+distro = "noetic"
+setup_files = ["/opt/ros/noetic/setup.bash", "../ros_ws/install/setup.bash"]
+
+[deployment.bindings.lidar]
+points = "/points"
+frame = "test_lidar"
+namespace = "/fireclaw_lidar"
+min_height = -0.40
+max_height = 0.30
+
+[plugins]
+paths = [".."]
+selected = ["fireclaw.lidar.terrain"]
+
+[plugins.config."fireclaw.lidar.terrain"]
+enabled = true
+point_cloud_topic = "/fireclaw_lidar/registered"
+output_dir = "results/lidar-terrain/maps"

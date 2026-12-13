@@ -35,7 +35,8 @@ class _TimeoutTransport(xmlrpc.client.Transport):
 class Ros1SensorStream:
     def __init__(self, *, extra_rules: tuple[SensorMappingRule, ...] = (),
                  profile_fingerprint: DiscoveryFingerprint | None = None,
-                 topic_namespace: str | None = None, timeout_seconds: float = 2.0):
+                 topic_namespace: str | None = None, timeout_seconds: float = 2.0,
+                 interface_topics: tuple[str, ...] = ()):
         self.profile_fingerprint = profile_fingerprint
         self.topic_namespace = topic_namespace
         self._prefix = (topic_namespace or '').rstrip('/')
@@ -48,6 +49,8 @@ class Ros1SensorStream:
         self._thread: threading.Thread | None = None
         self._rospy = None
         self._topics: dict[str, str] | None = None
+        self._interface_topics = frozenset(interface_topics)
+        self._interfaces: dict[str, object] = {}
         self._graph_at = 0.0
         self._graph_error = 'sensor stream has not started'
         self._subscriptions: dict[str, tuple[str, object, object]] = {}
@@ -102,8 +105,25 @@ class Ros1SensorStream:
             raise RuntimeError(reason)
         return dict(topics)
 
+    def _query_interfaces(self, topics: dict[str, str]) -> dict[str, object]:
+        # getTopicTypes also lists subscriber-only topics. Keep direction and
+        # producer identity for the bound interfaces in this background poll.
+        uri = os.environ.get('ROS_MASTER_URI', 'http://localhost:11311')
+        with xmlrpc.client.ServerProxy(uri, transport=_TimeoutTransport(self._rpc_timeout)) as master:
+            code, reason, state = master.getSystemState(self._rospy.get_name())
+        if code != 1:
+            raise RuntimeError(reason)
+        return {
+            "publishers": {name: list(nodes) for name, nodes in state[0]
+                           if name in self._interface_topics and nodes},
+            "subscribers": {name: list(nodes) for name, nodes in state[1]
+                            if name in self._interface_topics and nodes},
+            "types": {name: kind for name, kind in topics.items() if name in self._interface_topics},
+        }
+
     def _refresh_graph(self) -> None:
         topics = self._query_topics()
+        interfaces = self._query_interfaces(topics) if self._interface_topics else {}
         wanted = {topic: kind for topic, kind in topics.items()
                   if (not self._prefix or topic.startswith(self._prefix + '/'))
                   and match_sensor_rule(topic, kind, self._rules) is not None}
@@ -116,6 +136,7 @@ class Ros1SensorStream:
                 if topic not in self._subscriptions:
                     self._samples.pop(topic, None)
             self._topics = topics
+            self._interfaces = interfaces
             self._graph_at = time.monotonic()
             self._graph_error = ''
         for _, _, subscriber in removed:
@@ -168,6 +189,7 @@ class Ros1SensorStream:
             numeric_value=float(numeric) if isinstance(numeric, (int, float)) else None,
             finite_range_count=sum(math.isfinite(value) for value in ranges) if ranges is not None else None,
             frame_id=getattr(header, 'frame_id', None),
+            details={"encoding": getattr(message, "encoding", None)},
         )
         with self._lock:
             subscription = self._subscriptions.get(topic)
@@ -201,4 +223,7 @@ class Ros1SensorStream:
 
     def discover(self) -> SensorDiscoveryReport:
         with self._lock:
-            return self._discovery.discover()
+            report = self._discovery.discover()
+            if not self._interface_topics or report.runtime_fingerprint is None:
+                return report
+            return replace(report, interfaces=self._interfaces)

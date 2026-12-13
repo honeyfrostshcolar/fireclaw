@@ -1,0 +1,50 @@
+{
+  "id": "fireclaw.exploration.terrain-gazebo",
+  "name": "Gazebo terrain exploration",
+  "api_version": "1",
+  "version": "0.1.0",
+  "description": "Bounded frontiers on a simulated multi-ring rescue rover. Requires the isolated terrain training harness.",
+  "entrypoint": "plugin/entrypoint.py",
+  "trust_level": "trusted",
+  "enabled_by_default": false,
+  "capabilities": [
+    "terrain_exploration"
+  ],
+  "skills": [
+    "skills/terrain/SKILL.md"
+  ],
+  "config_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "enabled": {
+        "type": "boolean",
+        "default": false
+      },
+      "point_cloud_topic": {
+        "type": "string",
+        "const": "/fireclaw_lidar/registered"
+      }
+    }
+  },
+  "hardware_requirements": {
+    "explore_lidar_terrain": {
+      "runtime": "Gazebo CPU ray + small_gicp + OctoMap + CMU",
+      "modes": [
+        "simulation"
+      ],
+      "signals": [
+        "point_cloud"
+      ],
+      "runtime_publishers": {
+        "point_cloud": "/fireclaw_lidar/mapper",
+        "/terrain_sim/points": "/gazebo",
+        "/gazebo/model_states": "/gazebo",
+        "/fireclaw_lidar/terrain": "/fireclaw_lidar/analysis",
+        "/fireclaw_lidar/odometry": "/fireclaw_lidar/mapper",
+        "/fireclaw_lidar/preview": "/fireclaw_lidar/planner",
+        "/fireclaw_lidar/map_snapshot": "/fireclaw_lidar/mapper"
+      }
+    }
+  }
+}

@@ -13,7 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from math import hypot
-from typing import Any, Protocol, Sequence
+from typing import Any, Mapping, Protocol, Sequence
 
 import yaml
 
@@ -75,6 +75,9 @@ class Ros1CommandRunner(Protocol):
 class SubprocessRos1CommandRunner:
     """Run backend-owned ROS argv without a shell and with a hard byte cap."""
 
+    def __init__(self, *, environment_overlay: Mapping[str, str] | None = None) -> None:
+        self._environment_overlay = dict(environment_overlay or {})
+
     def run(
         self,
         argv: Sequence[str],
@@ -84,7 +87,7 @@ class SubprocessRos1CommandRunner:
     ) -> BoundedCommandResult:
         command = tuple(str(part) for part in argv)
         started = time.monotonic()
-        environment = dict(os.environ)
+        environment = {**os.environ, **self._environment_overlay}
         environment["PYTHONUNBUFFERED"] = "1"
         try:
             process = subprocess.Popen(

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Collection
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import hashlib
@@ -74,6 +75,7 @@ VALID_READ_KINDS = frozenset({
 VALID_DELIBERATION_OPERATIONS = frozenset({
     "answer_operator",
     "inspect_history",
+    "query_mission_memory",
     "query_world_entities",
     "read_world_evidence",
     "read_context_source",
@@ -94,8 +96,8 @@ HISTORY_PROVIDER_ERRORS = HISTORY_FINALIZATION_ERRORS | frozenset({
     "provider_response_invalid", "provider_api_error", "provider_error",
     "provider_timeout", "provider_fallback_exhausted", "context_budget_exceeded",
 })
-MEMORY_READ_OPERATIONS = frozenset({"inspect_history", "query_world_entities", "read_world_evidence", "read_context_source"})
-MEMORY_OBSERVATION_KINDS = frozenset({"task_history", "shared_world_entities", "world_memory_evidence", "context_source"})
+MEMORY_READ_OPERATIONS = frozenset({"inspect_history", "query_mission_memory", "query_world_entities", "read_world_evidence", "read_context_source"})
+MEMORY_OBSERVATION_KINDS = frozenset({"task_history", "mission_memory_query", "shared_world_entities", "world_memory_evidence", "context_source"})
 
 
 @dataclass(frozen=True)
@@ -220,6 +222,17 @@ class MissionDeliberationDecision:
     history_view: str = "all"
     world_query: dict[str, Any] | None = None
     source_query: dict[str, Any] | None = None
+    memory_tool_name: str | None = None
+    memory_query: dict[str, Any] | None = None
+
+    @classmethod
+    def query_memory(cls, tool_name: str, arguments: dict[str, Any]) -> MissionDeliberationDecision:
+        return cls(
+            operation="query_mission_memory",
+            message=f"Read mission-scoped embodied memory via {tool_name}.",
+            memory_tool_name=str(tool_name),
+            memory_query=dict(arguments),
+        )
 
     @classmethod
     def query_world(cls, arguments: dict[str, Any]) -> MissionDeliberationDecision:
@@ -773,8 +786,18 @@ class MissionDeliberationRuntime:
         proposal_validators: tuple[
             Callable[[MissionPlan], list[str]], ...
         ] = (),
+        allowed_robot_ids: Collection[str] | None = None,
         event_sink: Callable[[str, dict[str, Any]], None] | None = None,
     ) -> MissionDeliberationResult:
+        effective_allowed_robot_ids: frozenset[str] | None = (
+            frozenset(str(rid).strip() for rid in allowed_robot_ids if str(rid).strip())
+            if allowed_robot_ids is not None
+            else (
+                frozenset(entry.robot_id for entry in planner_context.available_robots)
+                if planner_context.available_robots
+                else None
+            )
+        )
         command_hash = hashlib.sha256(command.encode("utf-8")).hexdigest()
         proposal_validator_ids = tuple(
             f"{validator.__module__}:{validator.__qualname__}"
@@ -1049,7 +1072,16 @@ class MissionDeliberationRuntime:
             rejected_plan = next((attempt for attempt in reversed(attempts)
                 if attempt.reason_code in {"invalid_plan_proposal", "invalid_tool_plan"}), None)
             if rejected_plan is not None:
-                validation_errors = tuple(dict.fromkeys((*validation_errors, *rejected_plan.validation_errors)))
+                still_unresolved = _unobserved_unresolved_belief_ids(state_snapshot, observations)
+                rehydrated_errors = [
+                    err
+                    for err in rejected_plan.validation_errors
+                    if still_unresolved
+                    or not err.startswith(
+                        "Mission plan proposal must inspect unresolved environment beliefs before proposal:"
+                    )
+                ]
+                validation_errors = tuple(dict.fromkeys((*validation_errors, *rehydrated_errors)))
             attempt_started = self._monotonic()
             attempt_started_at = self._timestamp()
             emit(
@@ -1679,6 +1711,55 @@ class MissionDeliberationRuntime:
                            tool_arguments_hash=action_hash, observation=tool_observation, errors=validation_errors)
                     return continuing(outcome=outcome, reason_code=result.error_code)
 
+            if decision.operation == "query_mission_memory":
+                query = dict(decision.memory_query or {})
+                tool_name = str(decision.memory_tool_name or "")
+                prior = next(
+                    (
+                        item for item in reversed(observations)
+                        if item.kind == "mission_memory_query"
+                        and item.subject_id == tool_name
+                        and world_query_key(item.data.get("request_query", {})) == world_query_key(query)
+                    ),
+                    None,
+                )
+                if prior is not None and observation_in_context(prior, control):
+                    validation_errors = (
+                        f"This {tool_name} query is already in observations; adjust filters or answer_operator.",
+                    )
+                    record(outcome="rejected", reason_code="repeated_mission_memory_read", errors=validation_errors)
+                    return continuing(outcome="rejected", reason_code="repeated_mission_memory_read")
+                if charged_memory_queries() >= self.limits.max_history_queries:
+                    record(outcome="rejected", reason_code="observation_limit")
+                    return terminal(_MissionLoopTerminal(
+                        status="blocked",
+                        message="Memory query allowance reached.",
+                        planning_result=MissionPlanningResult(
+                            status="blocked", message="Mission memory observation limit reached.",
+                        ),
+                    ))
+                try:
+                    reader = planner_context.mission_memory_reader
+                    if reader is None:
+                        raise ValueError("No authorized mission memory reader is available.")
+                    raw = reader(tool_name, query)
+                    data = {**raw, "request_tool": tool_name, "request_query": query}
+                except (TypeError, ValueError, RuntimeError) as exc:
+                    validation_errors = (str(exc),)
+                    record(outcome="rejected", reason_code="mission_memory_read_denied", errors=validation_errors)
+                    return continuing(outcome="rejected", reason_code="mission_memory_read_denied")
+                observation = MissionStateObservation(
+                    iteration=turn.iteration,
+                    authoritative=False,
+                    kind="mission_memory_query",
+                    subject_id=tool_name,
+                    data=data,
+                )
+                observations.append(observation)
+                validation_errors = ()
+                record(outcome="observed", observation=observation)
+                return continuing(outcome="observed")
+
             if decision.operation in {"query_world_entities", "read_world_evidence", "read_context_source"}:
                 source_read = decision.operation == "read_context_source"
                 query = dict((decision.source_query if source_read else decision.world_query) or {})
@@ -1873,6 +1954,8 @@ class MissionDeliberationRuntime:
                     supersedes_plan_id=supersedes_plan_id,
                     invalidation_evidence_ids=invalidation_evidence_ids,
                     proposal_validators=proposal_validators,
+                    allowed_robot_ids=effective_allowed_robot_ids,
+                    strict_plan_scope=allowed_robot_ids is not None,
                 )
                 emit(
                     "mission_agent.stage.completed",
@@ -2097,6 +2180,8 @@ class MissionDeliberationRuntime:
         proposal_validators: tuple[
             Callable[[MissionPlan], list[str]], ...
         ],
+        allowed_robot_ids: Collection[str] | None = None,
+        strict_plan_scope: bool = False,
     ) -> tuple[
         MissionPlanningResult,
         MissionTaskGraph | None,
@@ -2105,6 +2190,11 @@ class MissionDeliberationRuntime:
         assert decision.planning_result is not None
         accepted_planning_result = decision.planning_result
         task_graph: MissionTaskGraph | None = None
+        allowed_scope: frozenset[str] | None = (
+            frozenset(str(rid).strip() for rid in allowed_robot_ids if str(rid).strip())
+            if allowed_robot_ids is not None
+            else None
+        )
         try:
             if decision.planning_result.graph_proposal is not None:
                 compiled = self.graph_compiler.compile(
@@ -2116,6 +2206,7 @@ class MissionDeliberationRuntime:
                     supersedes_plan_id=supersedes_plan_id,
                     invalidation_evidence_ids=invalidation_evidence_ids,
                     robot_assignments=decision.planning_result.robot_assignments,
+                    allowed_robot_ids=allowed_scope,
                 )
                 task_graph = compiled.task_graph
                 accepted_planning_result = replace(
@@ -2136,6 +2227,19 @@ class MissionDeliberationRuntime:
             assert accepted_planning_result.plan is not None
             accepted_plan = accepted_planning_result.plan
             proposal_errors = []
+            if allowed_scope is not None and (
+                decision.planning_result.graph_proposal is not None or strict_plan_scope
+            ):
+                disallowed_robots = sorted({
+                    subtask.robot_id
+                    for subtask in accepted_plan.subtasks
+                    if subtask.robot_id not in allowed_scope
+                })
+                if disallowed_robots:
+                    proposal_errors.append(
+                        "Mission plan targets robot(s) outside the allowed "
+                        f"robot scope: {disallowed_robots}."
+                    )
             if accepted_plan.command != command:
                 proposal_errors.append(
                     "Mission plan command does not match the authenticated "
@@ -2152,14 +2256,9 @@ class MissionDeliberationRuntime:
                     for error in validator(accepted_plan)
                 )
             proposal_errors = list(dict.fromkeys(proposal_errors))
-            unresolved_belief_ids = sorted(
-                belief.belief_id
-                for belief in state_snapshot.environment_beliefs
-                if belief.status != "confirmed"
-                and not _observations_contain_belief(
-                    observations,
-                    belief.belief_id,
-                )
+            unresolved_belief_ids = _unobserved_unresolved_belief_ids(
+                state_snapshot,
+                observations,
             )
             if unresolved_belief_ids:
                 proposal_errors.append(
@@ -2405,6 +2504,13 @@ class MissionDeliberationRuntime:
                 errors.append("Original context reads require object source_query.")
         elif decision.source_query is not None:
             errors.append("Only original context reads accept source_query.")
+        if decision.operation == "query_mission_memory":
+            if not isinstance(decision.memory_tool_name, str) or not decision.memory_tool_name.strip():
+                errors.append("Mission memory reads require non-empty memory_tool_name.")
+            if not isinstance(decision.memory_query, dict):
+                errors.append("Mission memory reads require object memory_query.")
+        elif decision.memory_tool_name is not None or decision.memory_query is not None:
+            errors.append("Only mission memory reads accept memory_tool_name and memory_query.")
         if decision.history_mission_id is not None and (
             decision.operation != "inspect_history" or not isinstance(decision.history_mission_id, str)
         ):
@@ -2611,6 +2717,22 @@ def _observations_contain_belief(
         observation.kind == "environment_beliefs"
         and _contains_value(observation.data, belief_id)
         for observation in observations
+    )
+
+
+def _unobserved_unresolved_belief_ids(
+    state_snapshot: MissionStateSnapshot,
+    observations: list[MissionStateObservation],
+) -> list[str]:
+    """Return sorted unresolved belief IDs not yet returned via environment_beliefs."""
+    return sorted(
+        belief.belief_id
+        for belief in state_snapshot.environment_beliefs
+        if belief.status != "confirmed"
+        and not _observations_contain_belief(
+            observations,
+            belief.belief_id,
+        )
     )
 
 

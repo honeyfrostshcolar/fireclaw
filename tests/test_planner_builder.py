@@ -127,3 +127,48 @@ def test_build_planner_uses_model_catalog_for_context_budget(tmp_path):
     assert descriptor.context_window == 16384
     assert descriptor.max_tokens == 1024
     assert descriptor.tokenizer_id == "local/tokenizer"
+
+
+def test_build_planner_and_provider_runtime_forward_provider_name_for_openrouter():
+    import httpx
+
+    captured: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-test",
+                "model": "nvidia/nemotron-3.5-super-vl:free",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "{}"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+
+    planner = build_planner(
+        planner_type="llm",
+        provider_base_url="http://127.0.0.1:18080/mission",
+        provider_api_key="test-key",
+        provider_name="openrouter",
+        provider_thinking=False,
+        model="nvidia/nemotron-3.5-super-vl:free",
+    )
+    provider = planner._provider_runtime._provider
+    assert provider._openrouter_reasoning is True
+    provider.transport = httpx.MockTransport(handler)
+    provider.chat_completion(
+        messages=[{"role": "user", "content": "plan"}],
+        model="nvidia/nemotron-3.5-super-vl:free",
+    )
+    assert captured[0]["reasoning"] == {"enabled": False}
+    assert "thinking" not in captured[0]
+
+    runtime = build_provider_runtime(
+        provider_base_url="http://127.0.0.1:18080/r1",
+        provider_api_key="test-key",
+        provider_name="openrouter",
+        provider_thinking=False,
+        model="nvidia/nemotron-3.5-super-vl:free",
+    )
+    assert runtime._provider._openrouter_reasoning is True

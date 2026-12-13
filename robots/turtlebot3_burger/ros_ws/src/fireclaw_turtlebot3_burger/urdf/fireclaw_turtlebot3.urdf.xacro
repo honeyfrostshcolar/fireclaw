@@ -1,15 +1,17 @@
 <?xml version="1.0"?>
 <!-- Robot-owned wrapper: upstream TurtleBot3 files remain unmodified.
      RGB mounting/Gazebo pattern follows ROBOTIS turtlebot3_waffle*.xacro;
-     use gazebo_ros_camera, NOT the Waffle depth/openni plugin.
-     The fixed mount renders the camera, not object/map localization. -->
+     defaults to gazebo_ros_camera (depth_camera:=false) for RGB-only tests,
+     and supports opt-in depth_camera:=true using libgazebo_ros_openni_kinect.so
+     for aligned simulation depth grounding. -->
 <robot name="fireclaw_turtlebot3" xmlns:xacro="http://ros.org/wiki/xacro">
   <xacro:arg name="model" default="burger"/>
   <xacro:arg name="rgb_camera" default="true"/>
+  <xacro:arg name="depth_camera" default="false"/>
   <xacro:arg name="robot_namespace" default="/"/>
   <xacro:include filename="$(find turtlebot3_description)/urdf/turtlebot3_$(arg model).urdf.xacro"/>
   <!-- Waffle models already own camera links; this add-on is Burger-only. -->
-  <xacro:if value="${'$(arg model)' == 'burger' and '$(arg rgb_camera)' == 'true'}">
+  <xacro:if value="${'$(arg model)' == 'burger' and ('$(arg rgb_camera)' == 'true' or '$(arg depth_camera)' == 'true')}">
     <link name="fireclaw_camera_link">
       <visual>
         <geometry><box size="0.025 0.04 0.025"/></geometry>
@@ -29,25 +31,55 @@
       <parent link="fireclaw_camera_link"/><child link="fireclaw_camera_optical_frame"/>
       <origin xyz="0 0 0" rpy="-1.57079632679 0 -1.57079632679"/>
     </joint>
-    <gazebo reference="fireclaw_camera_link">
-      <sensor type="camera" name="fireclaw_rgb_camera">
-        <always_on>true</always_on>
-        <update_rate>5</update_rate>
-        <visualize>false</visualize>
-        <camera>
-          <horizontal_fov>1.3439</horizontal_fov>
-          <image><width>640</width><height>480</height><format>R8G8B8</format></image>
-          <clip><near>0.03</near><far>30</far></clip>
-        </camera>
-        <plugin name="fireclaw_rgb_camera_controller" filename="libgazebo_ros_camera.so">
-          <robotNamespace>$(arg robot_namespace)</robotNamespace>
-          <cameraName>camera</cameraName>
-          <imageTopicName>image_raw</imageTopicName>
-          <cameraInfoTopicName>camera_info</cameraInfoTopicName>
-          <frameName>fireclaw_camera_optical_frame</frameName>
-          <updateRate>5</updateRate>
-        </plugin>
-      </sensor>
-    </gazebo>
+    <xacro:if value="${'$(arg depth_camera)' == 'true'}">
+      <gazebo reference="fireclaw_camera_link">
+        <sensor type="depth" name="fireclaw_rgbd_camera">
+          <always_on>true</always_on>
+          <update_rate>5</update_rate>
+          <visualize>false</visualize>
+          <camera>
+            <horizontal_fov>1.3439</horizontal_fov>
+            <image><width>640</width><height>480</height><format>R8G8B8</format></image>
+            <clip><near>0.03</near><far>30</far></clip>
+          </camera>
+          <plugin name="fireclaw_rgbd_camera_controller" filename="libgazebo_ros_openni_kinect.so">
+            <robotNamespace>$(arg robot_namespace)</robotNamespace>
+            <cameraName>camera</cameraName>
+            <alwaysOn>true</alwaysOn>
+            <updateRate>5</updateRate>
+            <imageTopicName>image_raw</imageTopicName>
+            <cameraInfoTopicName>camera_info</cameraInfoTopicName>
+            <depthImageTopicName>depth/image_raw</depthImageTopicName>
+            <depthImageCameraInfoTopicName>depth/camera_info</depthImageCameraInfoTopicName>
+            <pointCloudTopicName>depth/points</pointCloudTopicName>
+            <frameName>fireclaw_camera_optical_frame</frameName>
+            <pointCloudCutoff>0.15</pointCloudCutoff>
+            <pointCloudCutoffMax>5.0</pointCloudCutoffMax>
+          </plugin>
+        </sensor>
+      </gazebo>
+    </xacro:if>
+    <xacro:unless value="${'$(arg depth_camera)' == 'true'}">
+      <gazebo reference="fireclaw_camera_link">
+        <sensor type="camera" name="fireclaw_rgb_camera">
+          <always_on>true</always_on>
+          <update_rate>5</update_rate>
+          <visualize>false</visualize>
+          <camera>
+            <horizontal_fov>1.3439</horizontal_fov>
+            <image><width>640</width><height>480</height><format>R8G8B8</format></image>
+            <clip><near>0.03</near><far>30</far></clip>
+          </camera>
+          <plugin name="fireclaw_rgb_camera_controller" filename="libgazebo_ros_camera.so">
+            <robotNamespace>$(arg robot_namespace)</robotNamespace>
+            <cameraName>camera</cameraName>
+            <imageTopicName>image_raw</imageTopicName>
+            <cameraInfoTopicName>camera_info</cameraInfoTopicName>
+            <frameName>fireclaw_camera_optical_frame</frameName>
+            <updateRate>5</updateRate>
+          </plugin>
+        </sensor>
+      </gazebo>
+    </xacro:unless>
   </xacro:if>
 </robot>

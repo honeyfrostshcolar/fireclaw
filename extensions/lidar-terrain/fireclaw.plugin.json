@@ -1,0 +1,80 @@
+{
+  "id": "fireclaw.lidar.terrain",
+  "name": "LiDAR mapping and terrain previews",
+  "version": "0.1.0",
+  "description": "ROS1 simulation and replay only. Local mapping, obstacle costs and non-actuating path previews.",
+  "api_version": "1",
+  "entrypoint": "plugin/entrypoint.py",
+  "runtime": "fireclaw.runtime.json",
+  "trust_level": "trusted",
+  "enabled_by_default": false,
+  "hardware_requirements": {
+    "save_lidar_map": {
+      "runtime": "small_gicp + OctoMap",
+      "modes": [
+        "simulation"
+      ],
+      "signals": [
+        "point_cloud"
+      ],
+      "runtime_publishers": {
+        "point_cloud": "/fireclaw_lidar/mapper",
+        "/fireclaw_lidar/map_snapshot": "/fireclaw_lidar/mapper"
+      }
+    },
+    "inspect_lidar_terrain": {
+      "runtime": "CMU terrain analysis + pointcloud_to_laserscan",
+      "modes": [
+        "simulation"
+      ],
+      "signals": [
+        "point_cloud"
+      ],
+      "runtime_publishers": {
+        "point_cloud": "/fireclaw_lidar/mapper",
+        "/fireclaw_lidar/terrain": "/fireclaw_lidar/analysis",
+        "/fireclaw_lidar/scan": "/fireclaw_lidar/projection"
+      }
+    },
+    "preview_terrain_path": {
+      "runtime": "CMU terrain-aware local planner",
+      "modes": [
+        "simulation"
+      ],
+      "signals": [
+        "point_cloud"
+      ],
+      "runtime_publishers": {
+        "point_cloud": "/fireclaw_lidar/mapper",
+        "/fireclaw_lidar/terrain": "/fireclaw_lidar/analysis",
+        "/fireclaw_lidar/preview": "/fireclaw_lidar/planner"
+      }
+    }
+  },
+  "capabilities": [
+    "lidar_mapping",
+    "terrain_observation",
+    "terrain_preview"
+  ],
+  "skills": [
+    "skills/lidar-terrain/SKILL.md"
+  ],
+  "config_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "enabled": {
+        "type": "boolean",
+        "default": false
+      },
+      "point_cloud_topic": {
+        "type": "string",
+        "pattern": "^(/[A-Za-z0-9_]+)*/fireclaw_lidar/registered$"
+      },
+      "output_dir": {
+        "type": "string",
+        "minLength": 1
+      }
+    }
+  }
+}

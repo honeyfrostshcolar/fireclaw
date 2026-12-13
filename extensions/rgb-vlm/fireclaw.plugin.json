@@ -7,6 +7,14 @@
   "entrypoint": "plugin/entrypoint.py",
   "trust_level": "builtin",
   "enabled_by_default": false,
+  "hardware_requirements": {
+    "capture_scene": {
+      "runtime": "rgb-vlm",
+      "modes": ["simulation"],
+      "signals": ["rgb_image"],
+      "conditional_signals": {"depth_grounding_enabled": ["depth_image", "camera_info"]}
+    }
+  },
   "capabilities": ["rgb_observation", "image_only_entity_memory"],
   "skills": ["skills/visual-observation"],
   "config_schema": {
@@ -26,7 +34,29 @@
       "max_archive_images": {"type": "integer", "default": 2000},
       "max_frame_age_seconds": {"type": "number", "default": 3},
       "end_grace_seconds": {"type": "number", "default": 40},
-      "failure_backoff_seconds": {"type": "number", "default": 30}
+      "failure_backoff_seconds": {"type": "number", "default": 30},
+      "depth_grounding_enabled": {"type": "boolean", "default": false},
+      "depth_topic": {"type": "string", "default": "/camera/depth/image_raw"},
+      "camera_info_topic": {"type": "string", "default": "/camera/depth/camera_info"},
+      "map_frame": {"type": "string", "default": "map"},
+      "depth_min_range_m": {"type": "number", "default": 0.15},
+      "depth_max_range_m": {"type": "number", "default": 5.0},
+      "max_sync_delta_seconds": {"type": "number", "default": 0.5},
+      "max_tf_age_seconds": {"type": "number", "default": 1.0},
+      "min_valid_depth_ratio": {"type": "number", "default": 0.2},
+      "roi_inner_margin_ratio": {"type": "number", "default": 0.2},
+      "max_depth_iqr_m": {"type": "number"},
+      "max_depth_sync_yaw_rad": {"type": "number"},
+      "interaction_analysis_enabled": {"type": "boolean", "default": false},
+      "interaction_match_radius_m": {"type": "number", "default": 1.5},
+      "dynamic_invalidation_enabled": {"type": "boolean", "default": false},
+      "revisit_miss_threshold": {"type": "integer", "default": 2},
+      "visibility_edge_margin_ratio": {"type": "number", "default": 0.08},
+      "visibility_occlusion_margin_m": {"type": "number", "default": 0.25},
+      "min_revisit_miss_interval_seconds": {"type": "number", "default": 1.0},
+      "revisit_match_spatial_margin_m": {"type": "number", "default": 0.75},
+      "keyframe_reinspection_enabled": {"type": "boolean", "default": false},
+      "max_reinspection_frames": {"type": "integer", "default": 3}
     }
   }
 }

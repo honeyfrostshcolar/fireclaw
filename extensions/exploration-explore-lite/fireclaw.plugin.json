@@ -1,0 +1,30 @@
+{
+  "id": "fireclaw.exploration.explore-lite",
+  "name": "Explore Lite autonomous exploration",
+  "version": "0.1.0",
+  "description": "Bounded single-robot frontier exploration and live map export in ROS1 Gazebo.",
+  "api_version": "1",
+  "entrypoint": "plugin/entrypoint.py",
+  "trust_level": "trusted",
+  "enabled_by_default": false,
+  "hardware_requirements": {
+    "explore_unknown_area": {
+      "runtime": "gmapping + explore_lite + move_base",
+      "modes": ["simulation"],
+      "signals": ["laser_scan", "odometry", "navigation_status"],
+      "map": "online_grid",
+      "map_publisher": "/slam_gmapping",
+      "fixed_topics": true
+    }
+  },
+  "capabilities": ["frontier_exploration"],
+  "skills": ["skills/exploration/SKILL.md"],
+  "config_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "enabled": {"type": "boolean", "default": false},
+      "output_dir": {"type": "string", "minLength": 1, "default": "exploration-maps"}
+    }
+  }
+}

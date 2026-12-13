@@ -1,11 +1,13 @@
 """MissionGateway server assembly and lifecycle management."""
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import math
 import signal
 import sys
+import webbrowser
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -79,6 +81,7 @@ def start_server(
     planner_max_output_tokens: int = 3072,
     plugin_paths: tuple[str, ...] | None = None,
     plugin_configs: dict[str, dict[str, Any]] | None = None,
+    provider_name: str | None = None,
     provider_base_url: str | None = None,
     provider_api_key: str | None = None,
     provider_timeout_seconds: float = 60.0,
@@ -106,6 +109,7 @@ def start_server(
     deployment_config: dict[str, Any] | None = None,
     active_profile_path: str | Path | None = None,
     deployment_receipt_path: str | Path | None = None,
+    resume_dispatches: bool = True,
 ) -> MissionGateway:
     """Assemble and start the MissionGateway HTTP server.
 
@@ -149,6 +153,7 @@ def start_server(
     planner = build_planner(
         planner_type=planner_type,
         max_output_tokens=planner_max_output_tokens,
+        provider_name=provider_name,
         provider_base_url=provider_base_url,
         provider_api_key=provider_api_key,
         provider_timeout_seconds=provider_timeout_seconds,
@@ -216,13 +221,14 @@ def start_server(
         role="operator",
         planner=planner,
         subagent_client=robot_client,
+        resume_dispatches=resume_dispatches,
         source="serve",
         mission_deliberation_limits=MissionDeliberationLimits(
-            max_iterations=4,
+            max_iterations=8,
             timeout_seconds=planning_timeout_seconds,
             # Follow-up questions ("what happened?") legitimately inspect
             # several frozen-state views in one deliberation.
-            max_observations=6,
+            max_observations=8,
         ),
         mission_scheduler_config=MissionSchedulerConfig(
             group_timeout_seconds=mission_group_timeout_seconds,
@@ -303,6 +309,7 @@ def run_server_blocking(
     planner_max_output_tokens: int = 3072,
     plugin_paths: tuple[str, ...] | None = None,
     plugin_configs: dict[str, dict[str, Any]] | None = None,
+    provider_name: str | None = None,
     provider_base_url: str | None = None,
     provider_api_key: str | None = None,
     provider_timeout_seconds: float = 60.0,
@@ -330,50 +337,65 @@ def run_server_blocking(
     deployment_config: dict[str, Any] | None = None,
     active_profile_path: str | Path | None = None,
     deployment_receipt_path: str | Path | None = None,
-) -> None:
+    station_browser: bool | None = None,
+) -> int:
     """Start the server and block until interrupted (Ctrl+C)."""
-    gw = start_server(
-        adapter=adapter,
-        ros1_config=ros1_config,
-        host=host,
-        port=port,
-        api_token=api_token,
-        robot_gateway_api_token=robot_gateway_api_token,
-        tls=tls,
-        robot_gateway_tls=robot_gateway_tls,
-        network_policy=network_policy,
-        planner_type=planner_type,
-        planner_max_output_tokens=planner_max_output_tokens,
-        plugin_paths=plugin_paths,
-        plugin_configs=plugin_configs,
-        provider_base_url=provider_base_url,
-        provider_api_key=provider_api_key,
-        provider_timeout_seconds=provider_timeout_seconds,
-        provider_thinking=provider_thinking,
-        mission_planning_timeout_seconds=mission_planning_timeout_seconds,
-        model=model,
-        model_catalog_path=model_catalog_path,
-        llm_trace_path=llm_trace_path,
-        data_dir=data_dir,
-        robot_agent_enabled=robot_agent_enabled,
-        robot_agent_planner=robot_agent_planner,
-        robot_agent_provider_base_url=robot_agent_provider_base_url,
-        robot_agent_provider_api_key=robot_agent_provider_api_key,
-        robot_agent_model=robot_agent_model,
-        robot_agent_model_catalog_path=robot_agent_model_catalog_path,
-        robot_profiles=robot_profiles,
-        mission_group_timeout_seconds=mission_group_timeout_seconds,
-        planning_dialogue_max_rounds=planning_dialogue_max_rounds,
-        planning_dialogue_ttl_seconds=planning_dialogue_ttl_seconds,
-        embodied_runtime_mode=embodied_runtime_mode,
-        world_scope=world_scope,
-        memory_replication=memory_replication,
-        memory_rag=memory_rag,
-        external_knowledge_rag=external_knowledge_rag,
-        deployment_config=deployment_config,
-        active_profile_path=active_profile_path,
-        deployment_receipt_path=deployment_receipt_path,
-    )
+    try:
+        gw = start_server(
+            adapter=adapter,
+            ros1_config=ros1_config,
+            host=host,
+            port=port,
+            api_token=api_token,
+            robot_gateway_api_token=robot_gateway_api_token,
+            tls=tls,
+            robot_gateway_tls=robot_gateway_tls,
+            network_policy=network_policy,
+            planner_type=planner_type,
+            planner_max_output_tokens=planner_max_output_tokens,
+            plugin_paths=plugin_paths,
+            plugin_configs=plugin_configs,
+            provider_name=provider_name,
+            provider_base_url=provider_base_url,
+            provider_api_key=provider_api_key,
+            provider_timeout_seconds=provider_timeout_seconds,
+            provider_thinking=provider_thinking,
+            mission_planning_timeout_seconds=mission_planning_timeout_seconds,
+            model=model,
+            model_catalog_path=model_catalog_path,
+            llm_trace_path=llm_trace_path,
+            data_dir=data_dir,
+            robot_agent_enabled=robot_agent_enabled,
+            robot_agent_planner=robot_agent_planner,
+            robot_agent_provider_base_url=robot_agent_provider_base_url,
+            robot_agent_provider_api_key=robot_agent_provider_api_key,
+            robot_agent_model=robot_agent_model,
+            robot_agent_model_catalog_path=robot_agent_model_catalog_path,
+            robot_profiles=robot_profiles,
+            mission_group_timeout_seconds=mission_group_timeout_seconds,
+            planning_dialogue_max_rounds=planning_dialogue_max_rounds,
+            planning_dialogue_ttl_seconds=planning_dialogue_ttl_seconds,
+            embodied_runtime_mode=embodied_runtime_mode,
+            world_scope=world_scope,
+            memory_replication=memory_replication,
+            memory_rag=memory_rag,
+            external_knowledge_rag=external_knowledge_rag,
+            deployment_config=deployment_config,
+            active_profile_path=active_profile_path,
+            deployment_receipt_path=deployment_receipt_path,
+            resume_dispatches=station_browser is None,
+        )
+    except (OSError, ValueError) as exc:
+        if station_browser is None:
+            raise
+        if isinstance(exc, OSError) and exc.errno == errno.EADDRINUSE:
+            print(
+                f"上位机端口 {port} 已被占用。请关闭已有窗口，或运行 fireclaw station --port 8767。",
+                file=sys.stderr,
+            )
+        else:
+            print(f"上位机启动未完成。{exc}", file=sys.stderr)
+        return 2
 
     shutdown_requested = False
 
@@ -394,6 +416,16 @@ def run_server_blocking(
     print("   Press Ctrl+C to stop.\n")
 
     try:
+        if station_browser is not None:
+            console_url = f"{gw.base_url}/console"
+            print(f"上位机控制台 {console_url}（按 Ctrl+C 关闭）", flush=True)
+            if station_browser:
+                try:
+                    opened = webbrowser.open(console_url)
+                except (OSError, webbrowser.Error):
+                    opened = False
+                if not opened:
+                    print("请在浏览器中打开上面的地址。", file=sys.stderr)
         while gw._server is not None:
             gw._thread.join(timeout=1.0)
     except KeyboardInterrupt:
@@ -401,3 +433,4 @@ def run_server_blocking(
     finally:
         gw.stop()
         print("Gateway stopped.")
+    return 0

@@ -192,6 +192,14 @@ class FireClawAgent:
             plugin_host=self.plugin_host,
         )
         self.bind_plugin_physical_capabilities(replace=False)
+        self._hardware_tools = frozenset(
+            name
+            for candidate in (self.extension_report.discovered if self.extension_report else ())
+            for name in candidate.manifest.hardware_requirements
+            if not self.dry_run and getattr(self.robot, "mode", "") == "ros1"
+            and (owner := self.plugin_host.get("physical_capability", name)) is not None
+            and owner.owner_plugin_id == candidate.manifest.plugin_id
+        )
         self.capability_policy = CapabilityPolicyPipeline(
             plugin_host=self.plugin_host,
             registry=self.registry,
@@ -327,6 +335,7 @@ class FireClawAgent:
                 else {}
             ),
             robot_profile=self.capability_robot_profile,
+            hardware_tools=self._hardware_tools,
             runtime_state=CapabilityRuntimeState.from_values(
                 robot_state,
                 emergency_stop_active=self._resource_admission_closed(),
@@ -907,6 +916,15 @@ class FireClawAgent:
                 operation_id=operation_id,
             )
         )
+        post_robot_state_object = self._get_robot_state()
+        post_environment_state_object = self._get_environment_state()
+        post_evidence_event_ids: list[str] = []
+        if execution_result is not None:
+            post_snapshot = self._record_robot_snapshot(
+                post_robot_state_object,
+                post_environment_state_object,
+            )
+            post_evidence_event_ids = list(post_snapshot.evidence_event_ids)
         payload = {
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "command": command,
@@ -929,12 +947,13 @@ class FireClawAgent:
                 safety_decision,
                 verified_authorization,
             ),
-            "robot_state": self._state_snapshot(self._get_robot_state()),
+            "robot_state": self._state_snapshot(post_robot_state_object),
             "environment_state": self._state_snapshot(
-                self._get_environment_state()
+                post_environment_state_object
             ),
             "memory_snapshot": {
                 "evidence_event_ids": list(memory_snapshot.evidence_event_ids),
+                "post_evidence_event_ids": post_evidence_event_ids,
                 "recorded": self._robot_memory_recorder is not None,
             },
             "structured_task": structured_task.to_dict(),
