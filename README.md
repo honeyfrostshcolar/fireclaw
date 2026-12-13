@@ -14,6 +14,8 @@
 
 </div>
 
+> **准备连接小车？** 先看[小车与上位机配对测试指南](docs/getting-started/vehicle-pairing.md)，下载[局域网配对预览版](https://github.com/honeyfrostshcolar/fireclaw/releases/tag/v0.1.0-pairing-preview.20261213)。上位机可以先装，等小车就绪再配对。配对后只能查看车辆和传感器状态。
+
 > [!WARNING]
 > FireClaw 当前是研究原型，不是经过认证的消防控制系统。任何真实机器人、传感器、急停链路和物理 Tool 都必须经过具体平台与现场验收。
 
