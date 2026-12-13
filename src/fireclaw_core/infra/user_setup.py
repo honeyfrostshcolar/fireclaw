@@ -698,6 +698,8 @@ def handle_setup(
             if vehicle_link and not terminal:
                 raise ValueError("请在小车的交互式终端打开配对窗口，配对码不能输出到日志。")
             if not args.json:
+                if pairing:
+                    print("\n车端 1/3　检查硬件与传感器（只读）", file=out)
                 print("正在识别设备并检查数据，请稍候…", file=out, flush=True)
             result = _auto_vehicle_setup(args.runtime_root)
             if args.json:
@@ -707,6 +709,7 @@ def handle_setup(
                 if pairing and terminal:
                     from fireclaw_core.infra.pairing_setup import run_vehicle_link
 
+                    print("\n车端 2/3　开启只读通信。即使传感器待确认，也可以先配对。", file=out)
                     run_vehicle_link(args.runtime_root, result["vehicle_adaptation"], out=out,
                                      local_only=local_only)
             return 0
@@ -721,6 +724,9 @@ def handle_setup(
                 if station is None:
                     print("已取消配对，原有连接未改变。", file=out)
                     return 0
+                from fireclaw_core.infra.onboarding import remember_role
+
+                remember_role(station.home.parent, "station", local_only=local_only)
             else:
                 station_profile, token = read_station_inputs(
                     profile_path=args.profile, interactive=interactive, input_fn=input_fn, out=out,

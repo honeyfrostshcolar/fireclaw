@@ -124,7 +124,8 @@ def save_verified_connection(connection: StationConnection) -> StationConnection
     return connection
 
 
-def load_station_connection(runtime_root: Path | None = None) -> StationConnection:
+def station_record(runtime_root: Path | None = None) -> dict[str, Any]:
+    """Read the local connection pointer without opening a socket or a secret."""
     home = _station_home(runtime_root)
     state_path = home / "connection.json"
     if state_path.is_symlink() or not state_path.is_file():
@@ -141,6 +142,30 @@ def load_station_connection(runtime_root: Path | None = None) -> StationConnecti
     path = Path(state["profile_path"])
     if path.is_symlink() or not path.is_file() or sha256_file(path) != state["profile_sha256"]:
         raise ValueError("上位机配置已移动或变更。请使用部署人员交付的配置重新设置。")
+    return state
+
+
+def forget_observer(runtime_root: Path, expected_sha: str) -> None:
+    """Forget only the selected read-only station credential, never a deployment."""
+    home = _station_home(runtime_root)
+    record = station_record(runtime_root)
+    if record.get("observer") is not True or record["profile_sha256"] != expected_sha:
+        raise ValueError("配对已更改或当前使用部署配置，请重新检查。")
+    profile = Path(record["profile_path"])
+    if profile.parent.parent != home / "paired" or profile.parent.is_symlink():
+        raise ValueError("配对记录路径无效。")
+    store = _station_secrets(home, expected_sha)
+    if store.get_secret(_TOKEN_ENV, env_fallback=False) and not store.delete_secret(_TOKEN_ENV):
+        raise OSError("Could not remove the station credential")
+    if station_record(runtime_root) != record:
+        raise ValueError("配对已更改，请重新检查。")
+    (home / "connection.json").unlink()
+
+
+def load_station_connection(runtime_root: Path | None = None) -> StationConnection:
+    home = _station_home(runtime_root)
+    state = station_record(runtime_root)
+    path = Path(state["profile_path"])
     secrets = _station_secrets(home, state["profile_sha256"])
     token = secrets.get_secret(_TOKEN_ENV, env_fallback=False)
     if state.get("observer") is True:

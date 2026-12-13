@@ -10,12 +10,15 @@ KNOWN_SUBCOMMANDS = {
     "security-audit", "serve", "mission", "robot-gateway", "robot-profile",
     "profile", "deploy", "status", "doctor", "recover", "hardware-safety",
     "fault-test", "setup", "station", "start", "stop", "open", "help", "errors",
+    "onboard", "ai", "devices", "diagnose",
 }
 
 
 def main() -> int:
     args = sys.argv[1:]
     if not args:
+        if sys.stdin.isatty() and sys.stdout.isatty():
+            return _mission_main(["onboard", "--resume"])
         return _mission_main()
     # --demo is an agent_cli flag, not a mission_cli subcommand
     if "--demo" in args:

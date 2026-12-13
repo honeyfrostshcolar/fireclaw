@@ -41,6 +41,9 @@ CANCEL_SUCCESS_STATUSES = {"cancel_requested", "already_terminal", "empty"}
 
 CORE_COMMAND_NAMES: list[str] = [
     "setup",
+    "ai",
+    "devices",
+    "diagnose",
     "station",
     "start",
     "open",
@@ -49,7 +52,7 @@ CORE_COMMAND_NAMES: list[str] = [
 ]
 
 CORE_COMMAND_DESCRIPTIONS: dict[str, str] = {
-    "setup": "首次配置向导（仿真、车端、上位机） / Configure simulation, vehicle, or station.",
+    "setup": "分步设置（上位机、车端或仿真） / Configure simulation, vehicle, or station.",
     "station": "打开已连接车端的上位机控制台 / Open the operator station.",
     "start": "启动当前 Profile 的 Supervisor/Gateway 守护进程（不证明机器人 ready） / Start the FireClaw supervisor/gateway background daemon.",
     "open": "打开操作员控制台 / Gateway 界面 / Open or show the FireClaw operator web console URL.",
@@ -58,6 +61,7 @@ CORE_COMMAND_DESCRIPTIONS: dict[str, str] = {
 }
 
 ADVANCED_COMMAND_NAMES: list[str] = [
+    "onboard",
     "approval",
     "cancel",
     "corrections",
@@ -365,6 +369,20 @@ def build_parser(show_all: bool = False, prog: str = "fireclaw") -> FireClawArgu
         parser_class=argparse.ArgumentParser,
     )
     parser._subparsers_action = subparsers
+
+    for action, description in (
+        ("onboard", "按角色引导首次使用 / Guided setup."),
+        ("ai", "配置模型、文字问答与虚拟车规划预览 / Configure and test AI."),
+        ("devices", "管理上位机的只读配对 / Manage paired vehicles."),
+        ("diagnose", "检查本机与接入条件 / Check local setup."),
+    ):
+        guided = subparsers.add_parser(action, help=description, description=description)
+        guided.add_argument("--runtime-root", type=Path, default=None)
+        if action == "onboard":
+            guided.add_argument("--resume", action="store_true", help="Resume the last device role.")
+        if action in {"onboard", "devices"}:
+            guided.add_argument("--no-browser", action="store_true")
+            guided.add_argument("--local-only", action="store_true", help="Use loopback pairing only.")
 
     setup = subparsers.add_parser(
         "setup",
@@ -1326,9 +1344,24 @@ def main(argv: list[str] | None = None) -> int:
                 parser.show_all = True
             parser.print_help()
             return 0
+    if args.command_name == "ai":
+        from fireclaw_core.infra.ai_setup import handle_ai
+
+        return handle_ai(args.runtime_root)
+    if args.command_name in {"onboard", "devices", "diagnose"}:
+        from fireclaw_core.infra.onboarding import handle_onboarding
+
+        return handle_onboarding(args)
     if args.command_name == "setup":
         from fireclaw_core.infra.user_setup import handle_setup
 
+        if (sys.stdin.isatty() and sys.stdout.isatty() and not any((
+            args.mode, args.profile, args.vehicle_link, args.auto_vehicle, args.hardware_only,
+            args.no_start, args.no_deploy, args.json, args.source_root, args.simulation_bundle,
+        ))):
+            from fireclaw_core.infra.onboarding import handle_onboarding
+
+            return handle_onboarding(args)
         return handle_setup(args)
     station_connection = None
     open_station_browser = False

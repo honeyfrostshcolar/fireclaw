@@ -168,17 +168,22 @@ def run_vehicle_link(runtime_root: Path | None, report: dict[str, Any], *,
     with _exclusive_vehicle(home):
         link = VehicleLink(home, report, bind="127.0.0.1" if local_only else "")
         with link.serving():
+            from fireclaw_core.infra.onboarding import remember_role
+
+            remember_role(root, "vehicle", local_only=local_only)
+
             def display_code() -> None:
                 print(f"配对码  {link.window.renew()}  （5 分钟有效，仅可使用一次）", file=out, flush=True)
 
             print(f"\n只读通信服务已启动\n车辆名称  {link.identity.name}", file=out)
             hosts = [ip for ip in link.addresses if ip != "127.0.0.1"]
             print("车端地址  " + ("、".join(hosts) or "仅限本机，请连接局域网后重新打开"), file=out)
+            print("\n车端 3/3　等待上位机连接。请勿分享配对码或将窗口截图发给他人。", file=out)
             if link.window.paired:
                 print("已保存上位机配对，等待自动重连。", file=out)
             else:
                 display_code()
-                print("请在上位机选 3，核对名称后输入配对码。", file=out)
+                print("请在上位机选 3，按向导搜索小车，核对名称后输入配对码。", file=out)
             print("保持此窗口打开。输入 R 并回车换码，换配成功会替换旧上位机。"
                   "输入 Q 并回车退出。", file=out, flush=True)
             stop = threading.Event()
