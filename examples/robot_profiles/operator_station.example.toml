@@ -1,0 +1,32 @@
+# Deployment staff replace these values with the commissioned vehicle's identity
+# and capabilities. Keep credentials outside the Profile.
+[robot]
+id = "vehicle-1"
+base_url = "https://vehicle-1.example.invalid:8765"
+adapter = "ros1"
+data_dir = "vehicle-data"
+capabilities = ["navigation", "patrol", "emergency_stop"]
+enabled_skills = ["navigate_to_point"]
+llm_exposed_skills = ["navigate_to_point"]
+
+# The deployment type and declared ROS distribution describe the vehicle.
+[deployment]
+mode = "real"
+
+[deployment.ros1]
+distro = "noetic"
+
+[plugins]
+paths = ["extensions"]
+selected = ["fireclaw.navigation.move-base"]
+
+[planner]
+type = "deterministic"
+
+[mission]
+embodied_runtime_mode = "real"
+
+[mission.robot_gateway_tls]
+ca_file = "certs/vehicle-ca.pem"
+# cert_file = "certs/station-client.pem"
+# key_file = "certs/station-client.key"
