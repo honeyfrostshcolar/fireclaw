@@ -292,6 +292,18 @@ def adapt_vehicle_inputs(
     return report
 
 
+def reading_detail(values: Mapping[str, Any]) -> str:
+    if "percent" in values:
+        return f"电量 {values['percent']}%"
+    if "points" in values:
+        return f"每帧 {values['points']} 个点"
+    if "width" in values:
+        return f"{values['width']} × {values['height']}"
+    if "range_max_m" in values:
+        return f"标称量程上限 {values['range_max_m']} 米"
+    return "数据在更新"
+
+
 def write_vehicle_adaptation(report: Mapping[str, Any], *, out: TextIO) -> None:
     print("车端硬件检查 · 自动接入", file=out)
     interfaces = report.get("interface_counts", {})
@@ -305,16 +317,7 @@ def write_vehicle_adaptation(report: Mapping[str, Any], *, out: TextIO) -> None:
     if report.get("reason"):
         print(_HINTS[report["reason"]], file=out)
     for role, values in report["readings"].items():
-        detail = "数据在更新"
-        if "percent" in values:
-            detail = f"电量 {values['percent']}%"
-        elif "points" in values:
-            detail = f"每帧 {values['points']} 个点"
-        elif "width" in values:
-            detail = f"{values['width']} × {values['height']}"
-        elif "range_max_m" in values:
-            detail = f"标称量程上限 {values['range_max_m']} 米"
-        print(f"已接入  {_LABELS[role]}  {detail}", file=out)
+        print(f"已接入  {_LABELS[role]}  {reading_detail(values)}", file=out)
     for role, reason in report["pending"].items():
         print(f"待确认  {_LABELS[role]}  {_HINTS[reason]}", file=out)
     for role in report.get("removed", []):

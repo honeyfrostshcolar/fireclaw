@@ -383,6 +383,14 @@ def build_parser(show_all: bool = False, prog: str = "fireclaw") -> FireClawArgu
         help="Validate and activate an existing Profile instead of generating one.",
     )
     setup.add_argument(
+        "--vehicle-link", action="store_true",
+        help="Open the interactive vehicle pairing and read-only status service.",
+    )
+    setup.add_argument(
+        "--local-only", action="store_true",
+        help="Restrict setup pairing and discovery to this computer for two-terminal tests.",
+    )
+    setup.add_argument(
         "--auto-vehicle",
         action="store_true",
         help="Discover and connect read-only vehicle sensors without manual configuration.",
@@ -421,7 +429,7 @@ def build_parser(show_all: bool = False, prog: str = "fireclaw") -> FireClawArgu
     setup.add_argument(
         "--no-start",
         action="store_true",
-        help="Save setup without starting the simulation or station Gateway.",
+        help="Do not start a vehicle, simulation or station service after setup.",
     )
     setup.add_argument(
         "--no-browser",
@@ -1336,6 +1344,10 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         open_station_browser = not args.no_browser
         print(f"已核验车端 {station_connection.robot.robot_id}。", flush=True)
+        if station_connection.observer:
+            from fireclaw_core.infra.observer_console import serve_observer
+
+            return serve_observer(station_connection, port=args.port, browser=open_station_browser)
         args = parser.parse_args(station_connection.serve_arguments(port=args.port))
     if args.command_name == "start":
         return handle_start(args)

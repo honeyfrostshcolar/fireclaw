@@ -630,9 +630,19 @@ def handle_setup(
     out = sys.stdout if out is None else out
     mode = None
     hardware_snapshot = None
+    pairing = False
     try:
         hardware_only = getattr(args, "hardware_only", False)
-        auto_vehicle = getattr(args, "auto_vehicle", False)
+        vehicle_link = getattr(args, "vehicle_link", False)
+        local_only = getattr(args, "local_only", False)
+        auto_vehicle = getattr(args, "auto_vehicle", False) or vehicle_link
+        if vehicle_link and (args.json or getattr(args, "auto_vehicle", False)
+                             or getattr(args, "no_start", False)):
+            raise FireClawSetupError(
+                "Interactive pairing requires a vehicle terminal.",
+                code="vehicle_link_mode_invalid",
+                operator_action="请在小车终端运行 ./fireclaw setup 选择 2。",
+            )
         if auto_vehicle and (hardware_only or args.mode not in {None, "real"}
                              or args.profile is not None or getattr(args, "simulation_bundle", None)):
             raise FireClawSetupError(
@@ -683,6 +693,10 @@ def handle_setup(
         if auto_vehicle or (mode == "real" and args.mode is None and args.profile is None):
             from fireclaw_core.infra.vehicle_adaptation import write_vehicle_adaptation
 
+            pairing = (vehicle_link or not auto_vehicle) and not getattr(args, "no_start", False)
+            terminal = interactive and out.isatty()
+            if vehicle_link and not terminal:
+                raise ValueError("请在小车的交互式终端打开配对窗口，配对码不能输出到日志。")
             if not args.json:
                 print("正在识别设备并检查数据，请稍候…", file=out, flush=True)
             result = _auto_vehicle_setup(args.runtime_root)
@@ -690,21 +704,30 @@ def handle_setup(
                 _write_setup_result(result, json_output=True, out=out)
             else:
                 write_vehicle_adaptation(result["vehicle_adaptation"], out=out)
+                if pairing and terminal:
+                    from fireclaw_core.infra.pairing_setup import run_vehicle_link
+
+                    run_vehicle_link(args.runtime_root, result["vehicle_adaptation"], out=out,
+                                     local_only=local_only)
             return 0
         if mode == "station":
             from fireclaw_core.infra.station_setup import configure_station, read_station_inputs
 
-            station_profile, token = read_station_inputs(
-                profile_path=args.profile,
-                interactive=interactive,
-                input_fn=input_fn,
-                out=out,
-            )
-            station = configure_station(
-                station_profile,
-                runtime_root=args.runtime_root,
-                token=token,
-            )
+            pairing = interactive and args.profile is None
+            if pairing:
+                from fireclaw_core.infra.pairing_setup import pair_station
+
+                station = pair_station(args.runtime_root, input_fn=input_fn, out=out, local_only=local_only)
+                if station is None:
+                    print("已取消配对，原有连接未改变。", file=out)
+                    return 0
+            else:
+                station_profile, token = read_station_inputs(
+                    profile_path=args.profile, interactive=interactive, input_fn=input_fn, out=out,
+                )
+                station = configure_station(
+                    station_profile, runtime_root=args.runtime_root, token=token,
+                )
             result = {
                 "schema_version": SETUP_SCHEMA_VERSION,
                 "kind": "fireclaw_setup",
@@ -758,7 +781,9 @@ def handle_setup(
                 timeout=float(getattr(args, "startup_timeout", 15.0)),
                 browser=not getattr(args, "no_browser", False),
             )
-    except (EOFError, KeyboardInterrupt, OSError, ValueError) as exc:
+    except (EOFError, KeyboardInterrupt, OSError, ValueError, ImportError) as exc:
+        if pairing and isinstance(exc, ImportError):
+            exc = ValueError("当前安装缺少配对组件，请使用新版完整便携包。")
         result = {
             "schema_version": SETUP_SCHEMA_VERSION,
             "kind": "fireclaw_setup",
@@ -769,6 +794,8 @@ def handle_setup(
                 exc,
                 "operator_action",
                 (
+                    "请在小车上保持车端窗口打开，在同一网络运行 ./fireclaw setup 重新配对。"
+                    if pairing else
                     "请核对部署人员交付的上位机配置与凭据，再运行 fireclaw setup。"
                     if mode == "station"
                     else "根据错误修复依赖或 Profile 后重新运行 fireclaw setup。"
@@ -805,8 +832,8 @@ def _resolve_setup_mode(
     answer = input_fn(
         "选择使用方式：\n"
         "  1. 仿真体验（推荐，不连接真实机器人）\n"
-        "  2. 车端设置（自动识别并接入传感器）\n"
-        "  3. 上位机设置（连接车辆并打开控制台）\n"
+        "  2. 车端设置（检查硬件，开启只读服务并显示配对码）\n"
+        "  3. 上位机设置（搜索小车并配对）\n"
         "请输入 1、2 或 3 [1]："
     ).strip()
     if answer in {"", "1"}:

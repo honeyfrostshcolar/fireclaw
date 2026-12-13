@@ -7,7 +7,7 @@ from getpass import GetPassWarning, getpass
 import json
 from pathlib import Path
 import ssl
-from typing import Callable, TextIO
+from typing import Any, Callable, TextIO
 from urllib.error import URLError
 from urllib.parse import urlsplit
 import warnings
@@ -38,8 +38,9 @@ class StationConnection:
     robot: RobotRegistryEntry
     tls: GatewayTlsClientConfig
     token: str = field(repr=False)
+    observer: bool = False
 
-    def verify(self) -> None:
+    def verify(self) -> dict[str, Any]:
         """Read the expected vehicle's live identity over the configured TLS channel."""
         try:
             state = RobotSubagentClient(
@@ -63,8 +64,14 @@ class StationConnection:
             raise ValueError("车端没有返回机器人状态。请确认连接地址指向 Robot Gateway。")
         if robot_state.get("robot_id") != self.robot.robot_id:
             raise ValueError(f"车端返回的机器人身份与配置不符。配置要求 {self.robot.robot_id}。")
+        if self.observer and (robot_state.get("read_only") is not True
+                              or robot_state.get("motion_authorized") is not False):
+            raise ValueError("车端未返回只读状态，已停止连接。")
+        return robot_state
 
     def serve_arguments(self, *, port: int) -> list[str]:
+        if self.observer:
+            raise ValueError("只读连接不能启动任务网关。")
         args = [
             "serve",
             "--config", str(self.profile_path),
@@ -93,6 +100,11 @@ def configure_station(
 ) -> StationConnection:
     home = _station_home(runtime_root)
     connection = _station_from_profile(home, profile_path, token)
+    return save_verified_connection(connection)
+
+
+def save_verified_connection(connection: StationConnection) -> StationConnection:
+    home = connection.home
     connection.verify()
     if sha256_file(connection.profile_path) != connection.profile_sha256:
         raise ValueError("核验期间配置发生变化。请重新运行上位机设置。")
@@ -106,6 +118,7 @@ def configure_station(
             "schema_version": _SCHEMA_VERSION,
             "profile_path": str(connection.profile_path),
             "profile_sha256": connection.profile_sha256,
+            **({"observer": True} if connection.observer else {}),
         },
     )
     return connection
@@ -130,6 +143,10 @@ def load_station_connection(runtime_root: Path | None = None) -> StationConnecti
         raise ValueError("上位机配置已移动或变更。请使用部署人员交付的配置重新设置。")
     secrets = _station_secrets(home, state["profile_sha256"])
     token = secrets.get_secret(_TOKEN_ENV, env_fallback=False)
+    if state.get("observer") is True:
+        from fireclaw_core.infra.pairing_setup import reopen_observer
+
+        return reopen_observer(home, path, state["profile_sha256"], token)
     connection = _station_from_profile(home, path, token)
     if connection.profile_sha256 != state["profile_sha256"]:
         raise ValueError("上位机配置已变更。请重新运行上位机设置。")
@@ -219,12 +236,8 @@ def read_station_inputs(
     out: TextIO,
 ) -> tuple[Path, str]:
     if profile_path is None:
-        if not interactive:
-            raise ValueError("请提供部署人员交付的上位机 Profile（--profile）。")
-        value = input_fn("请输入部署人员交付的上位机配置文件路径（回车取消）：").strip()
-        if not value:
-            raise ValueError("已取消上位机设置。")
-        profile_path = Path(value.strip('"'))
+        raise ValueError("首次配对请在终端运行 ./fireclaw setup 并选择 3。"
+                         "连接已部署的任务网关可指定 --profile。")
     token = resolve_gateway_api_token(None, env_var=_TOKEN_ENV)
     if token is None and interactive:
         with warnings.catch_warnings():
