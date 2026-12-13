@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib
 from pathlib import Path
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -16,6 +17,30 @@ from fireclaw_core.ros.ros1_sensor_discovery import (
 )
 from fireclaw_core.sensors.backends import StaticDeclaredDiscoveryBackend
 from fireclaw_core.sensors.discovery import DiscoveryFingerprint
+
+
+def test_pose_lookup_is_wall_bounded_when_simulation_clock_is_paused(monkeypatch):
+    timeouts = []
+
+    class UnavailableBuffer:
+        def lookup_transform(self, target, source, stamp, timeout):
+            timeouts.append(timeout)
+            raise LookupError("No transform while clock is paused")
+
+    rospy = SimpleNamespace(
+        core=SimpleNamespace(is_initialized=lambda: True),
+        Time=lambda value=0: 0,
+        Duration=lambda seconds: seconds,
+    )
+    tf2 = SimpleNamespace(Buffer=UnavailableBuffer, TransformListener=lambda buffer: None)
+    actual = importlib.import_module
+    monkeypatch.setattr(importlib, "import_module", lambda name:
+        rospy if name == "rospy" else tf2 if name == "tf2_ros" else actual(name))
+    adapter = Ros1RobotAdapter(config=Ros1AdapterConfig(robot_id="robot-paused"))
+    started = time.monotonic()
+    assert adapter._lookup_pose(timeout_seconds=0.03) is None
+    assert time.monotonic() - started < 0.5
+    assert timeouts and all(timeout == 0 for timeout in timeouts)
 
 
 def _write_config(path: Path) -> None:

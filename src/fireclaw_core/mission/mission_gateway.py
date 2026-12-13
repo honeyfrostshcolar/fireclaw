@@ -42,6 +42,11 @@ from fireclaw_core.monitoring.stream_events import EventBus, StreamEvent, Teleme
 from fireclaw_core.gateway.control import OperatorContext
 from fireclaw_core.devtools.fleet_doctor import FleetDoctor
 from fireclaw_core.mission.mission_agent import MissionAgent
+from fireclaw_core.mission.conversation import (
+    ConversationHistory,
+    sanitize_conversation_content,
+)
+from fireclaw_core.mission.history_evidence import observation_card, visual_history_records
 from fireclaw_core.mission.mission_plan_validator import MissionPlanValidator
 from fireclaw_core.mission.planning_dialogue import (
     DEFAULT_MAX_CLARIFICATION_ROUNDS,
@@ -171,6 +176,7 @@ class MissionGateway:
         runtime_identity: GatewayRuntimeIdentity | None = None,
         plan_artifact_store: PlanArtifactStore | None = None,
         planning_dialogue_store: PlanningDialogueStore | None = None,
+        conversation_history: ConversationHistory | None = None,
         plan_readiness_provider: Callable[[], Mapping[str, Any]] | None = None,
         plan_artifact_ttl_seconds: float = DEFAULT_PLAN_TTL_SECONDS,
         runtime_epoch: str | None = None,
@@ -201,6 +207,10 @@ class MissionGateway:
                 ttl_seconds=config.planning_dialogue_ttl_seconds,
                 max_rounds=config.planning_dialogue_max_rounds,
             )
+        )
+        memory_path = getattr(mission_agent.mission_memory, "path", None)
+        self.conversation_history = conversation_history or ConversationHistory(
+            Path(memory_path).with_name("conversations.jsonl") if memory_path is not None else None
         )
         self._plan_readiness_provider = plan_readiness_provider
         self.plan_artifact_ttl_seconds = float(plan_artifact_ttl_seconds)
@@ -450,6 +460,302 @@ class MissionGateway:
             )
         return result
 
+    def _record_conversation(self, dialogue: PlanningDialogue, *, role: str, content: dict[str, Any]) -> None:
+        self.conversation_history.append(
+            operator_id=dialogue.operator_id, conversation_id=dialogue.conversation_id,
+            role=role, content={**content, "conversation_id": dialogue.conversation_id},
+            planning_session_id=dialogue.session_id, mission_id=dialogue.mission_id,
+        )
+
+    def _bootstrap_legacy_conversation(self, operator_id: str, conversation_id: str) -> None:
+        """Recover task references, not invented chats, from pre-fix evidence.
+
+        Old records have no conversation ID. Only the default conversation can
+        adopt references whose host-written operator provenance proves ownership.
+        Never use a global unfiltered search or guess ownership from task text.
+        """
+        if conversation_id != "default" or self.conversation_history.records(operator_id, conversation_id):
+            return
+        memory = self.mission_agent.mission_memory
+        if memory is None:
+            return
+        commands: dict[str, Any] = {}
+        for record in memory.list_records(record_type="command"):
+            metadata = record.content.get("_embodied", {})
+            provenance = metadata.get("provenance", {}) if isinstance(metadata, dict) else {}
+            if not isinstance(provenance, dict) or provenance.get("source_id") != operator_id:
+                continue
+            if metadata.get("source_type") != "operator" or metadata.get("sensitivity") == "restricted":
+                continue
+            mode = self.mission_agent.embodied_runtime_mode
+            if mode is not None and metadata.get("runtime_mode") != mode:
+                continue
+            if isinstance(record.content.get("command"), str):
+                commands.pop(record.mission_id, None)
+                commands[record.mission_id] = record
+        for record in list(commands.values())[-4:]:
+            self.conversation_history.append(
+                operator_id=operator_id, conversation_id=conversation_id, role="context",
+                mission_id=record.mission_id,
+                content={"conversation_id": conversation_id, "kind": "legacy_task_reference",
+                         "command": record.content["command"], "source_record_id": record.record_id,
+                         "original_created_at": record.created_at,
+                         "note": "Recovered task evidence only; original chat replies were not reconstructed."},
+            )
+
+    @staticmethod
+    def _history_projection(value: dict[str, Any], *, limit: int = 4000, source_reader: Any | None = None) -> dict[str, Any]:
+        if source_reader is not None:
+            return source_reader.project(value, kind="historical_execution", max_chars=limit)
+        content = value.get("content", {})
+        if isinstance(content, dict) and isinstance(content.get("deliberation"), dict):
+            deliberation = content["deliberation"]
+            value = {**value, "content": {
+                key: deliberation[key] for key in (
+                    "status", "message", "reason_code", "validation_errors",
+                ) if key in deliberation
+            }}
+            value["content"]["attempts"] = [
+                {key: attempt[key] for key in ("operation", "outcome", "reason_code", "validation_errors") if key in attempt}
+                for attempt in deliberation.get("attempts", [])[-6:]
+            ]
+        safe = sanitize_conversation_content(value)
+        encoded = json.dumps(safe, ensure_ascii=False, sort_keys=True)
+        if len(encoded) <= limit:
+            return safe
+        return {
+            "record_id": value.get("record_id"), "mission_id": value.get("mission_id"),
+            "record_type": value.get("record_type"), "created_at": value.get("created_at"),
+            "excerpt": encoded[:limit], "truncated": True,
+        }
+
+    def _read_conversation_task_history(
+        self, operator_id: str, conversation_id: str, *, mission_id: str | None = None,
+        offset: int = 0, recent: bool = False, view: str = "all",
+        source_reader: Any | None = None,
+    ) -> dict[str, Any]:
+        """Read only linked local evidence; never probe, refresh or drive a robot."""
+        allowed_ids = self.conversation_history.mission_ids(operator_id, conversation_id)
+        if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
+            raise ValueError("History offset must be a non-negative integer.")
+        if not isinstance(view, str) or view not in {"all", "observations", "visual"}:
+            raise ValueError("History view must be all, observations or visual.")
+        if mission_id is None:
+            records = self.conversation_history.records(operator_id, conversation_id)
+            catalog = []
+            for target in reversed(allowed_ids):
+                linked = [record for record in records if record.content.get("mission_id") == target]
+                command = next((record.content["content"].get("text") or record.content["content"].get("command")
+                                for record in linked if record.content["role"] == "user"
+                                or record.content["content"].get("kind") in {"mission_link", "legacy_task_reference"}), None)
+                catalog.append({"mission_id": target, "command": (command or "")[:300],
+                                "last_recorded_at": linked[-1].created_at})
+            return {"historical_only": True, "tasks": catalog[offset:offset + 10],
+                    "total_tasks": len(catalog), "next_offset": offset + 10 if offset + 10 < len(catalog) else None}
+        if mission_id not in allowed_ids:
+            raise ValueError("Historical task is not linked to this authenticated conversation.")
+        if self.mission_agent.memory_lifecycle is not None:
+            self.mission_agent.memory_lifecycle.assert_operational(mission_id)
+        records: list[dict[str, Any]] = []
+        restricted_records_omitted = 0
+        memory = self.mission_agent.mission_memory
+        if memory is not None:
+            for record in memory.list_records(mission_id=mission_id):
+                metadata = record.content.get("_embodied", {})
+                mode = self.mission_agent.embodied_runtime_mode
+                if isinstance(metadata, dict) and mode is not None and metadata.get("runtime_mode", mode) != mode:
+                    continue
+                if isinstance(metadata, dict) and metadata.get("sensitivity") == "restricted":
+                    restricted_records_omitted += 1
+                    continue
+                if record.record_type in {"command", "plan", "mission", "observation", "outcome", "skill_invocation", "subtask", "safety_decision", "episode"}:
+                    records.append(record.to_dict())
+        # Include the preview decision/validation failure even when it never
+        # produced a submitted Mission or an embodied-memory producer is absent.
+        conversation_records = self.conversation_history.records(operator_id, conversation_id)
+        records.extend({**record.to_dict(), "mission_id": mission_id} for record in conversation_records
+                       if record.content.get("mission_id") == mission_id)
+        get_run = getattr(self.mission_run_manager, "get", None)
+        if callable(get_run):
+            run = get_run(mission_id)
+            if isinstance(run, dict) and run.get("status") != "not_found":
+                records.append({
+                    "record_type": "mission_run", "mission_id": mission_id,
+                    "content": {key: run[key] for key in (
+                        "status", "command", "error", "result", "final_report", "report_status", "terminal",
+                    ) if key in run},
+                })
+        observation_counts = {
+            "observations": sum(row.get("record_type") == "observation" for row in records),
+            "visual": sum(row.get("record_type") == "observation" and isinstance(row.get("content", {}).get("image"), dict)
+                          for row in records),
+        }
+        visual_counts = None
+        original_refs = {}
+        if source_reader is not None and view != "all":
+            for row in records:
+                if row.get("record_type") == "observation":
+                    original_refs[row.get("record_id")] = source_reader.attach(row, kind="historical_execution")["source_ref"]
+        if view == "visual":
+            records, visual_counts = visual_history_records(records)
+            records = [observation_card(row, compact=True) for row in records]
+        elif view == "observations":
+            records = [observation_card(row) for row in records if row.get("record_type") == "observation"]
+        if original_refs:
+            records = [{**row, "source_ref": original_refs[row.get("record_id")], "details_complete": False}
+                       if row.get("record_id") in original_refs else row for row in records]
+        # Put analyses/failures before raw frame-capture receipts. Both retain
+        # their original observed_at/created_at and evidence IDs.
+        records.sort(key=lambda row: (
+            0 if view != "visual" or row.get("content", {}).get("status") is not None else 1,
+            str(row.get("created_at") or row.get("updated_at") or ""),
+        ))
+        total_records = len(records)
+        if recent:
+            # For the automatic recent-context projection prioritize physical
+            # outcomes and recent actions, not page 1 of a potentially long
+            # task. The explicit tool still reads all pages chronologically.
+            runs = [row for row in records if row.get("record_type") == "mission_run"]
+            outcomes = [row for row in records if row.get("record_type") == "outcome"]
+            actions = [row for row in records if row.get("record_type") in {"skill_invocation", "subtask"}]
+            priority = runs + list(reversed(outcomes[-4:])) + list(reversed(actions[-4:])) + list(reversed(records))
+            seen: set[str] = set()
+            records = []
+            for row in priority:
+                reference = str(row.get("record_id") or f"run:{mission_id}")
+                if reference not in seen:
+                    seen.add(reference)
+                    records.append(row)
+        selected = []
+        used = 0
+        for row in records[offset:]:
+            projected = self._history_projection(row, limit=4000 if view != "all" else 1800, source_reader=source_reader)
+            size = len(json.dumps(projected, ensure_ascii=False))
+            if selected and used + size > 5500:
+                break
+            selected.append(projected)
+            used += size
+            if len(selected) >= 8:
+                break
+        next_offset = offset + len(selected)
+        task_command = next((record.content["content"].get("command") or record.content["content"].get("text")
+                             for record in conversation_records if record.content.get("mission_id") == mission_id
+                             and (record.content["role"] == "user" or record.content["content"].get("kind") in {"mission_link", "legacy_task_reference"})), "")
+        return {"mission_id": mission_id, "historical_only": True, "view": view, "records": selected,
+                "task_command": str(task_command or "")[:500],
+                "record_order": "priority_recent" if recent else "analysis_first" if view == "visual" else "chronological",
+                "observation_counts": observation_counts,
+                **({"visual_counts": visual_counts} if visual_counts is not None else {}),
+                "total_records": total_records, "next_offset": (None if recent else next_offset) if next_offset < len(records) else None,
+                "restricted_records_omitted": restricted_records_omitted,
+                "offset": offset,
+                "evidence_complete": offset == 0 and next_offset >= len(records) and not restricted_records_omitted and not any(row.get("truncated") or row.get("details_complete") is False for row in selected),
+                "note": "Only locally recorded evidence; missing or unsynchronized robot records do not prove no action occurred."}
+
+    def _make_task_history_reader(
+        self, operator: OperatorContext | None, conversation_id: str,
+        *, source_reader: Any | None = None,
+    ) -> Callable[..., dict[str, Any]]:
+        """Synchronize admitted historical evidence on demand, not on every turn.
+
+        The model selects a linked task, not a robot URL, cursor, runtime or
+        permissions. A per-deliberation cache keeps paging/repeated questions
+        from repeatedly polling robots. Automatic recent-context reads remain
+        local-only. No state probe, capture, trace refresh or action is issued.
+        """
+        operator_id = _operator_id(operator)
+        synced: dict[str, dict[str, Any]] = {}
+
+        def read(mission_id: str | None, offset: int = 0, *, view: str = "all") -> dict[str, Any]:
+            # Validate conversation ownership and parameters BEFORE any I/O.
+            local = self._read_conversation_task_history(
+                operator_id, conversation_id, mission_id=mission_id, offset=offset, view=view, source_reader=source_reader,
+            )
+            if mission_id is None:
+                return local
+            if operator is not None and "mission.read" not in operator.control_scopes:
+                raise ValueError("Historical evidence requires mission.read.")
+            if mission_id not in synced:
+                synced[mission_id] = self._sync_history_robot_memory(mission_id)
+            sync = synced[mission_id]
+            local = self._read_conversation_task_history(
+                operator_id, conversation_id, mission_id=mission_id, offset=offset, view=view, source_reader=source_reader,
+            )
+            return {
+                **local, "robot_memory_sync": sync,
+                "evidence_complete": local["evidence_complete"] and sync["status"] in {"synced", "not_applicable"},
+                "note": "Historical evidence only; sync failures/partial pages do not prove no observation or action. "
+                        "Use view=visual for camera/VLM or view=observations for all sensor evidence; follow next_offset. "
+                        "Image references identify Robot-owned files; image bytes are not transferred.",
+            }
+
+        return read
+
+    def _sync_history_robot_memory(self, mission_id: str) -> dict[str, Any]:
+        # Only host-recorded participants, never a fleet-wide broadcast or a
+        # model-provided endpoint. Unsubmitted previews have no robot history.
+        robot_ids: set[str] = set()
+        if self.subagent_registry is not None:
+            robot_ids.update(row.robot_id for row in self.subagent_registry.list_by_parent_mission(mission_id))
+        memory = self.mission_agent.mission_memory
+        if memory is not None:
+            for row in memory.list_records(mission_id=mission_id):
+                if row.robot_id:
+                    robot_ids.add(row.robot_id)
+                if row.record_type == "plan":
+                    plan = row.content.get("plan", {})
+                    if isinstance(plan, dict):
+                        robot_ids.update(item["robot_id"] for item in plan.get("subtasks", [])
+                                         if isinstance(item, dict) and isinstance(item.get("robot_id"), str))
+        if not robot_ids:
+            return {"status": "not_applicable", "reason_code": "no_recorded_robot_participants", "robots": []}
+        if self.memory_reconciler is None or self.replication_security is None:
+            return {"status": "not_configured", "reason_code": "authenticated_replication_not_configured", "robots": []}
+        results = []
+        deadline = time.monotonic() + 12.0
+        for robot_id in sorted(robot_ids)[:4]:
+            if time.monotonic() >= deadline:
+                break
+            try:
+                result = self.sync_robot_memory(
+                    mission_id, robot_id=robot_id, batch_limit=200, max_batches=4,
+                    timeout_seconds=min(5.0, max(0.01, deadline - time.monotonic())),
+                )
+                rows = result.get("robots", [])
+                reports = [report for row in rows for report in row.get("reports", [])]
+                incomplete = any(report.get(key, 0) for report in reports for key in ("rejected", "conflicts", "pending_relations"))
+                results.append({
+                    "robot_id": robot_id, "status": "partial" if incomplete else result["status"],
+                    "has_more": any(row.get("has_more") for row in rows),
+                    "imported": sum(report.get("imported", 0) for report in reports),
+                    "reason_code": "robot_memory_sync_failed" if result["status"] == "error" else None,
+                })
+            except Exception:
+                # Keep locally available evidence usable; never leak transport
+                # credentials or raw exceptions into model context.
+                results.append({"robot_id": robot_id, "status": "error", "reason_code": "robot_memory_sync_failed"})
+        return {
+            "status": ("synced" if len(results) == len(robot_ids) and all(row["status"] == "synced" for row in results)
+                       else "partial" if any(row["status"] in {"synced", "partial"} for row in results) else "unavailable"),
+            "robots": results, "participants": len(robot_ids), "robots_attempted": len(results),
+        }
+
+    def _recent_conversation_execution(
+        self, operator_id: str, conversation_id: str, *, exclude_mission_id: str,
+        source_reader: Any | None = None,
+    ) -> list[dict[str, Any]]:
+        mission_ids = [mid for mid in self.conversation_history.mission_ids(operator_id, conversation_id)
+                       if mid != exclude_mission_id]
+        result = []
+        for mission_id in reversed(mission_ids[-3:]):
+            try:
+                history = self._read_conversation_task_history(operator_id, conversation_id, mission_id=mission_id, recent=True, source_reader=source_reader)
+            except RuntimeError:
+                history = {"mission_id": mission_id, "historical_only": True, "records": [],
+                           "evidence_complete": False, "reason_code": "historical_memory_not_operational"}
+            result.append({"record_id": f"history:{mission_id}", **history})
+        return result
+
     def plan_mission(
         self,
         task_description: str,
@@ -457,6 +763,7 @@ class MissionGateway:
         target_robot: str | None = None,
         operator: OperatorContext | None = None,
         event_sink: Callable[[str, dict[str, Any]], None] | None = None,
+        conversation_id: str | None = None,
     ) -> dict[str, Any]:
         """Start bounded Mission Agent planning without dispatching a robot."""
 
@@ -471,13 +778,20 @@ class MissionGateway:
             else None
         )
         try:
+            conversation_id = self.conversation_history.validate_id(conversation_id)
+        except ValueError as exc:
+            raise PlanArtifactError("plan_preview_payload_invalid", str(exc)) from exc
+        self._bootstrap_legacy_conversation(_operator_id(operator), conversation_id)
+        try:
             dialogue = self.planning_dialogue_store.begin(
                 operator_id=_operator_id(operator),
                 command=task_description,
                 target_robot=requested_robot,
+                conversation_id=conversation_id,
             )
         except PlanningDialogueError as exc:
             raise _planning_dialogue_plan_error(exc) from exc
+        self._record_conversation(dialogue, role="user", content={"text": task_description, "kind": "operator_command"})
         return self._deliberate_planning_dialogue(
             dialogue,
             operator=operator,
@@ -502,6 +816,7 @@ class MissionGateway:
             )
         except PlanningDialogueError as exc:
             raise _planning_dialogue_plan_error(exc) from exc
+        self._record_conversation(dialogue, role="user", content={"text": clarification_answer, "kind": "clarification_answer"})
         return self._deliberate_planning_dialogue(
             dialogue,
             operator=operator,
@@ -553,12 +868,44 @@ class MissionGateway:
             forward_event("mission_agent.stage.completed", payload)
 
         def with_timing(response: Mapping[str, Any]) -> dict[str, Any]:
+            content = {
+                key: response[key] for key in (
+                    "status", "message", "reason_code", "validation_errors", "steps", "intent",
+                ) if key in response
+            }
+            content["planning_attempts"] = [
+                {key: attempt[key] for key in ("operation", "outcome", "reason_code", "validation_errors") if key in attempt}
+                for attempt in response.get("deliberation_attempts", [])
+            ]
+            self._record_conversation(dialogue, role="assistant", content=content)
             return {
                 **dict(response),
+                "conversation_id": dialogue.conversation_id,
                 "planning_timing": _planning_timing_payload(stage_timings),
             }
 
         try:
+            source_reader = None
+            source_factory = getattr(self.mission_agent, "context_source_reader", None)
+            if callable(source_factory):
+                def authorize_conversation(value: dict[str, Any]) -> None:
+                    if not any(row.record_id == value.get("record_id") for row in
+                               self.conversation_history.records(operator_id, dialogue.conversation_id)):
+                        raise ValueError("Conversation source is unavailable in this authenticated conversation.")
+                source_reader = source_factory(
+                    dialogue.mission_id, operator, conversation_id=dialogue.conversation_id,
+                    allowed_missions=lambda: self.conversation_history.mission_ids(operator_id, dialogue.conversation_id, include_answered=True),
+                    authorize_conversation=authorize_conversation,
+                )
+            recent_history = self.conversation_history.recent(
+                operator_id, dialogue.conversation_id, exclude_latest=True,
+                source_reader=source_reader,
+            )
+            history_reader = self._make_task_history_reader(operator, dialogue.conversation_id, source_reader=source_reader)
+            execution_history = self._recent_conversation_execution(
+                operator_id, dialogue.conversation_id, exclude_mission_id=dialogue.mission_id,
+                source_reader=source_reader,
+            ) if operator is None or set(operator.control_scopes).intersection({"admin", "mission.read"}) else []
             identity = self._require_authoritative_runtime_identity()
             self._require_current_profile_revision(identity.profile_revision)
             readiness_started = time.monotonic()
@@ -591,7 +938,10 @@ class MissionGateway:
                     or entry.robot_id == requested_robot
                 )
             ]
-            if not available:
+            if not available and not (
+                recent_history or execution_history
+                or self.mission_agent._world_memory_reader(dialogue.mission_id, operator) is not None
+            ):
                 raise PlanArtifactError(
                     "robot_not_ready",
                     "No enabled robot has fresh online readiness evidence.",
@@ -619,6 +969,11 @@ class MissionGateway:
                     ),
                     operator_id=operator_id,
                     event_sink=forward_event,
+                    conversation_history=recent_history,
+                    historical_execution=execution_history,
+                    history_reader=history_reader,
+                    operator_context=operator,
+                    **({"source_reader": source_reader} if source_reader is not None else {}),
                 )
             except Exception as exc:
                 logger.exception("Canonical mission preview planning failed")
@@ -628,6 +983,12 @@ class MissionGateway:
                 ) from exc
 
             planning_result = deliberation.planning_result
+            if deliberation.status == "answered":
+                return with_timing({
+                    "status": "answered", "message": deliberation.message,
+                    "reason_code": deliberation.reason_code, "preview_created": False,
+                    "deliberation_attempts": [attempt.to_dict() for attempt in deliberation.attempts],
+                })
             if deliberation.status == "clarification_required":
                 try:
                     pending = self.planning_dialogue_store.record_question(
@@ -684,6 +1045,7 @@ class MissionGateway:
                     "message": message,
                     "reason_code": deliberation.reason_code,
                     "preview_created": False,
+                    "deliberation_attempts": [attempt.to_dict() for attempt in deliberation.attempts],
                 }
                 if validation_errors:
                     response["validation_errors"] = list(validation_errors)
@@ -745,6 +1107,7 @@ class MissionGateway:
             target_binding_errors = validate_plan_target_binding(
                 plan,
                 state_snapshot=target_binding_state,
+                task_type_registry=self.mission_agent.task_type_registry,
             )
             if target_binding_errors:
                 raise PlanArtifactError(
@@ -753,7 +1116,7 @@ class MissionGateway:
                     "请提供 map 坐标 (x, y)，系统不会猜测目标点。",
                 )
             errors = [
-                *validate_plan_2d(plan),
+                *validate_plan_2d(plan, task_type_registry=self.mission_agent.task_type_registry),
                 *MissionPlanValidator().validate(
                     plan,
                     self.registry,
@@ -862,6 +1225,12 @@ class MissionGateway:
                     obs.to_dict() for obs in deliberation.observations
                 ],
             })
+        except PlanArtifactError as exc:
+            self._record_conversation(dialogue, role="assistant", content={
+                "status": "error", "message": str(exc), "reason_code": exc.code,
+                "preview_created": False,
+            })
+            raise
         finally:
             if not retain_dialogue:
                 try:
@@ -882,6 +1251,16 @@ class MissionGateway:
         operator: OperatorContext | None = None,
     ) -> dict[str, Any]:
         """Consume one artifact and queue exactly its stored MissionPlan."""
+
+        confirmation_received_at = utc_now_iso()
+        confirmation_started = stage_started = time.monotonic()
+        confirmation_stages: dict[str, float] = {}
+
+        def finish_stage(name: str) -> None:
+            nonlocal stage_started
+            now = time.monotonic()
+            confirmation_stages[name] = round((now - stage_started) * 1000, 3)
+            stage_started = now
 
         allowed_fields = {
             "artifact_id",
@@ -921,6 +1300,7 @@ class MissionGateway:
             robot_ids=robot_ids,
             runtime_epoch=self.runtime_epoch,
         )
+        finish_stage('artifact_validation')
         if record.runtime_mode == "real":
             self._invalidate_plan(record, reason="real_dispatch_not_authorized")
             raise PlanArtifactError(
@@ -945,6 +1325,7 @@ class MissionGateway:
                 "plan_profile_drift",
                 "Active Profile changed after preview; create a new preview.",
             ) from exc
+        finish_stage('profile_validation')
         snapshot = self._current_plan_readiness()
         current_readiness = build_readiness_binding(
             snapshot,
@@ -961,6 +1342,7 @@ class MissionGateway:
                 "plan_readiness_drift",
                 "Robot or admission readiness changed after preview; create a new preview.",
             )
+        finish_stage('readiness_recheck')
         plan = record.plan()
         # Operator grounding is a preview-time invariant. Relative references
         # such as “返回现在的位置” are resolved from authoritative live pose,
@@ -976,7 +1358,7 @@ class MissionGateway:
             plan_id=f"sealed:{record.artifact_id}:{record.plan_digest}",
         )
         errors = [
-            *validate_plan_2d(plan),
+            *validate_plan_2d(plan, task_type_registry=self.mission_agent.task_type_registry),
             *MissionPlanValidator().validate(
                 plan,
                 self.registry,
@@ -998,6 +1380,7 @@ class MissionGateway:
                 + "; ".join(errors[:3]),
             )
         mission_id = f"mission-{uuid4().hex}"
+        finish_stage('plan_validation')
         consumed = self.plan_artifact_store.consume(
             token,
             artifact_id=artifact_id,
@@ -1009,6 +1392,18 @@ class MissionGateway:
             runtime_epoch=self.runtime_epoch,
             mission_id=mission_id,
         )
+        finish_stage('artifact_consume')
+        conversation_id = self.conversation_history.conversation_for_planning_session(operator_id, session_id)
+        if conversation_id is not None:
+            self.conversation_history.append(
+                operator_id=operator_id, conversation_id=conversation_id,
+                role="context", planning_session_id=session_id, mission_id=mission_id,
+                content={"conversation_id": conversation_id, "kind": "mission_link", "status": "submission_started",
+                         "preview_session_id": session_id, "command": plan.command, "plan": plan.to_dict(),
+                         "confirmation_received_at": confirmation_received_at,
+                         "artifact_consumed_at": consumed.consumed_at,
+                         "confirmation_stages_ms": dict(confirmation_stages)},
+            )
         result = self.mission_run_manager.submit_preplanned(
             plan,
             mission_id=mission_id,
@@ -1032,6 +1427,14 @@ class MissionGateway:
                 "sealed_plan_queue_failed",
                 str(result.get("message") or "Sealed plan could not be queued."),
             )
+        finish_stage('enqueue_and_audit')
+        confirmation_timing = {
+            'server_received_at': confirmation_received_at,
+            'artifact_consumed_at': consumed.consumed_at,
+            'completed_at': utc_now_iso(),
+            'stages_ms': dict(confirmation_stages),
+            'total_ms': round((time.monotonic() - confirmation_started) * 1000, 3),
+        }
         self.publish_event(
             "mission.plan_confirmed",
             "mission-gateway",
@@ -1044,6 +1447,7 @@ class MissionGateway:
                 "risk_level": consumed.risk_level,
                 "status_version": execution_record.status_version,
                 "plan_source": "sealed_plan_artifact",
+                "confirmation_timing": confirmation_timing,
             },
         )
         return {
@@ -1054,6 +1458,7 @@ class MissionGateway:
             "binding_digest": consumed.binding_digest,
             "robot_ids": list(consumed.robot_ids),
             "risk_level": consumed.risk_level,
+            "confirmation_timing": confirmation_timing,
         }
 
     def _require_authoritative_runtime_identity(self) -> GatewayRuntimeIdentity:
@@ -1509,6 +1914,7 @@ class MissionGateway:
         robot_id: str | None = None,
         batch_limit: int = 200,
         max_batches: int = 10,
+        timeout_seconds: float | None = None,
     ) -> dict[str, Any]:
         if self.memory_reconciler is None:
             return {"status": "not_configured", "mission_id": mission_id, "robots": []}
@@ -1562,15 +1968,24 @@ class MissionGateway:
             reports: list[dict[str, Any]] = []
             has_more = False
             error: str | None = None
+            deadline = None if timeout_seconds is None else time.monotonic() + timeout_seconds
             for _ in range(max_batches):
                 try:
                     runtime_mode = self.memory_reconciler.runtime_mode
+                    timeout_options = {}
+                    if deadline is not None:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            has_more = True
+                            break
+                        timeout_options["timeout_seconds"] = remaining
                     payload = self.subagent_client.get_memory_replication(
                         entry,
                         cursor=cursor,
                         limit=batch_limit,
                         mission_id=mission_id,
                         runtime_mode=runtime_mode,
+                        **timeout_options,
                     )
                     if self.replication_security is not None:
                         from fireclaw_core.memory.replication_security import (
@@ -1865,6 +2280,18 @@ class MissionGateway:
     ) -> None:
         """Bridge MissionRunManager lifecycle events onto the Gateway EventBus."""
         stream_payload = _mission_run_stream_payload(event_type, payload)
+        for operator_id, conversation_id in self.conversation_history.linked_conversations(mission_id):
+            try:
+                self.conversation_history.append(
+                    operator_id=operator_id, conversation_id=conversation_id,
+                    role="context", mission_id=mission_id,
+                    content={"conversation_id": conversation_id, "kind": "execution_event",
+                             "event_type": event_type, "payload": stream_payload},
+                )
+            except Exception:
+                # Transcript availability must never interfere with stopping a
+                # robot, settling execution, or publishing its physical outcome.
+                logger.warning("Failed to record conversation execution event", exc_info=True)
         self.publish_event(
             event_type,
             "mission-run",
@@ -2188,10 +2615,11 @@ class MissionGateway:
             )
 
         started = time.monotonic()
-        event_queue: Queue[dict[str, Any]] = Queue(
+        event_queue: Queue[Any] = Queue(
             maxsize=self.config.network.sse_queue_size
         )
         done = threading.Event()
+        worker_done = object()
         state_lock = threading.Lock()
         result_box: dict[str, Any] = {}
         latest_activity: dict[str, Any] = {
@@ -2272,6 +2700,10 @@ class MissionGateway:
             finally:
                 result_box["worker_finished_at"] = time.monotonic()
                 done.set()
+                try:
+                    event_queue.put_nowait(worker_done)
+                except QueueFull:
+                    pass  # Draining the full queue also observes done.
 
         def write_event(event: dict[str, Any]) -> None:
             event_type = str(event.get("event_type") or "planning.progress")
@@ -2326,6 +2758,8 @@ class MissionGateway:
                         heartbeat_payload,
                     ))
                     continue
+                if event is worker_done:
+                    break
                 write_event(event)
                 if done.is_set() and event_queue.empty():
                     break
@@ -2530,6 +2964,8 @@ class MissionGateway:
         if report_match:
             mission_id = report_match.group(1)
             result = self.get_mission_report(mission_id)
+            if _first(query, "view") == "summary":
+                result = _mission_report_summary_projection(result)
             status = (
                 HTTPStatus.NOT_FOUND
                 if result.get("status") == "not_found"
@@ -2613,6 +3049,7 @@ class MissionGateway:
                     "command",
                     "task",
                     "target_robot",
+                    "conversation_id",
                 }
                 unknown = sorted(set(payload) - allowed)
                 if unknown:
@@ -2655,12 +3092,13 @@ class MissionGateway:
                         target_robot=target_robot,
                         operator=operator,
                         event_sink=event_sink,
+                        conversation_id=payload.get("conversation_id"),
                     ),
                 )
                 return
 
             if path == "/plan-mission":
-                allowed = {"task_description", "command", "task", "target_robot"}
+                allowed = {"task_description", "command", "task", "target_robot", "conversation_id"}
                 unknown = sorted(set(payload) - allowed)
                 if unknown:
                     raise PlanArtifactError(
@@ -2682,6 +3120,7 @@ class MissionGateway:
                     task_desc,
                     target_robot=_optional_string(payload, "target_robot"),
                     operator=operator,
+                    conversation_id=payload.get("conversation_id"),
                 )
                 self._write_json(
                     handler,
@@ -2690,6 +3129,7 @@ class MissionGateway:
                         if result.get("status") in {
                             "preview_ready",
                             "clarification_required",
+                            "answered",
                         }
                         else HTTPStatus.UNPROCESSABLE_ENTITY
                     ),
@@ -3375,6 +3815,24 @@ def _planning_timing_payload(
             2,
         )
     return {"stages": stages, "by_stage_ms": by_stage_ms}
+
+
+def _mission_report_summary_projection(result: Mapping[str, Any]) -> dict[str, Any]:
+    """Keep operator reports within transport limits; preserve full archives."""
+    projected = dict(result)
+    if isinstance(result.get("robot_results"), list):
+        from fireclaw_core.mission.report_context import project_mission_report_trace
+
+        details_path = f"/missions/{result.get('mission_id', '')}/trace"
+        trace = project_mission_report_trace(
+            {"mission_id": result.get("mission_id"), "subtasks": result["robot_results"]},
+            source_ref=details_path,
+        )
+        projected["robot_results"] = trace["subtasks"]
+        projected["robot_results_coverage"] = trace["coverage"]
+        projected["robot_results_source"] = details_path
+        projected["details_complete"] = False
+    return projected
 
 
 def _mission_run_status_projection(result: Mapping[str, Any]) -> dict[str, Any]:

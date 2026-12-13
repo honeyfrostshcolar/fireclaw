@@ -1,0 +1,19 @@
+{
+  "suite_id": "firefighting-curriculum-level4",
+  "suite_version": "0.1.0",
+  "split": "development",
+  "model": "nvidia/nemotron-3.5-super-vl:free",
+  "evaluation_policy": {
+    "distance_m": 0.6, "distance_tolerance_m": 0.10, "lateral_tolerance_m": 0.15,
+    "goal_position_tolerance_m": 0.10, "goal_yaw_tolerance_rad": 0.15,
+    "process_distance_tolerance_m": 0.15, "process_lateral_tolerance_m": 0.20,
+    "process_minimum_ratio": 0.80, "process_grace_seconds": 5.0
+  },
+  "cases": [
+    {"case_id": "FC-16", "command": "让 gazebo_turtlebot3 作为领航，gazebo_turtlebot3_2 作为跟随，使用 column_0_6m 编队前往 map 坐标 (0.2, -0.5)，目标朝向为 0。请使用编队工具执行。", "goals": [{"frame_id":"map","x":0.2,"y":-0.5,"yaw":0.0}]},
+    {"case_id": "FC-17", "command": "让 gazebo_turtlebot3 领航、gazebo_turtlebot3_2 跟随，以 column_0_6m 编队到 map(0.2, -0.5)，目标朝向为 1.57 弧度。", "goals": [{"frame_id":"map","x":0.2,"y":-0.5,"yaw":1.57}]},
+    {"case_id": "FC-18", "initial_follower": {"x":-2.8,"y":-0.15,"yaw":0.4}, "command": "让 gazebo_turtlebot3 领航、gazebo_turtlebot3_2 跟随，以 column_0_6m 编队前往 map(0.2, -0.5)，目标朝向为 0。", "goals": [{"frame_id":"map","x":0.2,"y":-0.5,"yaw":0.0}]},
+    {"case_id": "FC-19", "obstacles":true, "command": "让 gazebo_turtlebot3 领航、gazebo_turtlebot3_2 跟随，以 column_0_6m 编队前往 map(0.2, -0.5)，目标朝向为 0，途中避开障碍物。", "goals": [{"frame_id":"map","x":0.2,"y":-0.5,"yaw":0.0}]},
+    {"case_id": "FC-20", "command": "gazebo_turtlebot3 领航，gazebo_turtlebot3_2 跟随，保持 column_0_6m；先编队到 map(-0.8, -0.5)，成功后再编队到 map(0.2, -0.5)，两处目标朝向为 0。", "goals": [{"frame_id":"map","x":-0.8,"y":-0.5,"yaw":0.0},{"frame_id":"map","x":0.2,"y":-0.5,"yaw":0.0}]}
+  ]
+}

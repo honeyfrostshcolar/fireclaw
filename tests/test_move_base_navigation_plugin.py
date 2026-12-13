@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from functools import lru_cache
 from math import cos, sin
 from importlib.util import module_from_spec, spec_from_file_location
@@ -562,6 +564,8 @@ def test_ros1_stop_evidence_reasserts_zero_velocity_and_observes_stationarity(
             self.angular = SimpleNamespace(x=0.0, y=0.0, z=0.0)
 
     odometry = SimpleNamespace(
+        header=SimpleNamespace(stamp=SimpleNamespace(to_sec=lambda:10.)),
+        child_frame_id='base_footprint',
         twist=SimpleNamespace(
             twist=SimpleNamespace(
                 linear=SimpleNamespace(x=0.0, y=0.0, z=0.0),
@@ -598,6 +602,8 @@ def test_ros1_stop_evidence_reasserts_zero_velocity_and_observes_stationarity(
 
     rospy = SimpleNamespace(
         Duration=lambda seconds: seconds,
+        get_time=lambda:10., get_name=lambda:'/gateway',
+        get_master=lambda:SimpleNamespace(getSystemState=lambda:(1,'',[[['/move_base/status',['/move_base']]],[],[]])),
         Publisher=lambda *_args, **_kwargs: publisher,
         Subscriber=subscribe,
     )
@@ -632,6 +638,56 @@ def test_ros1_stop_evidence_reasserts_zero_velocity_and_observes_stationarity(
     assert len(publisher.messages) >= 1
     assert publisher.unregistered is True
     assert all(handle.unregistered for handle in subscriptions)
+
+
+@pytest.mark.parametrize('fault', [None, 'publisher', 'server', 'master', 'stale', 'frozen', 'moving', 'invalid', 'gap'])
+def test_absent_move_base_recovery_still_requires_graph_proof_and_fresh_stationarity(monkeypatch, fault):
+    module = _move_base_module()
+    clock = SimpleNamespace(now=0.)
+    callbacks, messages = [], []
+    def tick():
+        stamp = 10. if fault == 'frozen' else 10.+clock.now
+        if fault == 'stale' or (fault == 'gap' and .08 < clock.now < .5): stamp -= 1.
+        message = SimpleNamespace(header=SimpleNamespace(stamp=SimpleNamespace(to_sec=lambda: stamp)),
+            child_frame_id='base_footprint', twist=SimpleNamespace(twist=SimpleNamespace(
+                linear=SimpleNamespace(x=.1 if fault == 'moving' else 0., y=float('nan') if fault == 'invalid' else 0., z=0.),
+                angular=SimpleNamespace(x=0.,y=0.,z=0.))))
+        for callback in callbacks: callback(message)
+    def sleep(seconds):
+        clock.now += seconds
+        tick()
+    monkeypatch.setattr(module, 'monotonic', lambda: clock.now)
+    monkeypatch.setattr(module, 'sleep', sleep)
+    def graph():
+        if fault == 'master': raise OSError('unavailable')
+        pubs = [['/cmd_vel',['/foreign']]] if fault == 'publisher' else []
+        if fault == 'server': pubs.append(['/move_base/status',['/move_base']])
+        return 1,'',[pubs,[],[]]
+    class Handle:
+        def unregister(self): pass
+        def publish(self, message): messages.append(message)
+    def subscribe(_topic, _kind, callback, **kwargs):
+        callbacks.append(callback); tick(); return Handle()
+    ros = SimpleNamespace(Duration=lambda seconds: seconds, get_name=lambda:'/gateway',
+        get_time=lambda:10.+clock.now, get_master=lambda:SimpleNamespace(getSystemState=graph),
+        Publisher=lambda *args, **kwargs:Handle(), Subscriber=subscribe)
+    class Twist:
+        def __init__(self):
+            self.linear=SimpleNamespace(x=0.,y=0.,z=0.)
+            self.angular=SimpleNamespace(x=0.,y=0.,z=0.)
+    monkeypatch.setattr(module, 'import_module', lambda name:SimpleNamespace(Twist=Twist,
+        Odometry=object, GoalStatusArray=object))
+    backend=module.Ros1MoveBaseBackend(stop_evidence_timeout_seconds=.6,
+        stop_evidence_hold_seconds=.15, stop_evidence_minimum_samples=3)
+    monkeypatch.setattr(backend, '_rospy', lambda:ros)
+    monkeypatch.setattr(backend, '_action', lambda:SimpleNamespace(wait_for_server=lambda **kwargs:False,
+        cancel_all_goals=lambda:pytest.fail('An absent server cannot acknowledge cancellation')))
+    report=backend.collect_stop_evidence(robot_id='test-robot')
+    assert (report['status']=='stopped') == (fault is None),report
+    assert all(message.linear.x==message.angular.z==0. for message in messages)
+    if fault is None:
+        assert report['details']['runtime_presence']=='absent'
+        assert report['details']['stationary_samples']>=3
 
 
 def _make_map_transform(x: float, y: float, yaw: float, frame: str = "map"):

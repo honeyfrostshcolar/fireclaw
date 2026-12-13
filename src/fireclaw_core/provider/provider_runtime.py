@@ -19,6 +19,7 @@ from fireclaw_core.provider.provider import (
     ProviderAPIError,
     ProviderError,
     ProviderTimeoutError,
+    ToolChoice,
 )
 
 
@@ -103,6 +104,7 @@ class ProviderRuntime(Protocol):
         temperature: float = 0.0,
         max_tokens: int = 4096,
         seed: int | None = None,
+        tool_choice: ToolChoice | None = None,
     ) -> ChatCompletion:
         """Execute a chat completion request and return the result."""
         ...
@@ -163,6 +165,7 @@ class SimpleProviderRuntime:
         temperature: float = 0.0,
         max_tokens: int = 4096,
         seed: int | None = None,
+        tool_choice: ToolChoice | None = None,
     ) -> ChatCompletion:
         request: dict[str, Any] = {
             "messages": messages,
@@ -173,6 +176,8 @@ class SimpleProviderRuntime:
         }
         if seed is not None:
             request["seed"] = seed
+        if tool_choice is not None:
+            request["tool_choice"] = tool_choice
         return self._provider.chat_completion(**request)
 
     def status(self) -> dict[str, Any]:
@@ -263,6 +268,7 @@ class FallbackProviderRuntime:
         temperature: float = 0.0,
         max_tokens: int = 4096,
         seed: int | None = None,
+        tool_choice: ToolChoice | None = None,
     ) -> ChatCompletion:
         """Try each candidate in order; return the first successful result."""
         if not self.candidates:
@@ -299,6 +305,8 @@ class FallbackProviderRuntime:
                 }
                 if seed is not None:
                     request["seed"] = seed
+                if tool_choice is not None:
+                    request["tool_choice"] = tool_choice
                 result = provider.chat_completion(**request)
                 latency_ms = (time.monotonic() - start) * 1000
                 attempts.append(

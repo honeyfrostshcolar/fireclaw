@@ -173,8 +173,10 @@ class _ScriptedPlanningRuntime:
         temperature=0.0,
         max_tokens=4096,
         seed=None,
+        tool_choice=None,
     ):
         del temperature, max_tokens
+        assert tool_choice == "required"
         self.call_count += 1
         self.received_seeds.append(seed)
         if self.invalid_tool_count_once and self.call_count == 1:
@@ -488,3 +490,24 @@ def test_llm_planning_lane_rejects_non_integer_loop_limits(
 
     assert result["status"] == "error"
     assert message in result["error"]["message"]
+
+
+@pytest.mark.parametrize("choice", [None, "required"])
+def test_recording_runtime_preserves_optional_tool_choice_and_request_hash(choice):
+    from unittest.mock import MagicMock
+    from fireclaw_core.evaluation.planning import RecordingProviderRuntime
+    from fireclaw_core.evaluation.artifacts import canonical_json_sha256
+
+    runtime = MagicMock()
+    runtime.status.return_value = {"model": "test-model"}
+    runtime.chat_completion.return_value = ChatCompletion(content="report", tool_calls=[],
+        usage=TokenUsage(1, 1, 2), model="test-model", finish_reason="stop")
+    recording = RecordingProviderRuntime(runtime, provider_name="test")
+    recording.chat_completion(messages=[], tools=[], tool_choice=choice)
+    request = recording.calls[0]["request"]
+    forwarded = runtime.chat_completion.call_args.kwargs
+    if choice is None:
+        assert "tool_choice" not in request and "tool_choice" not in forwarded
+    else:
+        assert request["tool_choice"] == choice == forwarded["tool_choice"]
+    assert recording.calls[0]["request_sha256"] == canonical_json_sha256(request)

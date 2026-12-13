@@ -1,0 +1,20 @@
+{
+  "repository": "https://github.com/tianbot/abc_swarm",
+  "commit": "e0ec81ed65e03ac9bb285488124a7948cf46a330",
+  "archive_sha256": "cfbb23c248eeeef57f4c7294ebdd0da7a327d1c3b386e2fba7bad533ba3b7828",
+  "files": {
+    "nodes/leader_follower_tracker.py": {
+      "git_blob": "e42bb528c459871f6b33fdd8eac2e84fd3e3b345",
+      "sha256": "0631b72bea5001742fd26499af53aa69409bc3e3581cf01db63259dda2b66bf1",
+      "body_sha256": "962ccbabc93c884dccb76a3c966f42d9fcac509d2a26de766bd71212fb8f7ef0"
+    },
+    "src/abc_swarm/leader_follower_control.py": {
+      "git_blob": "fb8979542a4cf40ce5afbd05b570b382833ad03a",
+      "sha256": "e37151c86fa3782521c1ac4de20b92cf83b175bbc5599b1ca2ebd31d195f12de"
+    },
+    "src/abc_swarm/feedback.py": {
+      "git_blob": "dda6294e32ebbfd624d7810036f866bc6df76b10",
+      "sha256": "0c0f988dcb6d8f21985c39bebb920d5e3db6830797d27c7cc604cc23ba019dde"
+    }
+  }
+}

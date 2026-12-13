@@ -36,7 +36,7 @@ from fireclaw_core.planner.llm_planner import (
     TOOL_PROTOCOL_REPAIR_MARKER,
 )
 from fireclaw_core.plugin.plugin_host import FireClawPluginHost
-from fireclaw_core.provider.provider import ChatCompletion
+from fireclaw_core.provider.provider import ChatCompletion, ToolChoice
 from fireclaw_core.provider.provider_runtime import ProviderRuntime
 
 
@@ -116,6 +116,7 @@ class RecordingProviderRuntime:
         temperature: float = 0.0,
         max_tokens: int = 4096,
         seed: int | None = None,
+        tool_choice: ToolChoice | None = None,
     ) -> ChatCompletion:
         call_index = len(self.calls)
         started = time.monotonic()
@@ -127,6 +128,8 @@ class RecordingProviderRuntime:
             "max_tokens": max_tokens,
             "seed": seed,
         }
+        if tool_choice is not None:
+            request["tool_choice"] = tool_choice
         record: dict[str, Any] = {
             "call_index": call_index,
             "provider": self.provider_name,
@@ -146,6 +149,8 @@ class RecordingProviderRuntime:
         }
         if seed is not None:
             provider_request["seed"] = seed
+        if tool_choice is not None:
+            provider_request["tool_choice"] = tool_choice
         try:
             response = self.runtime.chat_completion(**provider_request)
         except Exception as exc:

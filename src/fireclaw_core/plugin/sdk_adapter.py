@@ -36,6 +36,7 @@ def normalize_registered_tool(value: Any) -> Any:
         max_execution_seconds=float(value.max_execution_seconds),
         max_result_bytes=value.max_result_bytes,
         metadata=dict(value.metadata),
+        result_kind=value.result_kind,
     )
 
 

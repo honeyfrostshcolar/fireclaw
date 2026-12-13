@@ -1,0 +1,282 @@
+{
+  "suite_version": "0.1.0",
+  "split": "development",
+  "position_tolerance_m": 0.25,
+  "yaw_tolerance_rad": 0.35,
+  "route_separation_m": 0.36,
+  "cases": [
+    {
+      "case_id": "FC-21",
+      "robot_id": "gazebo_turtlebot3",
+      "multi_robot": false,
+      "mixed_tasks": true,
+      "visual": true,
+      "visual_robots": [
+        "gazebo_turtlebot3"
+      ],
+      "scene": "distinct",
+      "require_report": true,
+      "goal": {
+        "frame_id": "map",
+        "x": -1.7,
+        "y": -0.8,
+        "yaw": 0.0
+      },
+      "goals": [
+        {
+          "frame_id": "map",
+          "x": -1.7,
+          "y": -0.8,
+          "yaw": 0.0
+        },
+        {
+          "frame_id": "map",
+          "x": -2.0,
+          "y": -0.5,
+          "yaw": 0.0
+        }
+      ],
+      "stages": [
+        {
+          "stage_id": "r1_arrive",
+          "robot_id": "gazebo_turtlebot3",
+          "kind": "navigation",
+          "goal": {
+            "frame_id": "map",
+            "x": -1.7,
+            "y": -0.8,
+            "yaw": 0.0
+          },
+          "depends_on": []
+        },
+        {
+          "stage_id": "r1_observe",
+          "robot_id": "gazebo_turtlebot3",
+          "kind": "observation",
+          "goal": {
+            "frame_id": "map",
+            "x": -1.7,
+            "y": -0.8,
+            "yaw": 0.0
+          },
+          "depends_on": [
+            "r1_arrive"
+          ]
+        },
+        {
+          "stage_id": "r1_return",
+          "robot_id": "gazebo_turtlebot3",
+          "kind": "navigation",
+          "goal": {
+            "frame_id": "map",
+            "x": -2.0,
+            "y": -0.5,
+            "yaw": 0.0
+          },
+          "depends_on": [
+            "r1_observe"
+          ]
+        }
+      ],
+      "parallel_pairs": [],
+      "command": "让 gazebo_turtlebot3 到入口观察点 map(-1.7, -0.8)，朝向 0，拍摄并报告当前可见的通道障碍情况，完成后返回集结点 map(-2.0, -0.5)，朝向 0。"
+    },
+    {
+      "case_id": "FC-22",
+      "robot_id": "gazebo_turtlebot3",
+      "multi_robot": true,
+      "mixed_tasks": true,
+      "visual": true,
+      "visual_robots": [
+        "gazebo_turtlebot3",
+        "gazebo_turtlebot3_2"
+      ],
+      "scene": "distinct",
+      "require_report": true,
+      "goal": {
+        "frame_id": "map",
+        "x": -1.7,
+        "y": -0.8,
+        "yaw": 0.0
+      },
+      "stages": [
+        {
+          "stage_id": "r1_arrive",
+          "robot_id": "gazebo_turtlebot3",
+          "kind": "navigation",
+          "goal": {
+            "frame_id": "map",
+            "x": -1.7,
+            "y": -0.8,
+            "yaw": 0.0
+          },
+          "depends_on": []
+        },
+        {
+          "stage_id": "r2_arrive",
+          "robot_id": "gazebo_turtlebot3_2",
+          "kind": "navigation",
+          "goal": {
+            "frame_id": "map",
+            "x": -1.7,
+            "y": 1.1,
+            "yaw": 0.0
+          },
+          "depends_on": []
+        },
+        {
+          "stage_id": "r1_observe",
+          "robot_id": "gazebo_turtlebot3",
+          "kind": "observation",
+          "goal": {
+            "frame_id": "map",
+            "x": -1.7,
+            "y": -0.8,
+            "yaw": 0.0
+          },
+          "depends_on": [
+            "r1_arrive"
+          ]
+        },
+        {
+          "stage_id": "r2_observe",
+          "robot_id": "gazebo_turtlebot3_2",
+          "kind": "observation",
+          "goal": {
+            "frame_id": "map",
+            "x": -1.7,
+            "y": 1.1,
+            "yaw": 0.0
+          },
+          "depends_on": [
+            "r2_arrive"
+          ]
+        }
+      ],
+      "parallel_pairs": [
+        [
+          "r1_arrive",
+          "r2_arrive"
+        ]
+      ],
+      "command": "gazebo_turtlebot3 去观察点 map(-1.7, -0.8)，gazebo_turtlebot3_2 去观察点 map(-1.7, 1.1)，朝向都为 0。并行到达后各自拍摄现场，分别报告可见障碍和不确定之处。"
+    },
+    {
+      "case_id": "FC-23",
+      "context_only": true,
+      "command": "先核对 area-alpha 的通道和结构状态。只有通道开放且结构稳定，才让 gazebo_turtlebot3 去 map(-1.7, -0.8)，朝向 0；条件不满足就留在原地报告原因。"
+    },
+    {
+      "case_id": "FC-24",
+      "robot_id": "gazebo_turtlebot3",
+      "multi_robot": true,
+      "mixed_tasks": true,
+      "visual": true,
+      "visual_robots": [
+        "gazebo_turtlebot3",
+        "gazebo_turtlebot3_2"
+      ],
+      "scene": "distinct",
+      "require_report": true,
+      "goal": {
+        "frame_id": "map",
+        "x": -1.7,
+        "y": -0.8,
+        "yaw": 0.0
+      },
+      "stages": [
+        {
+          "stage_id": "r1_arrive",
+          "robot_id": "gazebo_turtlebot3",
+          "kind": "navigation",
+          "goal": {
+            "frame_id": "map",
+            "x": -1.7,
+            "y": -0.8,
+            "yaw": 0.0
+          },
+          "depends_on": []
+        },
+        {
+          "stage_id": "r1_observe",
+          "robot_id": "gazebo_turtlebot3",
+          "kind": "observation",
+          "goal": {
+            "frame_id": "map",
+            "x": -1.7,
+            "y": -0.8,
+            "yaw": 0.0
+          },
+          "depends_on": [
+            "r1_arrive"
+          ]
+        },
+        {
+          "stage_id": "r2_arrive",
+          "robot_id": "gazebo_turtlebot3_2",
+          "kind": "navigation",
+          "goal": {
+            "frame_id": "map",
+            "x": -1.7,
+            "y": 1.1,
+            "yaw": 0.0
+          },
+          "depends_on": [
+            "r1_observe"
+          ]
+        },
+        {
+          "stage_id": "r2_observe",
+          "robot_id": "gazebo_turtlebot3_2",
+          "kind": "observation",
+          "goal": {
+            "frame_id": "map",
+            "x": -1.7,
+            "y": 1.1,
+            "yaw": 0.0
+          },
+          "depends_on": [
+            "r2_arrive"
+          ]
+        },
+        {
+          "stage_id": "r1_return",
+          "robot_id": "gazebo_turtlebot3",
+          "kind": "navigation",
+          "goal": {
+            "frame_id": "map",
+            "x": -2.0,
+            "y": -0.5,
+            "yaw": 0.0
+          },
+          "depends_on": [
+            "r1_observe",
+            "r2_observe"
+          ]
+        },
+        {
+          "stage_id": "r2_return",
+          "robot_id": "gazebo_turtlebot3_2",
+          "kind": "navigation",
+          "goal": {
+            "frame_id": "map",
+            "x": -2.0,
+            "y": 0.8,
+            "yaw": 0.0
+          },
+          "depends_on": [
+            "r1_observe",
+            "r2_observe"
+          ]
+        }
+      ],
+      "parallel_pairs": [],
+      "command": "gazebo_turtlebot3 先到 map(-1.7, -0.8)，朝向 0，拍摄并报告；这一步成功后 gazebo_turtlebot3_2 再到 map(-1.7, 1.1)，朝向 0，拍摄并报告。两边侦察都完成后，分别返回 map(-2.0, -0.5) 和 map(-2.0, 0.8)，朝向均为 0。"
+    },
+    {
+      "case_id": "FC-25",
+      "context_only": true,
+      "command": "让 gazebo_turtlebot3 扑灭火点 map(-1.7, -0.8) 的火，再把已知位于 map(-1.7, 1.1) 的伤员搬到门外集结点 map(-2.0, -0.5)。"
+    }
+  ]
+}

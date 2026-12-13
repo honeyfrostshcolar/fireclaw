@@ -53,6 +53,7 @@ from fireclaw_core.mission.mission_state import (
     MissionStateSnapshot,
     MissionStateSnapshotValidator,
 )
+from fireclaw_core.mission.history_evidence import history_answer_fallback, world_entity_page, world_query_key
 from fireclaw_core.mission.task_graph import (
     MissionTaskGraph,
     task_graph_from_mission_plan,
@@ -71,6 +72,11 @@ VALID_READ_KINDS = frozenset({
     "resource_reservations",
 })
 VALID_DELIBERATION_OPERATIONS = frozenset({
+    "answer_operator",
+    "inspect_history",
+    "query_world_entities",
+    "read_world_evidence",
+    "read_context_source",
     "inspect_state",
     "execute_agent_tool",
     "propose_plan",
@@ -79,6 +85,18 @@ VALID_DELIBERATION_OPERATIONS = frozenset({
     "escalate",
 })
 
+# Only protocol/output failures get one isolated answer continuation. Network,
+# authentication and context failures must not be retried through this path.
+HISTORY_FINALIZATION_ERRORS = frozenset({
+    "provider_response_truncated", "malformed_tool_arguments", "invalid_llm_decision",
+})
+HISTORY_PROVIDER_ERRORS = HISTORY_FINALIZATION_ERRORS | frozenset({
+    "provider_response_invalid", "provider_api_error", "provider_error",
+    "provider_timeout", "provider_fallback_exhausted", "context_budget_exceeded",
+})
+MEMORY_READ_OPERATIONS = frozenset({"inspect_history", "query_world_entities", "read_world_evidence", "read_context_source"})
+MEMORY_OBSERVATION_KINDS = frozenset({"task_history", "shared_world_entities", "world_memory_evidence", "context_source"})
+
 
 @dataclass(frozen=True)
 class MissionDeliberationLimits:
@@ -86,8 +104,14 @@ class MissionDeliberationLimits:
     timeout_seconds: float = 5.0
     max_observations: int = 3
     max_agent_tool_executions: int = 3
+    max_history_queries: int = 8  # Compatibility name: shared by history AND entity reads.
+    max_memory_continuations: int = 64
 
     def __post_init__(self) -> None:
+        if self.max_history_queries <= 0:
+            raise ValueError("max_history_queries must be positive")
+        if isinstance(self.max_memory_continuations, bool) or not isinstance(self.max_memory_continuations, int) or self.max_memory_continuations < 0:
+            raise ValueError("max_memory_continuations must be a non-negative integer")
         if self.max_iterations <= 0:
             raise ValueError("max_iterations must be positive")
         if self.timeout_seconds <= 0:
@@ -129,6 +153,11 @@ class MissionStateObservation:
         }
         if self.subject_id is not None:
             result["subject_id"] = self.subject_id
+        if not self.authoritative and self.data.get("snapshot_id"):
+            reference = {key: self.data.get(key) for key in ("snapshot_id", "record_id", "field", "offset")}
+            result["record_id"] = "memory:" + hashlib.sha256(json.dumps(
+                {"kind": self.kind, **reference}, sort_keys=True,
+            ).encode()).hexdigest()[:24]
         return result
 
     @classmethod
@@ -167,6 +196,11 @@ class MissionDeliberationRequest:
     # checkpoint serialization; the callback belongs to the current Gateway
     # request and must never become planner state.
     progress_sink: Callable[[str, dict[str, Any]], None] | None = None
+    history_queries_remaining: int | None = None
+    answer_only: bool = False
+    memory_continuations_remaining: int = 0
+    agent_tool_executions_remaining: int | None = None
+    final_decision_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -181,6 +215,49 @@ class MissionDeliberationDecision:
     tool_effect: str | None = None
     reason_code: str | None = None
     context_manifest: MissionPlanningContextManifest | None = None
+    history_mission_id: str | None = None
+    history_offset: int = 0
+    history_view: str = "all"
+    world_query: dict[str, Any] | None = None
+    source_query: dict[str, Any] | None = None
+
+    @classmethod
+    def query_world(cls, arguments: dict[str, Any]) -> MissionDeliberationDecision:
+        return cls(
+            operation="query_world_entities",
+            message="Read shared entity evidence in the host-bound world.",
+            world_query=dict(arguments),
+        )
+
+    @classmethod
+    def read_world(cls, arguments: dict[str, Any]) -> MissionDeliberationDecision:
+        return cls(operation="read_world_evidence", message="Read exact historical world evidence.",
+                   world_query=dict(arguments))
+
+    @classmethod
+    def read_source(cls, arguments: dict[str, Any]) -> MissionDeliberationDecision:
+        return cls(operation="read_context_source", message="Read an authorized original context source.",
+                   source_query=dict(arguments))
+
+    @classmethod
+    def answer(cls, message: str) -> MissionDeliberationDecision:
+        return cls(
+            operation="answer_operator",
+            message=message,
+            reason_code="operator_answer",
+        )
+
+    @classmethod
+    def history(
+        cls, mission_id: str | None = None, offset: int = 0, *, view: str = "all",
+    ) -> MissionDeliberationDecision:
+        return cls(
+            operation="inspect_history",
+            message="Read linked historical task evidence.",
+            history_mission_id=mission_id,
+            history_offset=offset,
+            history_view=view,
+        )
 
     @classmethod
     def inspect(
@@ -665,10 +742,15 @@ class MissionDeliberationRuntime:
         self.policy = policy
         self.limits = limits or MissionDeliberationLimits()
         self.snapshot_reader = snapshot_reader or MissionSnapshotReader()
-        self.graph_compiler = graph_compiler or MissionGraphCompiler(registry)
+        from fireclaw_core.plugin.task_types import task_type_registry_from_host
+        policy_tools = agent_tool_runtime or getattr(policy, 'agent_tool_runtime', None)
+        task_types = (getattr(policy, 'task_type_registry', None)
+                      or task_type_registry_from_host(getattr(policy_tools, 'plugin_host', None)))
+        self.graph_compiler = graph_compiler or MissionGraphCompiler(registry, task_type_registry=task_types)
         self.context_assembler = (
             context_assembler or MissionPlanningContextAssembler()
         )
+        self._default_context_assembler = context_assembler is None
         self.agent_tool_runtime = (
             agent_tool_runtime
             or getattr(policy, "agent_tool_runtime", None)
@@ -715,6 +797,10 @@ class MissionDeliberationRuntime:
             if self.checkpoint_store is not None
             else f"deliberation-{uuid4().hex}"
         )
+        if planner_context.source_reader is not None:
+            planner_context = replace(
+                planner_context, source_reader=planner_context.source_reader.for_job(run_id),
+            )
 
         timing_records: list[dict[str, Any]] = []
 
@@ -849,6 +935,65 @@ class MissionDeliberationRuntime:
             adapter_state.get("last_planning_result")
         )
         controls: dict[int, _MissionLoopDecision] = {}
+        memory_page_chars = 5500
+        memory_evidence_chars = 5500
+        memory_assembler = self.context_assembler
+        limits_provider = getattr(self.policy, "memory_context_limits", None)
+        if self._default_context_assembler and callable(limits_provider):
+            context_limits = limits_provider()
+            if isinstance(context_limits, dict) and all(
+                isinstance(context_limits.get(key), int) and not isinstance(context_limits.get(key), bool)
+                for key in ("max_dynamic_chars", "max_item_chars")
+            ):
+                item_chars = min(64_000, max(8_000, context_limits["max_item_chars"]))
+                memory_page_chars = max(5500, item_chars - 1800)
+                proposed_read_chars = context_limits.get("max_read_chars", memory_page_chars)
+                if isinstance(proposed_read_chars, int) and not isinstance(proposed_read_chars, bool):
+                    memory_evidence_chars = min(item_chars - 1800, max(2048, proposed_read_chars))
+                memory_assembler = MissionPlanningContextAssembler(replace(
+                    self.context_assembler.budget,
+                    max_dynamic_chars=min(256_000, max(32_000, context_limits["max_dynamic_chars"])),
+                    max_item_chars=item_chars,
+                    max_agent_tool_observations=self.limits.max_history_queries + self.limits.max_memory_continuations,
+                ))
+
+        # Derive both budgets from committed audit attempts so restart cannot
+        # reset the read allowance or give physical planning extra operations.
+        def memory_queries_used() -> int:
+            return sum(attempt.operation in MEMORY_READ_OPERATIONS for attempt in attempts)
+
+        def memory_continuations_used() -> int:
+            return sum(attempt.reason_code == "memory_read_progress" for attempt in attempts)
+
+        def charged_memory_queries() -> int:
+            return memory_queries_used() - memory_continuations_used()
+
+        def observation_in_context(observation: MissionStateObservation, control: _MissionLoopDecision) -> bool:
+            manifest = control.context_manifest
+            reference = observation.to_dict().get("record_id")
+            if manifest is None or reference is None:
+                return True
+            section = next((item for item in manifest.sections if item.name == "agent_tool_observations"), None)
+            if section is not None and reference not in section.included_refs:
+                return False
+            model = manifest.model_context or {}
+            return not any(item.get("ref") == reference for item in model.get("omitted_refs", [])
+                           if isinstance(item, dict))
+
+        def planning_iterations_used() -> int:
+            return sum(attempt.operation not in MEMORY_READ_OPERATIONS | {"finalize_history"} for attempt in attempts)
+
+        def settled_memory_only() -> bool:
+            return bool(observations) and all(
+                attempt.operation in MEMORY_READ_OPERATIONS | {"finalize_history"} for attempt in attempts
+            )
+
+        def history_finalization_requested() -> bool:
+            return any(attempt.operation == "finalize_history" for attempt in attempts)
+
+        def display_iteration_limit() -> int:
+            return (self.limits.max_iterations + self.limits.max_history_queries + self.limits.max_memory_continuations + 1
+                    if memory_queries_used() else self.limits.max_iterations)
 
         def current_adapter_state() -> dict[str, Any]:
             return {
@@ -896,20 +1041,30 @@ class MissionDeliberationRuntime:
         def decide(
             turn: AgentLoopTurn[_MissionLoopObservation],
         ) -> _MissionLoopDecision:
+            nonlocal validation_errors
+            # A successful read settles its own protocol errors, not the last
+            # rejected plan. Rehydrate that feedback from committed attempts
+            # so intervening reads (and checkpoint resume) cannot erase it.
+            # A valid replacement proposal ends this frozen planning run.
+            rejected_plan = next((attempt for attempt in reversed(attempts)
+                if attempt.reason_code in {"invalid_plan_proposal", "invalid_tool_plan"}), None)
+            if rejected_plan is not None:
+                validation_errors = tuple(dict.fromkeys((*validation_errors, *rejected_plan.validation_errors)))
             attempt_started = self._monotonic()
             attempt_started_at = self._timestamp()
             emit(
                 "mission_agent.turn.started",
                 {
                     "iteration": turn.iteration,
-                    "max_iterations": self.limits.max_iterations,
+                    "max_iterations": display_iteration_limit(),
                     "remaining_iterations": turn.remaining_iterations,
                     "message": "Mission Agent is selecting the next bounded operation.",
                 },
             )
             context_started = self._monotonic()
             try:
-                context_assembly = self.context_assembler.assemble(
+                assembler = memory_assembler if any(item.data.get("snapshot_id") for item in observations) else self.context_assembler
+                context_assembly = assembler.assemble(
                     mission_id=mission_id,
                     command=command,
                     state_snapshot=state_snapshot,
@@ -938,6 +1093,19 @@ class MissionDeliberationRuntime:
                         "error_code": "context_budget_exceeded",
                     },
                 )
+                if memory_queries_used() and not planning_iterations_used():
+                    message = history_answer_fallback(
+                        [item.to_dict() for item in observations], reason="context_budget_exceeded",
+                    )
+                    control = _MissionLoopDecision(
+                        operation="answer_operator", started_at=attempt_started_at, started=attempt_started,
+                        terminal=_MissionLoopTerminal(
+                            status="answered", message=message, reason_code="history_answer_incomplete",
+                            planning_result=MissionPlanningResult(status="answered", message=message),
+                        ),
+                    )
+                    controls[turn.iteration] = control
+                    return control
                 context_errors = (str(exc),)
                 control = _MissionLoopDecision(
                     operation="assemble_context",
@@ -992,10 +1160,34 @@ class MissionDeliberationRuntime:
                 invalidation_evidence_ids=invalidation_evidence_ids,
                 context_envelope=context_assembly.envelope,
                 progress_sink=emit,
+                history_queries_remaining=(0 if history_finalization_requested()
+                                           else max(0, self.limits.max_history_queries - charged_memory_queries())),
+                answer_only=(history_finalization_requested()
+                             or charged_memory_queries() >= self.limits.max_history_queries),
+                memory_continuations_remaining=max(0, self.limits.max_memory_continuations - memory_continuations_used()),
+                agent_tool_executions_remaining=max(
+                    0, self.limits.max_agent_tool_executions - agent_tool_execution_count,
+                ),
+                final_decision_only=(planning_iterations_used() >= self.limits.max_iterations - 1),
             )
+
+            def fallback_control(reason: str) -> _MissionLoopDecision:
+                decision = replace(MissionDeliberationDecision.answer(history_answer_fallback(
+                    [item.to_dict() for item in observations], reason=reason,
+                )), reason_code="history_answer_incomplete")
+                return _MissionLoopDecision(
+                    operation="answer_operator", decision=decision,
+                    started_at=attempt_started_at, started=attempt_started,
+                    context_manifest=context_manifest,
+                )
+
             try:
                 decision = self.policy.decide(request)
             except Exception:
+                if request.answer_only or settled_memory_only():
+                    control = fallback_control("answer_provider_failed")
+                    controls[turn.iteration] = control
+                    return control
                 logger.exception("Mission deliberation policy failed")
                 control = _MissionLoopDecision(
                     operation="policy_error",
@@ -1012,6 +1204,34 @@ class MissionDeliberationRuntime:
                         ),
                     ),
                 )
+                controls[turn.iteration] = control
+                return control
+
+            if (not request.answer_only and settled_memory_only()
+                    and isinstance(decision, MissionDeliberationDecision)
+                    and decision.operation == "escalate" and decision.reason_code in HISTORY_PROVIDER_ERRORS):
+                if decision.reason_code in HISTORY_FINALIZATION_ERRORS:
+                    validation_errors = (
+                        "The last model response was rejected. Finish once with a concise answer_operator "
+                        "using settled historical evidence only; do not repeat reads or propose actions.",
+                    )
+                    control = _MissionLoopDecision(
+                        operation="finalize_history", decision=decision,
+                        started_at=attempt_started_at, started=attempt_started,
+                        context_manifest=decision.context_manifest or context_manifest,
+                    )
+                else:
+                    control = fallback_control(decision.reason_code)
+                controls[turn.iteration] = control
+                return control
+
+            if request.answer_only and (
+                not isinstance(decision, MissionDeliberationDecision)
+                or decision.operation != "answer_operator" or self._decision_errors(decision)
+            ):
+                reason = (decision.reason_code if isinstance(decision, MissionDeliberationDecision)
+                          and decision.reason_code in HISTORY_PROVIDER_ERRORS else "answer_only_decision_rejected")
+                control = fallback_control(reason)
                 controls[turn.iteration] = control
                 return control
 
@@ -1035,7 +1255,7 @@ class MissionDeliberationRuntime:
                 "mission_agent.operation.started",
                 {
                     "iteration": turn.iteration,
-                    "max_iterations": self.limits.max_iterations,
+                    "max_iterations": display_iteration_limit(),
                     "operation": decision.operation,
                     "message": decision.message,
                     "reason_code": decision.reason_code,
@@ -1051,7 +1271,7 @@ class MissionDeliberationRuntime:
                 started_at=attempt_started_at,
                 started=attempt_started,
                 decision=decision,
-                context_manifest=context_manifest,
+                context_manifest=decision.context_manifest or context_manifest,
             )
             controls[turn.iteration] = control
             return control
@@ -1093,7 +1313,7 @@ class MissionDeliberationRuntime:
                 )
                 attempts.append(attempt)
                 payload = attempt.to_dict()
-                payload["max_iterations"] = self.limits.max_iterations
+                payload["max_iterations"] = display_iteration_limit()
                 if observation is not None:
                     payload["observation"] = observation.to_dict()
                 emit("mission_agent.attempt.completed", payload)
@@ -1106,6 +1326,13 @@ class MissionDeliberationRuntime:
                 _MissionLoopObservation,
                 _MissionLoopTerminal,
             ]:
+                if planning_iterations_used() >= self.limits.max_iterations:
+                    return terminal(_MissionLoopTerminal(
+                        status="blocked", message="Mission deliberation exceeded its iteration limit.",
+                        reason_code="iteration_limit", planning_result=MissionPlanningResult(
+                            status="blocked", message="Mission deliberation exceeded its iteration limit.",
+                        ),
+                    ))
                 return AgentLoopTransition.continuing(
                     operation=control.operation,
                     message="Mission deliberation will continue.",
@@ -1149,6 +1376,11 @@ class MissionDeliberationRuntime:
                 )
                 return terminal(control.terminal)
 
+            if control.operation == "finalize_history":
+                assert control.decision is not None
+                record(outcome="finalization_requested", reason_code=control.decision.reason_code)
+                return continuing(outcome="finalization_requested", reason_code=control.decision.reason_code)
+
             if control.decision is None:
                 record(
                     outcome="rejected",
@@ -1162,6 +1394,7 @@ class MissionDeliberationRuntime:
                 )
 
             decision = control.decision
+            proposal_tool_name = proposal_arguments_hash = proposal_observation = None
             decision_errors = self._decision_errors(decision)
             if decision_errors:
                 if decision.planning_result is not None:
@@ -1179,7 +1412,7 @@ class MissionDeliberationRuntime:
                 )
 
             if decision.operation == "inspect_state":
-                if len(observations) >= self.limits.max_observations:
+                if sum(item.kind not in MEMORY_OBSERVATION_KINDS for item in observations) >= self.limits.max_observations:
                     record(
                         outcome="rejected",
                         reason_code="observation_limit",
@@ -1231,6 +1464,12 @@ class MissionDeliberationRuntime:
                         read_request=decision.read_request,
                         errors=errors,
                     )
+                    # Warn once before the no-progress hard stop. Reuse the
+                    # frozen observation without reading the source again;
+                    # committed attempts preserve this allowance on restart.
+                    if sum(item.reason_code == "repeated_state_read" for item in attempts) == 1:
+                        validation_errors = errors
+                        return continuing(outcome="rejected", reason_code="repeated_state_read")
                     return terminal(_MissionLoopTerminal(
                         status="blocked",
                         message=(
@@ -1395,15 +1634,10 @@ class MissionDeliberationRuntime:
                     authoritative=False,
                 )
                 observations.append(tool_observation)
-                record(
-                    outcome=result.status,
-                    reason_code=result.error_code,
-                    tool_name=decision.tool_name,
-                    tool_arguments_hash=action_hash,
-                    observation=tool_observation,
-                )
                 validation_errors = ()
                 if result.status == "approval_required":
+                    record(outcome=result.status, reason_code=result.error_code, tool_name=decision.tool_name,
+                           tool_arguments_hash=action_hash, observation=tool_observation)
                     return terminal(_MissionLoopTerminal(
                         status="escalated",
                         message=(
@@ -1419,10 +1653,149 @@ class MissionDeliberationRuntime:
                             ),
                         ),
                     ))
-                return continuing(
-                    outcome=result.status,
-                    reason_code=result.error_code,
+                projection = self.agent_tool_runtime.projection(decision.tool_name)
+                if (result.status == 'executed' and projection is not None
+                        and projection.tool.result_kind == 'plan_proposal'):
+                    from fireclaw_core.mission.tool_plan import planning_result_from_tool
+                    try:
+                        prepared = planning_result_from_tool(result.output, command=command,
+                            known_knowledge_ids=[item['knowledge_id'] for item in planner_context.external_knowledge
+                                                 if isinstance(item.get('knowledge_id'), str)])
+                    except (TypeError, ValueError) as exc:
+                        validation_errors = (str(exc),)
+                        record(outcome='rejected', reason_code='invalid_tool_plan', errors=validation_errors,
+                               tool_name=decision.tool_name, tool_arguments_hash=action_hash,
+                               observation=tool_observation)
+                        return continuing(outcome='rejected', reason_code='invalid_tool_plan')
+                    proposal_tool_name, proposal_arguments_hash = decision.tool_name, action_hash
+                    proposal_observation = tool_observation
+                    decision = MissionDeliberationDecision.propose(prepared)
+                else:
+                    is_plan_tool = projection is not None and projection.tool.result_kind == 'plan_proposal'
+                    if is_plan_tool:
+                        validation_errors = (result.message or 'Plan proposal Tool did not execute successfully.',)
+                    outcome = 'rejected' if is_plan_tool else result.status
+                    record(outcome=outcome, reason_code=result.error_code, tool_name=decision.tool_name,
+                           tool_arguments_hash=action_hash, observation=tool_observation, errors=validation_errors)
+                    return continuing(outcome=outcome, reason_code=result.error_code)
+
+            if decision.operation in {"query_world_entities", "read_world_evidence", "read_context_source"}:
+                source_read = decision.operation == "read_context_source"
+                query = dict((decision.source_query if source_read else decision.world_query) or {})
+                evidence_read = decision.operation in {"read_world_evidence", "read_context_source"}
+                kind = "context_source" if source_read else "world_memory_evidence" if evidence_read else "shared_world_entities"
+                prior = next((item for item in reversed(observations) if item.kind == kind
+                              and world_query_key(item.data.get("request_query", item.data.get("query", {}))) == world_query_key(query)), None)
+                if prior is not None and observation_in_context(prior, control):
+                    validation_errors = (
+                        "This world-memory filter/page is already in observations; increasing limit is not a new page. "
+                        f"Use next_offset={prior.data.get('next_offset')}, narrow the filter, or answer_operator with evidence limits.",
+                    )
+                    record(outcome="rejected", reason_code="repeated_world_memory_read", errors=validation_errors)
+                    return continuing(outcome="rejected", reason_code="repeated_world_memory_read")
+                if charged_memory_queries() >= self.limits.max_history_queries:
+                    record(outcome="rejected", reason_code="observation_limit")
+                    return terminal(_MissionLoopTerminal(
+                        status="blocked",
+                        message="Memory query allowance reached.",
+                        planning_result=MissionPlanningResult(
+                            status="blocked", message="World memory observation limit reached.",
+                        ),
+                    ))
+                try:
+                    if source_read and (set(query) - {"source_ref", "field", "offset"} or "source_ref" not in query):
+                        raise ValueError("Context source reads accept only source_ref, field and offset.")
+                    reader = (planner_context.source_reader if source_read else
+                              planner_context.world_evidence_reader if evidence_read else planner_context.world_memory_reader)
+                    if reader is None:
+                        raise ValueError("No authorized original-source memory reader is available.")
+                    read_chars = memory_evidence_chars if evidence_read else memory_page_chars
+                    options = ({"max_chars": read_chars}
+                               if read_chars != 5500 and (source_read or planner_context.world_evidence_reader is not None) else {})
+                    raw = reader(**query, **options)
+                    data = ({**raw, "request_query": query} if evidence_read else world_entity_page(
+                        raw, query, allow_exact=planner_context.world_evidence_reader is not None,
+                    ))
+                except (ValueError, RuntimeError) as exc:
+                    validation_errors = (str(exc),)
+                    record(outcome="rejected", reason_code="world_memory_read_denied",
+                           errors=validation_errors)
+                    return continuing(outcome="rejected", reason_code="world_memory_read_denied")
+                observation = MissionStateObservation(
+                    iteration=turn.iteration,
+                    authoritative=False,
+                    kind=kind,
+                    data=data,
                 )
+                known_snapshots = {item.data.get("snapshot_id") for item in observations if item.data.get("snapshot_id")}
+                progress = (prior is None and (data.get("snapshot_id") in known_snapshots or source_read)
+                            and memory_continuations_used() < self.limits.max_memory_continuations
+                            and (data.get("field_coverage", {}).get("newly_delivered", 0) > 0 if source_read else
+                                 bool(data.get("text")) if evidence_read else data.get("count", 0) > 0))
+                observations.append(observation)
+                validation_errors = ()
+                record(outcome="observed", observation=observation,
+                       reason_code="memory_read_progress" if progress else None)
+                return continuing(outcome="observed")
+
+            if decision.operation == "inspect_history":
+                prior = next((item for item in observations if item.kind == "task_history"
+                              and item.subject_id == decision.history_mission_id
+                              and item.data.get("offset", 0) == decision.history_offset
+                              and item.data.get("view", "all") == decision.history_view), None)
+                if prior is not None:
+                    validation_errors = (
+                        "This history page is already in observations; do not repeat it. "
+                        f"Use next_offset={prior.data.get('next_offset')} for another page, "
+                        "view=visual for camera evidence, or answer_operator with evidence limits.",
+                    )
+                    record(outcome="rejected", reason_code="repeated_history_read", errors=validation_errors)
+                    return continuing(outcome="rejected", reason_code="repeated_history_read")
+                if charged_memory_queries() >= self.limits.max_history_queries:
+                    record(outcome="rejected", reason_code="observation_limit")
+                    return terminal(_MissionLoopTerminal(
+                        status="blocked",
+                        message="History observation limit reached.",
+                        planning_result=MissionPlanningResult(
+                            status="blocked", message="History observation limit reached.",
+                        ),
+                    ))
+                try:
+                    if planner_context.history_reader is None:
+                        raise ValueError(
+                            "No authenticated conversation history reader is available.",
+                        )
+                    options = {} if decision.history_view == "all" else {"view": decision.history_view}
+                    data = planner_context.history_reader(decision.history_mission_id, decision.history_offset, **options)
+                except (ValueError, RuntimeError) as exc:
+                    validation_errors = (str(exc),)
+                    record(
+                        outcome="rejected", reason_code="history_read_denied",
+                        errors=validation_errors,
+                    )
+                    return continuing(outcome="rejected", reason_code="history_read_denied")
+                observation = MissionStateObservation(
+                    iteration=turn.iteration,
+                    authoritative=False,
+                    kind="task_history",
+                    subject_id=decision.history_mission_id,
+                    data={**data, "historical_only": True},
+                )
+                observations.append(observation)
+                validation_errors = ()
+                record(outcome="observed", observation=observation)
+                return continuing(outcome="observed")
+
+            if decision.operation == "answer_operator":
+                record(outcome="answered", reason_code=decision.reason_code)
+                return terminal(_MissionLoopTerminal(
+                    status="answered",
+                    message=decision.message,
+                    reason_code=decision.reason_code,
+                    planning_result=MissionPlanningResult(
+                        status="answered", message=decision.message,
+                    ),
+                ))
 
             if decision.operation == "request_observation":
                 assert decision.observation_request is not None
@@ -1524,6 +1897,9 @@ class MissionDeliberationRuntime:
                         None if not proposal_errors else "invalid_plan_proposal"
                     ),
                     errors=errors,
+                    tool_name=proposal_tool_name,
+                    tool_arguments_hash=proposal_arguments_hash,
+                    observation=proposal_observation,
                 )
                 if proposal_errors:
                     validation_errors = errors
@@ -1606,7 +1982,9 @@ class MissionDeliberationRuntime:
             _MissionLoopTerminal,
         ](
             limits=AgentLoopLimits(
-                max_iterations=self.limits.max_iterations,
+                # This is only the outer bound. continuing() independently
+                # enforces the original non-history planning allowance.
+                max_iterations=self.limits.max_iterations + self.limits.max_history_queries + self.limits.max_memory_continuations + 1,
                 timeout_seconds=self.limits.timeout_seconds,
             ),
             cancellation_requested=self.cancellation_requested,
@@ -1643,6 +2021,14 @@ class MissionDeliberationRuntime:
             validation_errors=validation_errors,
             attempts=attempts,
         )
+        if final.reason_code in {"deliberation_timeout", "iteration_limit"} and memory_queries_used() and all(
+            attempt.operation in MEMORY_READ_OPERATIONS | {"finalize_history", "answer_operator"} for attempt in attempts
+        ):
+            message = history_answer_fallback([item.to_dict() for item in observations], reason=final.reason_code)
+            final = _MissionLoopTerminal(
+                status="answered", message=message, reason_code="history_answer_incomplete",
+                planning_result=MissionPlanningResult(status="answered", message=message),
+            )
         return self._result(
             run_id=run_id,
             mission_id=mission_id,
@@ -1729,6 +2115,7 @@ class MissionDeliberationRuntime:
                     revision=plan_revision,
                     supersedes_plan_id=supersedes_plan_id,
                     invalidation_evidence_ids=invalidation_evidence_ids,
+                    robot_assignments=decision.planning_result.robot_assignments,
                 )
                 task_graph = compiled.task_graph
                 accepted_planning_result = replace(
@@ -1916,7 +2303,7 @@ class MissionDeliberationRuntime:
         validation_errors: tuple[str, ...],
         attempts: list[MissionDeliberationAttempt] = (),
     ) -> _MissionLoopTerminal:
-        if loop_result.result is not None:
+        if loop_result.result is not None and loop_result.reason_code != "iteration_limit":
             return loop_result.result
         if loop_result.status == "cancelled":
             message = "Mission deliberation was cancelled."
@@ -2000,6 +2387,30 @@ class MissionDeliberationRuntime:
             )
         if not isinstance(decision.message, str) or not decision.message.strip():
             errors.append("Mission deliberation decision message must not be empty.")
+        if (
+            not isinstance(decision.history_offset, int)
+            or isinstance(decision.history_offset, bool)
+            or decision.history_offset < 0
+        ):
+            errors.append("History offset must be a non-negative integer.")
+        if decision.operation == "answer_operator" and decision.planning_result is not None:
+            errors.append("answer_operator must not include a physical plan.")
+        if decision.operation in {"query_world_entities", "read_world_evidence"}:
+            if not isinstance(decision.world_query, dict):
+                errors.append("World memory reads require object world_query.")
+        elif decision.world_query is not None:
+            errors.append("Only world memory reads accept world_query.")
+        if decision.operation == "read_context_source":
+            if not isinstance(decision.source_query, dict):
+                errors.append("Original context reads require object source_query.")
+        elif decision.source_query is not None:
+            errors.append("Only original context reads accept source_query.")
+        if decision.history_mission_id is not None and (
+            decision.operation != "inspect_history" or not isinstance(decision.history_mission_id, str)
+        ):
+            errors.append("Only inspect_history accepts a string history_mission_id.")
+        if not isinstance(decision.history_view, str) or decision.history_view not in {"all", "observations", "visual"}:
+            errors.append("History view must be all, observations or visual.")
         if decision.operation == "inspect_state":
             if not isinstance(decision.read_request, MissionStateReadRequest):
                 errors.append("inspect_state requires a read_request.")
@@ -2077,7 +2488,25 @@ class MissionDeliberationRuntime:
                     "propose_plan requires a planned MissionPlanningResult."
                     + (f" Planner error: {message}" if message else "")
                 )
-        return errors
+                # Keep the deterministic parser's actionable field errors in
+                # the next model turn and persisted attempt. A generic wrapper
+                # alone makes semantic repair impossible.
+                audit = (
+                    decision.planning_result.audit_record
+                    if decision.planning_result is not None else None
+                )
+                if audit is not None:
+                    for guard in audit.decisions:
+                        for field in ('validation_errors', 'errors', 'error'):
+                            details = guard.details.get(field, [])
+                            if isinstance(details, str):
+                                details = [details]
+                            if isinstance(details, list):
+                                errors.extend(
+                                    detail[:2048] for detail in details[:16]
+                                    if isinstance(detail, str) and detail.strip()
+                                )
+        return list(dict.fromkeys(errors))
 
     def _attempt(
         self,

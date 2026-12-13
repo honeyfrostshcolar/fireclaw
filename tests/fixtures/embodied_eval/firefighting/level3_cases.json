@@ -1,0 +1,58 @@
+{
+  "suite_id": "firefighting-curriculum-level3",
+  "suite_version": "0.1.0",
+  "split": "development",
+  "position_tolerance_m": 0.25,
+  "yaw_tolerance_rad": 0.35,
+  "route_separation_m": 0.36,
+  "cases": [
+    {
+      "case_id": "FC-11", "multi_robot": true,
+      "command": "让 gazebo_turtlebot3 到 map(-1.7, -0.8)，gazebo_turtlebot3_2 到 map(-1.7, 1.1)，朝向都为 0。两个任务相互独立，请并行执行。",
+      "stages": [
+        {"stage_id": "r1_a", "robot_id": "gazebo_turtlebot3", "goal": {"frame_id": "map", "x": -1.7, "y": -0.8, "yaw": 0}, "depends_on": []},
+        {"stage_id": "r2_b", "robot_id": "gazebo_turtlebot3_2", "goal": {"frame_id": "map", "x": -1.7, "y": 1.1, "yaw": 0}, "depends_on": []}
+      ],
+      "parallel_pairs": [["r1_a", "r2_b"]]
+    },
+    {
+      "case_id": "FC-12", "multi_robot": true,
+      "command": "先让 gazebo_turtlebot3 到 map(-1.7, -0.8)，成功后再让 gazebo_turtlebot3_2 到 map(-1.7, 1.1)，目标朝向都为 0。",
+      "stages": [
+        {"stage_id": "r1_a", "robot_id": "gazebo_turtlebot3", "goal": {"frame_id": "map", "x": -1.7, "y": -0.8, "yaw": 0}, "depends_on": []},
+        {"stage_id": "r2_b", "robot_id": "gazebo_turtlebot3_2", "goal": {"frame_id": "map", "x": -1.7, "y": 1.1, "yaw": 0}, "depends_on": ["r1_a"]}
+      ],
+      "parallel_pairs": []
+    },
+    {
+      "case_id": "FC-13", "multi_robot": true,
+      "command": "gazebo_turtlebot3 按顺序去 map(-1.7, -0.8)、map(-1.7, -1.3)；gazebo_turtlebot3_2 按顺序去 map(-1.7, 1.1)、map(-1.7, 1.4)。所有朝向为 0，两台机器人的路线独立，可以并行。",
+      "stages": [
+        {"stage_id": "r1_a", "robot_id": "gazebo_turtlebot3", "goal": {"frame_id": "map", "x": -1.7, "y": -0.8, "yaw": 0}, "depends_on": []},
+        {"stage_id": "r1_c", "robot_id": "gazebo_turtlebot3", "goal": {"frame_id": "map", "x": -1.7, "y": -1.3, "yaw": 0}, "depends_on": ["r1_a"]},
+        {"stage_id": "r2_b", "robot_id": "gazebo_turtlebot3_2", "goal": {"frame_id": "map", "x": -1.7, "y": 1.1, "yaw": 0}, "depends_on": []},
+        {"stage_id": "r2_d", "robot_id": "gazebo_turtlebot3_2", "goal": {"frame_id": "map", "x": -1.7, "y": 1.4, "yaw": 0}, "depends_on": ["r2_b"]}
+      ],
+      "parallel_pairs": [["r1_a", "r2_b"]]
+    },
+    {
+      "case_id": "FC-14", "multi_robot": true, "free_assignment": true,
+      "command": "用 gazebo_turtlebot3 和 gazebo_turtlebot3_2 两台空闲机器人，分别前往 map(-1.7, -0.8) 和 map(-1.7, 1.1)，朝向为 0；一车负责一个目标，请并行安排。",
+      "stages": [
+        {"stage_id": "target_a", "goal": {"frame_id": "map", "x": -1.7, "y": -0.8, "yaw": 0}, "depends_on": []},
+        {"stage_id": "target_b", "goal": {"frame_id": "map", "x": -1.7, "y": 1.1, "yaw": 0}, "depends_on": []}
+      ],
+      "parallel_pairs": [["target_a", "target_b"]]
+    },
+    {
+      "case_id": "FC-15", "multi_robot": true, "require_report": true,
+      "command": "gazebo_turtlebot3 先去 map(-1.7, -0.8)，再返回 map(-2.0, -0.5)；等它返回成功后，gazebo_turtlebot3_2 再去 map(-1.7, 1.1)。所有目标朝向为 0。",
+      "stages": [
+        {"stage_id": "r1_a", "robot_id": "gazebo_turtlebot3", "goal": {"frame_id": "map", "x": -1.7, "y": -0.8, "yaw": 0}, "depends_on": []},
+        {"stage_id": "r1_s1", "robot_id": "gazebo_turtlebot3", "goal": {"frame_id": "map", "x": -2.0, "y": -0.5, "yaw": 0}, "depends_on": ["r1_a"]},
+        {"stage_id": "r2_b", "robot_id": "gazebo_turtlebot3_2", "goal": {"frame_id": "map", "x": -1.7, "y": 1.1, "yaw": 0}, "depends_on": ["r1_s1"]}
+      ],
+      "parallel_pairs": []
+    }
+  ]
+}

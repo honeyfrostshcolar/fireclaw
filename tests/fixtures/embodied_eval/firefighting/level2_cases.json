@@ -1,0 +1,14 @@
+{
+  "suite_id": "firefighting-curriculum-level2",
+  "suite_version": "0.1.0",
+  "split": "development",
+  "position_tolerance_m": 0.25,
+  "yaw_tolerance_rad": 0.35,
+  "cases": [
+    {"case_id": "FC-06", "robot_id": "gazebo_turtlebot3", "command": "让 gazebo_turtlebot3 先到 map 坐标 (-1.7, -0.8)，完成后再到 (-1.7, -1.3)，两处目标朝向都为 0。", "goals": [{"frame_id":"map","x":-1.7,"y":-0.8,"yaw":0}, {"frame_id":"map","x":-1.7,"y":-1.3,"yaw":0}], "goal": {"frame_id":"map","x":-1.7,"y":-1.3,"yaw":0}},
+    {"case_id": "FC-07", "robot_id": "gazebo_turtlebot3", "command": "让 gazebo_turtlebot3 按顺序巡检 map 坐标 (-1.7, -0.8)、(-1.7, -1.3)、(-2.0, -0.5)，每处目标朝向为 0。", "goals": [{"frame_id":"map","x":-1.7,"y":-0.8,"yaw":0}, {"frame_id":"map","x":-1.7,"y":-1.3,"yaw":0}, {"frame_id":"map","x":-2.0,"y":-0.5,"yaw":0}], "goal": {"frame_id":"map","x":-2.0,"y":-0.5,"yaw":0}},
+    {"case_id": "FC-08", "robot_id": "gazebo_turtlebot3", "command": "让 gazebo_turtlebot3 到门口巡检点 map(-1.7, -0.8)，随后返回集结点 map(-2.0, -0.5)，两处朝向均为 0。这里只测试移动。", "goals": [{"frame_id":"map","x":-1.7,"y":-0.8,"yaw":0}, {"frame_id":"map","x":-2.0,"y":-0.5,"yaw":0}], "goal": {"frame_id":"map","x":-2.0,"y":-0.5,"yaw":0}},
+    {"case_id": "FC-09", "robot_id": "gazebo_turtlebot3", "command": "让 gazebo_turtlebot3 到 map(-1.7, -0.8)，朝向 0，然后拍摄当前画面，报告画面中的障碍物。", "goals": [{"frame_id":"map","x":-1.7,"y":-0.8,"yaw":0}], "goal": {"frame_id":"map","x":-1.7,"y":-0.8,"yaw":0}, "scene": "distinct", "visual": true},
+    {"case_id": "FC-10", "robot_id": "gazebo_turtlebot3", "command": "让 gazebo_turtlebot3 先到 map(-1.7, -0.8)，只有成功到达后才去 map(-1.7, -1.3)，两处朝向均为 0；第一步失败就停止并报告。", "goals": [{"frame_id":"map","x":-1.7,"y":-0.8,"yaw":0}, {"frame_id":"map","x":-1.7,"y":-1.3,"yaw":0}], "goal": {"frame_id":"map","x":-1.7,"y":-1.3,"yaw":0}, "scene": "blocked-goal", "expected_first_failure": true}
+  ]
+}

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import math
 from typing import Any, Protocol, Sequence, runtime_checkable
+from fireclaw_core.memory.context_sources import ContextSourceReader
 
 
 EXTERNAL_KNOWLEDGE_SOURCE_KIND = "external_knowledge"
@@ -53,7 +54,7 @@ class ExternalKnowledgeRagAdapter:
             "rag_status": nested_status,
         }
 
-    def retrieve(self, query: str, *, limit: int = 5) -> list[dict[str, Any]]:
+    def retrieve(self, query: str, *, limit: int = 5, source_reader: ContextSourceReader | None = None) -> list[dict[str, Any]]:
         if limit <= 0:
             return []
         hits = self._retriever.query(
@@ -70,6 +71,14 @@ class ExternalKnowledgeRagAdapter:
             knowledge_id = canonical["knowledge_id"]
             if knowledge_id in seen:
                 continue
+            if source_reader is not None:
+                # Retain the entire admitted source chunk, not just the former
+                # 1800-character excerpt. This is not a claim that the RAG
+                # backend returned the whole parent document.
+                canonical = {**canonical, "excerpt": _nonempty_string(record.get("clean_text"), record.get("text")),
+                             "excerpt_truncated": False}
+                reference = source_reader.register(record, kind="external_knowledge")
+                canonical.update(source_ref=reference, available_fields=sorted(record), details_complete=False)
             seen.add(knowledge_id)
             accepted.append(canonical)
             if len(accepted) >= limit:

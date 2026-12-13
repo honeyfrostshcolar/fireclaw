@@ -97,7 +97,9 @@ def test_robot_base_launch_keeps_hardware_separate_from_navigation() -> None:
     rendered = ET.tostring(root, encoding="unicode")
 
     assert "turtlebot3_gazebo" in rendered
-    assert "turtlebot3_description" in rendered
+    assert "fireclaw_turtlebot3.urdf.xacro" in rendered
+    wrapper = (INTEGRATION_PACKAGE / "urdf/fireclaw_turtlebot3.urdf.xacro").read_text()
+    assert "turtlebot3_description" in wrapper
     assert "robot_state_publisher" in rendered
     assert "spawn_model" in rendered
     assert "map_server" not in rendered

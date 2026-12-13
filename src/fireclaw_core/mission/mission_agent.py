@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, is_dataclass, replace
 from typing import TYPE_CHECKING, Any, Callable, Protocol
 from uuid import uuid4
@@ -21,8 +22,12 @@ from fireclaw_core.gateway.control import (
 )
 from fireclaw_core.infra.log_redaction import redact_dict
 from fireclaw_core.memory.mission_memory_facade import MemoryAccessContext
+from fireclaw_core.memory.context_sources import ContextSourceReader
+from fireclaw_core.memory.evidence_reads import EvidenceReadSnapshots, content_hash
 from fireclaw_core.memory.mission_memory_tools import (
     CURRENT_CONTEXT_TOOL,
+    QUERY_WORLD_ENTITIES_TOOL,
+    READ_WORLD_EVIDENCE_TOOL,
     MissionMemoryTools,
 )
 from fireclaw_core.memory.memory_lifecycle import MissionMemoryLifecycleStore
@@ -308,6 +313,14 @@ class MissionAgent:
         return self._session_lineage_store
 
     @property
+    def task_type_registry(self):
+        """The same trusted catalogue used to compile this Agent's plans."""
+        if self.mission_deliberation_runtime is not None:
+            return self.mission_deliberation_runtime.graph_compiler.completion_contract_compiler.registry
+        from fireclaw_core.plugin.task_types import task_type_registry_from_host
+        return task_type_registry_from_host(getattr(self.planner, 'plugin_host', None))
+
+    @property
     def embodied_memory_store(self) -> EmbodiedMemoryStore | None:
         if self.embodied_memory_producer is None:
             return None
@@ -340,6 +353,127 @@ class MissionAgent:
             scopes=scopes,
         )
         return self.mission_memory_tools.execute(name, arguments, access=access)
+
+    def _world_memory_reader(
+        self, mission_id: str, operator: OperatorContext | None = None,
+        *, tool_name: str = QUERY_WORLD_ENTITIES_TOOL,
+    ) -> Callable[..., dict[str, Any]] | None:
+        tools = self.mission_memory_tools
+        if (tools is None or tools.facade.world_scope is None
+                or self.embodied_runtime_mode is None):
+            return None
+        caller = operator or self.operator
+        access = MemoryAccessContext(
+            mission_id=mission_id,
+            runtime_mode=self.embodied_runtime_mode,
+            requester_id=caller.operator_id if caller else "mission-agent",
+            scopes=frozenset(caller.control_scopes if caller else {"state.read"}),
+        )
+        def read(*, max_chars: int = 5500, **arguments: Any) -> dict[str, Any]:
+            return tools.execute(tool_name, arguments, access=access, max_chars=max_chars)
+        return read
+
+    def context_source_reader(
+        self, mission_id: str, operator: OperatorContext | None = None, *,
+        conversation_id: str | None = None,
+        allowed_missions: Callable[[], list[str]] | None = None,
+        authorize_conversation: Callable[[dict[str, Any]], None] | None = None,
+    ) -> ContextSourceReader:
+        """Bind recoverable originals to the caller, not shared-world grants."""
+        caller = operator or self.operator
+        scopes = frozenset(caller.control_scopes if caller else {"state.read"})
+        world = self.mission_memory_tools.facade.world_scope if self.mission_memory_tools is not None else None
+
+        def validate_world_sources(item: Any, checked: set[str]) -> None:
+            if isinstance(item, dict):
+                reference = None
+                if item.get("memory_scope") == "shared_world" and isinstance(item.get("detail_ref"), dict):
+                    reference = item["detail_ref"].get("snapshot_id")
+                elif item.get("record_kind") in ("entity", "event") or item.get("retrieval_mode") == "world_scoped_entity_projection":
+                    reference = item.get("snapshot_id")
+                if reference is not None and not isinstance(reference, str):
+                    raise ValueError("Invalid shared-world source snapshot reference.")
+                if reference is not None and reference not in checked:
+                    if self.mission_memory_tools is None or world is None or self.embodied_runtime_mode is None:
+                        raise ValueError("Shared-world source is no longer configured.")
+                    self.mission_memory_tools.facade.validate_world_snapshot(
+                        MemoryAccessContext(mission_id=mission_id, runtime_mode=self.embodied_runtime_mode,
+                                            requester_id=caller.operator_id if caller else "mission-agent", scopes=scopes),
+                        snapshot_id=reference,
+                    )
+                    checked.add(reference)
+                for nested in item.values():
+                    validate_world_sources(nested, checked)
+            elif isinstance(item, list):
+                for nested in item:
+                    validate_world_sources(nested, checked)
+
+        def authorize(descriptor: dict[str, Any]) -> None:
+            value = descriptor["value"]
+            if not isinstance(value, dict):
+                return
+            kind = descriptor["source_kind"]
+            if kind == "shared_world_entities":
+                validate_world_sources(value, set())
+                reference = value.get("detail_ref", {})
+                if (value.get("memory_scope") != "shared_world" or not isinstance(reference, dict)
+                        or not reference.get("snapshot_id") or reference.get("entity_id") != value.get("entity_id")):
+                    raise ValueError("Shared-world context requires an authorized world detail reference.")
+                # This is an already admitted world projection, not permission
+                # to read the source mission's private task or conversation log.
+                return
+            if kind == "conversation_history":
+                if authorize_conversation is None:
+                    raise ValueError("No authorized conversation source reader is bound.")
+                authorize_conversation(value)
+                return
+            knowledge_id = value.get("knowledge_id")
+            if knowledge_id and value.get("knowledge_scope") == "cross_mission":
+                lifecycle = self.memory_lifecycle
+                if lifecycle is None or lifecycle.get_knowledge(knowledge_id) is None:
+                    raise ValueError("Reusable knowledge is no longer approved or available; repeat the source query.")
+                return
+            if kind == "external_knowledge" or value.get("knowledge_scope") == "external_knowledge":
+                # A versioned snapshot of an admitted external reference, not a
+                # new corpus/file read. Caller scope is bound in the principal.
+                return
+            validate_world_sources(value, set())
+            target = value.get("source_mission_id") or value.get("mission_id")
+            if target:
+                permitted = {mission_id, *(allowed_missions() if allowed_missions is not None else [])}
+                if target not in permitted:
+                    raise ValueError("Context source is outside the authenticated task/conversation scope.")
+                if caller is not None and target != mission_id and not scopes.intersection({"admin", "mission.read"}):
+                    raise ValueError("Historical task originals require mission.read.")
+                if self.memory_lifecycle is not None:
+                    self.memory_lifecycle.assert_operational(target)
+            content = value.get("content", {})
+            metadata = content.get("_embodied", {}) if isinstance(content, dict) else {}
+            if isinstance(metadata, dict):
+                mode = metadata.get("runtime_mode")
+                if mode is not None and mode != self.embodied_runtime_mode:
+                    raise ValueError("Context source runtime mode is no longer available.")
+                if metadata.get("sensitivity") == "restricted" and not scopes.intersection({"admin", "memory.restricted.read"}):
+                    raise ValueError("Restricted context source is unavailable to this caller.")
+            for source_mission in value.get("source_mission_ids", []):
+                if self.memory_lifecycle is not None:
+                    self.memory_lifecycle.assert_operational(source_mission)
+
+        path = self.mission_memory.path.with_suffix(".sources.sqlite3") if self.mission_memory is not None else None
+        principal = {"role": "mission", "requester_id": caller.operator_id if caller else "mission-agent",
+                       "scope": {"conversation_id": conversation_id} if conversation_id is not None else {"mission_id": mission_id},
+                       "runtime_mode": self.embodied_runtime_mode, "scopes": sorted(scopes),
+                       "world_scope": world.to_dict() if world is not None else None}
+        snapshots = None
+        if path is None:
+            if not hasattr(self, "_context_source_memory"):
+                self._context_source_memory: dict[str, EvidenceReadSnapshots] = {}
+            key = content_hash(principal)
+            snapshots = self._context_source_memory.setdefault(key, EvidenceReadSnapshots(None, max_snapshots=2048))
+            if len(self._context_source_memory) > 128:
+                self._context_source_memory.pop(next(iter(self._context_source_memory)))
+        return ContextSourceReader(principal=principal, path=path, snapshots=snapshots, authorize=authorize,
+                                   read_job_id=f"mission:{mission_id}")
 
     def _authorize(
         self,
@@ -607,6 +741,11 @@ class MissionAgent:
         operator_clarifications: list[dict[str, Any]] | None = None,
         operator_id: str | None = None,
         event_sink: Callable[[str, dict[str, Any]], None] | None = None,
+        conversation_history: list[dict[str, Any]] | None = None,
+        historical_execution: list[dict[str, Any]] | None = None,
+        history_reader: Callable[..., dict[str, Any]] | None = None,
+        operator_context: OperatorContext | None = None,
+        source_reader: ContextSourceReader | None = None,
     ) -> MissionDeliberationResult:
         """Run the bounded Mission Agent planner without dispatching actions.
 
@@ -697,9 +836,12 @@ class MissionAgent:
             details={"record_kind": "mission_state_snapshot"},
         )
         memory_context_started = time.monotonic()
+        source_reader = source_reader or self.context_source_reader(mission_id, operator_context)
         memory_context_result = self._build_planner_memory_context(
             normalized_command,
             mission_id=mission_id,
+            access_operator=operator_context,
+            source_reader=source_reader,
         )
         emit_stage(
             "planner_memory_context",
@@ -728,6 +870,13 @@ class MissionAgent:
             operator_clarifications=[
                 dict(item) for item in (operator_clarifications or [])
             ],
+            conversation_history=list(conversation_history or []),
+            historical_execution=list(historical_execution or []),
+            history_reader=history_reader,
+            source_reader=source_reader,
+            shared_world_entities=list(memory_context_result.shared_world_entities),
+            world_memory_reader=self._world_memory_reader(mission_id, operator_context),
+            world_evidence_reader=self._world_memory_reader(mission_id, operator_context, tool_name=READ_WORLD_EVIDENCE_TOOL),
         )
         emit_stage("planner_context", planner_context_started)
 
@@ -747,7 +896,11 @@ class MissionAgent:
             return validate_plan_target_binding(
                 plan,
                 state_snapshot=state_snapshot,
+                task_type_registry=self.task_type_registry,
             )
+
+        def validate_current_plan_2d(plan: MissionPlan) -> list[str]:
+            return validate_plan_2d(plan, task_type_registry=self.task_type_registry)
 
         result = self.mission_deliberation_runtime.deliberate(
             mission_id=mission_id,
@@ -756,7 +909,7 @@ class MissionAgent:
             planner_context=context,
             proposal_validators=(
                 validate_target_binding_with_snapshot,
-                validate_plan_2d,
+                validate_current_plan_2d,
             ),
             event_sink=event_sink,
         )
@@ -1070,6 +1223,10 @@ class MissionAgent:
                 external_knowledge=list(
                     memory_context_result.external_knowledge
                 ),
+                shared_world_entities=list(memory_context_result.shared_world_entities),
+                world_memory_reader=self._world_memory_reader(mission_id),
+                world_evidence_reader=self._world_memory_reader(mission_id, tool_name=READ_WORLD_EVIDENCE_TOOL),
+                source_reader=self.context_source_reader(mission_id),
             )
             assert self.mission_deliberation_runtime is not None
             deliberation_result = (
@@ -1207,6 +1364,10 @@ class MissionAgent:
             retrieved_memories=list(memory_context_result.memories),
             operator_corrections=list(memory_context_result.corrections),
             external_knowledge=list(memory_context_result.external_knowledge),
+            shared_world_entities=list(memory_context_result.shared_world_entities),
+            world_memory_reader=self._world_memory_reader(event.mission_id),
+            world_evidence_reader=self._world_memory_reader(event.mission_id, tool_name=READ_WORLD_EVIDENCE_TOOL),
+            source_reader=self.context_source_reader(event.mission_id),
         )
         result = self.mission_plan_revision_coordinator.coordinate(
             event=event,
@@ -1622,11 +1783,25 @@ class MissionAgent:
         if mission is None:
             return {"mission_id": mission_id, "status": "not_found", "subtasks": []}
         robot_traces: dict[tuple[str, str], dict[str, Any]] = {}
+        pending = []
         for subtask in mission.subtasks:
             entry = self.registry.get(subtask.robot_id)
             if entry is None:
                 continue
-            robot_trace = self.subagent_client.get_task_trace(entry, subtask.task_id)
+            pending.append((subtask, entry))
+
+        def read_trace(item):
+            subtask, entry = item
+            return self.subagent_client.get_task_trace(entry, subtask.task_id)
+
+        if len(pending) > 1:
+            with ThreadPoolExecutor(max_workers=min(8, len(pending))) as pool:
+                snapshots = list(pool.map(read_trace, pending))
+        else:
+            snapshots = [read_trace(item) for item in pending]
+        # Only the caller updates persistent Mission state. Independent Robot
+        # reads overlap, while reconciliation retains deterministic task order.
+        for (subtask, _), robot_trace in zip(pending, snapshots):
             robot_traces[(subtask.robot_id, subtask.task_id)] = robot_trace
             status = _status_from_robot_trace(robot_trace)
             if status is not None and status != subtask.status:
@@ -1694,28 +1869,28 @@ class MissionAgent:
         max_memories: int = 5,
         max_corrections: int = 3,
         max_external_knowledge: int = 5,
+        access_operator: OperatorContext | None = None,
+        source_reader: ContextSourceReader | None = None,
     ) -> PlannerMemoryContextResult:
         """Build scoped planner memory context via the Builder."""
-        scopes = frozenset(
-            self.operator.control_scopes
-            if self.operator is not None
-            else {"state.read"}
-        )
+        caller = access_operator or self.operator
+        scopes = frozenset(caller.control_scopes if caller else {"state.read"})
+        source_reader = source_reader or self.context_source_reader(mission_id, access_operator)
         return self.planner_memory_context_builder.build(
             PlannerMemoryContextRequest(
                 command=command,
                 mission_id=mission_id,
                 runtime_mode=self.embodied_runtime_mode,
                 requester_id=(
-                    self.operator.operator_id
-                    if self.operator is not None
+                    caller.operator_id
+                    if caller is not None
                     else "mission-agent"
                 ),
                 scopes=scopes,
                 max_memories=max_memories,
                 max_corrections=max_corrections,
                 max_external_knowledge=max_external_knowledge,
-            )
+            ), source_reader=source_reader,
         )
 
     def _retrieve_planner_context(
@@ -1780,7 +1955,7 @@ class MissionAgent:
             plan_id=f"sealed:{artifact_id}:{plan_digest}",
         )
         validation_errors = [
-            *validate_plan_2d(plan),
+            *validate_plan_2d(plan, task_type_registry=self.task_type_registry),
             *MissionPlanValidator().validate(
                 plan,
                 self.registry,
@@ -2053,6 +2228,10 @@ class MissionAgent:
             retrieved_memories=list(memory_context_result.memories),
             operator_corrections=list(memory_context_result.corrections),
             external_knowledge=list(memory_context_result.external_knowledge),
+            shared_world_entities=list(memory_context_result.shared_world_entities),
+            world_memory_reader=self._world_memory_reader(mission_id),
+            world_evidence_reader=self._world_memory_reader(mission_id, tool_name=READ_WORLD_EVIDENCE_TOOL),
+            source_reader=self.context_source_reader(mission_id),
         )
         deliberation_result = self.mission_deliberation_runtime.deliberate(
             mission_id=mission_id,

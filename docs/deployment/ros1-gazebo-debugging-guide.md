@@ -2,6 +2,8 @@
 
 更新时间：2026-08-10
 
+双机器人部署、独立规划和并行运动的启动方法见 [Gazebo 双机器人指南](two-robot-gazebo.zh-CN.md)。本文保留单机器人导航验收基线。
+
 本文定义 FireClaw 当前 Plugin 架构的 Gazebo acceptance lane。固定 success
 baseline、same-task Mission 成功链、运行中 cancel、物理 action deadline timeout
 、原生 move_base abort/unreachable、diagnostics-first stall-recover 与

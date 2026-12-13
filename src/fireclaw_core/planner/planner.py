@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import re
 from typing import Any
 
@@ -49,6 +49,7 @@ class PlannerContext:
     skills: list[dict[str, Any]]
     context_envelope: dict[str, Any] | None = None
     context_manifest: dict[str, Any] | None = None
+    source_reader: Any | None = field(default=None, repr=False, compare=False)
 
 
 class RuleBasedPlanner:

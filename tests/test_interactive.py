@@ -18,6 +18,23 @@ def test_parse_builtin_command_help():
     assert arg is None
 
 
+def test_summary_answer_is_printed_without_confirmation_or_dispatch(capsys):
+    class Client:
+        def preview_mission(self, command):
+            return {"status": "answered", "message": "上一任务规划失败，尚未下发导航。", "preview_created": False}
+
+        def confirm_plan(self, *args, **kwargs):
+            raise AssertionError("An answer must never dispatch a mission.")
+
+    def confirm(_):
+        raise AssertionError("An answer must never ask for execution confirmation.")
+
+    assert _submit_and_follow(Client(), "为什么失败？", confirm_fn=confirm) is None
+    output = capsys.readouterr().out
+    assert "上一任务规划失败" in output
+    assert "无法生成任务预览" not in output
+
+
 def test_parse_builtin_command_cancel():
     action, arg = parse_builtin_command("cancel mission-123")
     assert action == "cancel"
@@ -99,6 +116,9 @@ def test_display_plan_preview_includes_structured_target(capsys):
 
     output = capsys.readouterr().out
     assert "Navigate to target position" in output
+    assert "计划校验码：sha256:digest" in output
+    assert "参与机器人：gazebo_turtlebot3" in output
+    assert "风险等级：中等" in output
     assert "目标：map (x=1.8, y=-0.1, yaw=-2.34)" in output
 
 
@@ -514,6 +534,34 @@ def test_display_thinking_trail(capsys):
     assert "target_unbound" in output
 
 
+def test_live_monitor_shows_policy_error_without_false_success(capsys):
+    from fireclaw_core.mission.interactive import LiveExecutionMonitor, _Style
+
+    monitor = LiveExecutionMonitor(style=_Style(enabled=False))
+    monitor.handle_event({
+        "event_type": "task.failed", "robot_id": "gazebo_turtlebot3",
+        "task_id": "task-failed",
+        "payload": {"error": {
+            "code": "invalid_tool_call_count", "stage": "decision",
+            "message": "Expected 1 tool call, received 0. sk-or-v1-dummy-secret-for-test",
+            "model": "fake-model",
+        }},
+    })
+    monitor.handle_event({
+        "event_type": "mission.report_generation_started",
+        "payload": {"status": "failed", "report_pending": True},
+    })
+    output = capsys.readouterr().out
+    assert "失败原因" in output
+    assert "invalid_tool_call_count" in output
+    assert "received 0" in output
+    assert "Robot Agent 决策" in output
+    assert "fake-model" in output
+    assert "dummy-secret-for-test" not in output
+    assert "物理任务已完成" not in output
+    assert "任务执行已结束" in output
+
+
 def test_live_execution_monitor_handle_event(capsys):
     from fireclaw_core.mission.interactive import LiveExecutionMonitor, _Style
 
@@ -542,6 +590,86 @@ def test_live_execution_monitor_handle_event(capsys):
     assert "正在前往目标点 (0.63, 0.54)" in output
     assert "机器人子任务已完成" in output
     assert monitor.message == "[gazebo_turtlebot3] 正在前往目标点 (0.63, 0.54)"
+
+
+def test_feedback_coalescing_is_per_robot_even_when_messages_interleave(capsys, monkeypatch):
+    from fireclaw_core.mission.interactive import LiveExecutionMonitor, _Style
+
+    clock = [100.0]
+    monkeypatch.setattr("fireclaw_core.mission.interactive.time.monotonic", lambda: clock[0])
+    monitor = LiveExecutionMonitor(style=_Style(enabled=False))
+    events = [{
+        "event_type": "action.feedback", "robot_id": robot, "task_id": "task-" + robot,
+        "payload": {"action_id": "move-" + robot, "phase": "moving", "message": "持续行进"},
+    } for robot in ("robot-a", "robot-b")]
+    for _ in range(20):
+        for event in events:
+            monitor.handle_event(event)
+        clock[0] += 0.1
+    assert capsys.readouterr().out.count("持续行进") == 2
+    clock[0] = 115.0
+    for event in events:
+        monitor.handle_event(event)
+    assert capsys.readouterr().out.count("持续行进") == 2
+
+
+def test_feedback_limits_numeric_progress_but_updates_latest_message(capsys, monkeypatch):
+    from fireclaw_core.mission.interactive import LiveExecutionMonitor, _Style
+
+    clock = [100.0]
+    monkeypatch.setattr("fireclaw_core.mission.interactive.time.monotonic", lambda: clock[0])
+    monitor = LiveExecutionMonitor(style=_Style(enabled=False))
+    event = {"event_type": "action.feedback", "task_id": "task-progress", "robot_id": "robot-a",
+             "payload": {"phase": "moving", "message": "距离目标 10 米"}}
+    monitor.handle_event(event)
+    capsys.readouterr()
+    clock[0] += 1
+    monitor.handle_event({**event, "payload": {**event["payload"], "message": "距离目标 9 米"}})
+    assert capsys.readouterr().out == ""
+    assert monitor.message == "[robot-a] 距离目标 9 米"
+
+
+def test_feedback_shows_phase_reason_warning_and_terminal_changes_immediately(capsys, monkeypatch):
+    from fireclaw_core.mission.interactive import LiveExecutionMonitor, _Style
+
+    monkeypatch.setattr("fireclaw_core.mission.interactive.time.monotonic", lambda: 100.0)
+    monitor = LiveExecutionMonitor(style=_Style(enabled=False))
+    event = {"event_type": "action.feedback", "task_id": "task-live", "robot_id": "robot-a",
+             "payload": {"phase": "moving", "message": "正常行进"}}
+    for change in ({}, {"phase": "holding", "message": "等待通道"},
+                   {"phase": "holding", "reason_code": "feedback_lost", "message": "传感器反馈丢失"},
+                   {"phase": "holding", "reason_code": "feedback_lost", "severity": "WARN", "message": "正在停车"},
+                   {"phase": "holding", "reason_code": "feedback_lost", "severity": "WARN", "message": "需要检查现场"}):
+        monitor.handle_event({**event, "payload": {**event["payload"], **change}})
+    monitor.handle_event({"event_type": "task.failed", "task_id": "task-live", "robot_id": "robot-a",
+                          "payload": {"error": {"code": "sensor_unavailable", "stage": "execution",
+                                                 "message": "传感器不可用"}}})
+    output = capsys.readouterr().out
+    for message in ("正常行进", "等待通道", "传感器反馈丢失", "正在停车", "需要检查现场", "传感器不可用"):
+        assert message in output
+
+
+def test_feedback_from_new_action_is_not_hidden_by_previous_action(capsys):
+    from fireclaw_core.mission.interactive import LiveExecutionMonitor, _Style
+
+    monitor = LiveExecutionMonitor(style=_Style(enabled=False))
+    for action in ("first", "second"):
+        monitor.handle_event({
+            "event_type": "action.feedback", "task_id": "task-actions", "robot_id": "robot-a",
+            "payload": {"action_id": action, "phase": "moving", "message": "动作开始"},
+        })
+    assert capsys.readouterr().out.count("动作开始") == 2
+
+
+def test_verbose_feedback_preserves_every_event(capsys):
+    from fireclaw_core.mission.interactive import LiveExecutionMonitor, _Style
+
+    monitor = LiveExecutionMonitor(style=_Style(enabled=False), show_details=True)
+    event = {"event_type": "action.feedback", "task_id": "task-verbose", "robot_id": "robot-a",
+             "payload": {"phase": "moving", "message": "完整反馈"}}
+    monitor.handle_event(event)
+    monitor.handle_event(event)
+    assert capsys.readouterr().out.count("完整反馈") >= 2
 
 
 def test_live_monitor_separates_plan_step_agent_round_and_ros_log(capsys):
@@ -866,6 +994,7 @@ def test_live_monitor_phase_summary_does_not_sum_overlapping_spans():
 
     lines = monitor.phase_summary_lines()
     rendered = "\n".join(lines)
+    assert "各机器人相加" in rendered
     assert "执行授权 10.0 秒" in rendered
     assert "恢复/重试 10.0 秒" in rendered
     assert "物理执行 20.0 秒" in rendered

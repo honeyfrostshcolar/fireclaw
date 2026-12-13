@@ -1,0 +1,33 @@
+[robot]
+id = "gazebo_turtlebot3_2"
+base_url = "http://127.0.0.1:8767"
+adapter = "ros1"
+ros1_config = "../ros1_configs/gazebo_turtlebot3_2_move_base.yaml"
+data_dir = "../../data/robots/gazebo_turtlebot3_2"
+capabilities = ["navigation", "patrol", "emergency_stop"]
+enabled_skills = ["navigate_to_point"]
+llm_exposed_skills = ["navigate_to_point"]
+primitive_skills = ["navigate_to_point"]
+
+[capability_skill_chains]
+navigation = ["navigate_to_point"]
+patrol = ["navigate_to_point"]
+
+[robot.sensor_discovery]
+enabled = true
+message_timeout_seconds = 2.0
+topic_namespace = "/robot2"
+
+[[robot.sensor_discovery.rules]]
+topic_pattern = "/robot2/camera/image_raw"
+message_type = "sensor_msgs/Image"
+sensor = "rgb_camera"
+confidence = 0.9
+confirmed = false
+
+[[robot.sensor_discovery.rules]]
+topic_pattern = "/robot2/scan"
+message_type = "sensor_msgs/LaserScan"
+sensor = "lidar"
+confidence = 0.99
+confirmed = true

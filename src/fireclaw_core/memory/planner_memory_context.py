@@ -28,6 +28,9 @@ from fireclaw_core.memory.mission_memory_facade import (
 from fireclaw_core.mission.mission_memory import MissionMemoryRecord, MissionMemoryStore
 from fireclaw_core.mission.mission_planning_audit import GuardDecision
 from fireclaw_core.rag.knowledge_grounding import ExternalKnowledgeRagAdapter
+from fireclaw_core.memory.world_scope import WorldMemoryScope
+from fireclaw_core.memory.context_sources import ContextSourceReader
+from fireclaw_core.memory.evidence_reads import unpack_records
 
 MAX_PLANNER_MEMORIES = 100
 MAX_PLANNER_CORRECTIONS = 100
@@ -109,6 +112,7 @@ class PlannerMemoryContextResult:
     memories: tuple[dict[str, Any], ...] = ()
     corrections: tuple[dict[str, Any], ...] = ()
     external_knowledge: tuple[dict[str, Any], ...] = ()
+    shared_world_entities: tuple[dict[str, Any], ...] = ()
     warnings: tuple[MemoryContextWarning, ...] = ()
     omitted_counts: dict[str, int] = field(default_factory=dict)
     restricted_access_granted: bool = False
@@ -132,6 +136,7 @@ class PlannerMemoryContextResult:
             ),
             details={
                 "accepted_memories": len(self.memories),
+                "shared_world_entities": len(self.shared_world_entities),
                 "accepted_corrections": len(self.corrections),
                 "accepted_external_knowledge": len(self.external_knowledge),
                 "external_knowledge_ids": [
@@ -252,7 +257,7 @@ class PlannerMemoryContextBuilder:
             "requires_current_state_revalidation": True,
         }, None
 
-    def build(self, request: PlannerMemoryContextRequest) -> PlannerMemoryContextResult:
+    def build(self, request: PlannerMemoryContextRequest, *, source_reader: ContextSourceReader | None = None) -> PlannerMemoryContextResult:
         """Build the planner memory context for the given request.
 
         Mission-scoped memory is empty when runtime_mode is None. External
@@ -295,6 +300,8 @@ class PlannerMemoryContextBuilder:
                 external_knowledge = self._external_knowledge_retriever.retrieve(
                     request.command,
                     limit=request.max_external_knowledge,
+                    **({"source_reader": source_reader} if source_reader is not None
+                       and isinstance(self._external_knowledge_retriever, ExternalKnowledgeRagAdapter) else {}),
                 )
                 external_knowledge_available = True
             except Exception as exc:
@@ -755,10 +762,43 @@ class PlannerMemoryContextBuilder:
         )
         final_corrections = corrections[:request.max_corrections]
 
+        # World entities are a distinct advisory channel, not cross-mission
+        # task-log candidates. The facade binds the world and permissions and
+        # rehydrates its projection from authoritative embodied evidence.
+        shared_entities: tuple[dict[str, Any], ...] = ()
+        if (
+            self._facade is not None and request.max_memories > 0
+            and isinstance(getattr(self._facade, "world_scope", None), WorldMemoryScope)
+        ):
+            try:
+                shared = self._facade.query_world_entities(
+                    MemoryAccessContext(
+                        mission_id=request.mission_id, runtime_mode=request.runtime_mode,
+                        requester_id=request.requester_id, scopes=request.scopes,
+                    ),
+                    limit=request.max_memories,
+                )
+                shared_entities = tuple(unpack_records(shared["entity_table"]) if shared.get("entity_encoding") == "table-v1" else shared["entities"])
+            except Exception as exc:
+                omit("shared_world_memory_unavailable", "world_memory", exception=exc)
+
+        if source_reader is not None:
+            def link_original(item: dict[str, Any]) -> dict[str, Any]:
+                record = authority_record_map.get(item.get("record_id"))
+                knowledge = knowledge_by_id.get(item.get("knowledge_id"))
+                original = record.to_dict() if record is not None else knowledge.to_dict() if knowledge is not None else None
+                if original is None:
+                    return source_reader.attach(item, kind="retrieved_memories")
+                reference = source_reader.register(original, kind="retrieved_memories")
+                return {**item, "source_ref": reference, "available_fields": sorted(original), "details_complete": False}
+            final_memories = [link_original(item) for item in final_memories]
+            final_corrections = [link_original(item) for item in final_corrections]
+
         return PlannerMemoryContextResult(
             memories=tuple(final_memories),
             corrections=tuple(final_corrections),
             external_knowledge=tuple(external_knowledge),
+            shared_world_entities=shared_entities,
             warnings=tuple(warnings),
             omitted_counts=omitted_counts,
             restricted_access_granted=restricted_access_granted,

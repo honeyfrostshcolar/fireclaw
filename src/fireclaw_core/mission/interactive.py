@@ -14,12 +14,14 @@ from typing import Any
 
 from fireclaw_core.gateway.auth import resolve_gateway_api_token
 from fireclaw_core.gateway.transport import GatewayTlsClientConfig
+from fireclaw_core.infra.log_redaction import redact_secrets
 from fireclaw_core.mission.console_input import ConsoleInput
 from fireclaw_core.mission.mission_gateway_client import (
     MissionGatewayClient,
     MissionGatewayRequestError,
     MissionGatewayStreamUnsupported,
 )
+from fireclaw_core.mission.report_delivery import MissionReportDelivery
 from fireclaw_core.mission.terminal_renderer import (
     TerminalAgentRenderer,
     sanitize_terminal_text,
@@ -58,6 +60,12 @@ _TERMINAL_STATUS_LABELS = {
 }
 
 _MISSION_OPERATION_LABELS = {
+    "answer_operator": "💬 回答操作员",
+    "inspect_history": "📖 查阅历史任务",
+    "finalize_history": "📝 收尾记忆查询回答",
+    "query_world_entities": "🌐 查阅共享实体记忆",
+    "read_world_evidence": "📖 读取原始记忆证据",
+    "read_context_source": "📖 展开上下文原文",
     "assemble_context": "🧩 组装可信规划上下文",
     "inspect_state": "🔍 探查机器人状态",
     "propose_plan": "🛡️ 制定并校验计划",
@@ -72,6 +80,7 @@ _MISSION_OPERATION_LABELS = {
 _MISSION_OUTCOME_LABELS = {
     "accepted": "校验通过",
     "observed": "已获得观察",
+    "finalization_requested": "切换为只读回答，不再查询或执行动作",
     "clarification_requested": "需要操作员澄清",
     "requested": "请求已生成",
     "rejected": "未通过校验",
@@ -850,6 +859,7 @@ class MissionPlanningMonitor:
             status = str(payload.get("status") or "unknown")
             status_label = {
                 "preview_ready": "封存计划预览已生成",
+                "answered": "已根据上下文回答",
                 "clarification_required": "需要操作员补充信息",
                 "escalated": "需要人工介入",
                 "blocked": "规划已阻塞",
@@ -876,7 +886,7 @@ class MissionPlanningMonitor:
                 title="Mission Agent · 规划阶段完成",
                 tone=(
                     "success"
-                    if status == "preview_ready"
+                    if status in {"preview_ready", "answered"}
                     else "warning"
                     if status in {"clarification_required", "escalated"}
                     else "error"
@@ -978,6 +988,9 @@ def _consume_planning_stream(
                 raise MissionPlanningStreamError(normalized_payload)
             if event_type == "planning.result":
                 final_result = normalized_payload
+                # A terminal planning result completes the request. Waiting for
+                # transport EOF can hold the confirmation prompt unnecessarily.
+                return final_result
         if final_result is None:
             raise MissionPlanningStreamError({
                 "error_code": "planning_stream_incomplete",
@@ -988,7 +1001,12 @@ def _consume_planning_stream(
             })
         return final_result
     finally:
-        monitor.stop()
+        try:
+            close = getattr(events, "close", None)
+            if callable(close):
+                close()
+        finally:
+            monitor.stop()
 
 
 def _run_planning_phase(
@@ -1047,6 +1065,9 @@ class LiveExecutionMonitor:
         self._started = False
         self._task_contexts: dict[str, dict[str, Any]] = {}
         self._last_secondary_signature: tuple[Any, ...] | None = None
+        self._feedback_display_state: dict[
+            tuple[str, str, str], tuple[tuple[str, ...], str, float]
+        ] = {}
         self._phase_starts: dict[tuple[str, str, str], float] = {}
         self._phase_durations: dict[str, float] = {}
         self._duration_event_ids: set[str] = set()
@@ -1204,7 +1225,7 @@ class LiveExecutionMonitor:
             lines = [f"计时来源：{source}"]
             if items:
                 lines.append(
-                    "阶段耗时（显式起止，各项可能重叠）："
+                    "阶段累计耗时（各机器人相加，各项可能重叠）："
                     + "；".join(items)
                 )
             if chain_duration is not None:
@@ -1252,6 +1273,44 @@ class LiveExecutionMonitor:
     def stop(self) -> None:
         with self._lock:
             self._started = False
+
+    def _show_feedback(
+        self,
+        event: dict[str, Any],
+        payload: dict[str, Any],
+        task_id: str,
+    ) -> bool:
+        """Coalesce routine progress per action; preserve lifecycle changes.
+
+        Use display wall time rather than producer time: a replayed batch must
+        not flood the terminal. Raw feedback, monitoring and timing are kept.
+        """
+
+        robot_id = str(event.get("robot_id") or payload.get("robot_id") or "")
+        message = _sanitize_terminal_text(payload.get("message"))
+        if message:
+            self.set_message(f"[{robot_id or 'Robot'}] {message}")
+        key = (
+            task_id,
+            robot_id,
+            str(payload.get("action_id") or payload.get("tool_name")
+                or payload.get("skill_name") or payload.get("plan_step_index") or "action"),
+        )
+        state = tuple(str(payload.get(name) or "") for name in (
+            "phase", "reason_code", "status", "severity",
+        ))
+        now = time.monotonic()
+        previous = self._feedback_display_state.get(key)
+        if previous is not None:
+            last_state, last_message, last_shown = previous
+            urgent = str(payload.get("severity") or "").lower() in {
+                "warn", "warning", "error", "fatal", "critical",
+            }
+            if state == last_state and now - last_shown < 15.0:
+                if not urgent or message == last_message:
+                    return False
+        self._feedback_display_state[key] = (state, message, now)
+        return True
 
     def handle_event(self, event: dict[str, Any]) -> None:
         event_type, payload = _normalized_event(event)
@@ -1398,7 +1457,18 @@ class LiveExecutionMonitor:
             if tool_name:
                 self._tool_calls_shown.add(tool_key)
 
-        if not self.show_details and event_type in {"action.feedback", "ros.log"}:
+        routine_feedback = (
+            event_type == "action.feedback"
+            and semantic_event_type == "action.feedback"
+        )
+        if not self.show_details and routine_feedback:
+            if not self._show_feedback(event, payload, task_id):
+                return
+
+        if not self.show_details and (
+            event_type == "ros.log"
+            or (event_type == "action.feedback" and not routine_feedback)
+        ):
             signature = (
                 event_type,
                 semantic_event_type,
@@ -1500,7 +1570,7 @@ _EVENT_LABELS = {
     "mission.sealed_execution_started": "开始执行已确认的封存计划",
     "mission.sealed_plan_execution_started": "开始执行已确认的封存计划",
     "mission.sealed_plan_loaded": "已载入封存计划",
-    "mission.report_generation_started": "物理任务已完成；最终报告后台生成中",
+    "mission.report_generation_started": "任务执行已结束；最终报告后台生成中",
     "mission.report_ready": "最终报告已生成",
     "mission.final_report_ready": "最终报告已生成",
     "mission.planning": "正在规划任务",
@@ -1701,6 +1771,16 @@ def _event_observability_lines(
     lines: list[str] = []
     show_details = payload.get("_tui_show_details") is True
     event_type = str(event.get("event_type") or event.get("type") or "")
+    error = payload.get("error")
+    if isinstance(error, dict):
+        code = str(error.get("code") or "policy_error")
+        message = str(error.get("message") or "未记录具体错误")
+        safe_error = _sanitize_terminal_text(redact_secrets(f"{code}：{message}"))[:1200]
+        lines.append(f"失败原因：{safe_error}")
+        if error.get("stage") == "decision":
+            lines.append("失败阶段：Robot Agent 决策（本回合未下发动作）")
+        if isinstance(error.get("model"), str):
+            lines.append(f"模型：{_sanitize_terminal_text(redact_secrets(error['model']))[:200]}")
     source_event_type = payload.get("source_event_type")
     phase = payload.get("_tui_phase")
     if (
@@ -1939,6 +2019,8 @@ def parse_builtin_command(input_text: str) -> tuple[str, str | None]:
         return "help", None
     if text in {"help", "quit", "exit", "status"}:
         return text, None
+    if text == "report" or text.startswith("report "):
+        return "report", text.split(maxsplit=1)[1].strip() if " " in text else None
     if text.startswith("cancel ") or text == "cancel":
         mission_id = text[len("cancel "):].strip() if text.startswith("cancel ") else None
         return "cancel", mission_id
@@ -1967,6 +2049,8 @@ def _summarize_observation(kind: str, data: dict[str, Any]) -> str:
     if kind == "fleet_state":
         robots = data.get("robots") or []
         return f"获取到 Fleet 状态 (共 {len(robots)} 台机器人在线)"
+    if kind.startswith('agent_tool:') and isinstance(data.get('output'), (dict, list)):
+        return f"{kind} ({data.get('status', 'observed')}): {str(data['output'])[:120]}"
     return f"{kind}: {str(data)[:80]}"
 
 
@@ -2092,12 +2176,18 @@ def run_interactive(
     show_details: bool = False,
 ) -> None:
     style = _GLOBAL_STYLE
+    api_token = resolve_gateway_api_token(api_token)
     client = MissionGatewayClient(
         server_url,
         timeout=timeout,
-        api_token=resolve_gateway_api_token(api_token),
+        api_token=api_token,
         tls=tls,
     )
+    set_timing_sink = getattr(client, 'set_timing_sink', None)
+    history_path = getattr(_get_console_input(), 'history_path', None)
+    if callable(set_timing_sink) and history_path is not None:
+        from fireclaw_core.mission.console_timing import ConsoleTimingRecorder
+        set_timing_sink(ConsoleTimingRecorder(Path(history_path).with_name('console-timing.jsonl')))
     print()
     print(style.bold(style.cyan("═" * 55)))
     print(style.bold(style.cyan("  🔥 FireClaw 具身智能任务控制台")))
@@ -2105,6 +2195,30 @@ def run_interactive(
     print(style.gray("  输入 help 查看命令；输入 quit 退出。"))
     print(style.bold(style.cyan("═" * 55)))
     print()
+    # Report retrieval must not inherit a long planning/SSE timeout. The
+    # session owns one poller and stops it before restoring terminal output.
+    report_client = MissionGatewayClient(
+        server_url, timeout=min(timeout, 2.0), api_token=api_token, tls=tls,
+    )
+    reports = MissionReportDelivery(
+        report_client.get_mission_report,
+        lambda mid, report: _display_final_report(mid, report, style=style),
+        lambda message: MissionTerminalRenderer(style=style).render_primary_status(
+            "报告通知", [message], tone="warning",
+        ),
+    )
+    with _get_console_input().background_output(), reports:
+        _run_operator_loop(client, report_client, reports, style=style, show_details=show_details)
+
+
+def _run_operator_loop(
+    client: MissionGatewayClient,
+    report_client: MissionGatewayClient,
+    reports: MissionReportDelivery,
+    *,
+    style: _Style,
+    show_details: bool,
+) -> None:
     last_mission_id: str | None = None
     while True:
         try:
@@ -2119,7 +2233,7 @@ def run_interactive(
             _save_console_history()
             return
         if action == "help":
-            print(style.gray("命令：help、status、follow [mission_id]、cancel [mission_id]、quit，或直接输入自然语言任务。"))
+            print(style.gray("命令：help、status、follow [mission_id]、report [mission_id]、cancel [mission_id]、quit，或直接输入自然语言任务。"))
             continue
         if action == "status":
             try:
@@ -2128,6 +2242,24 @@ def run_interactive(
                     print(style.cyan(f"最近活跃任务：{last_mission_id}（输入 follow 重新接入监控）"))
             except MissionGatewayRequestError as exc:
                 _display_gateway_request_error("状态查询失败", exc)
+            continue
+        if action == "report":
+            target_id = arg or last_mission_id
+            if not target_id:
+                print("当前没有已知任务。用法：report <mission_id>")
+                continue
+            try:
+                report = report_client.get_mission_report(target_id)
+                if not reports.deliver(target_id, report, repeat=True):
+                    if report.get("status") == "not_found":
+                        print("未找到该任务的最终报告，请核对任务 ID。")
+                    else:
+                        reports.watch(target_id)
+                        print("最终报告尚未就绪，准备好后将自动显示；可继续输入。")
+            except MissionGatewayRequestError as exc:
+                _display_gateway_request_error("报告查询失败", exc)
+            except Exception:
+                print("报告暂时无法查询；任务执行状态未改变，请稍后重试。")
             continue
         if action == "follow":
             target_id = arg or last_mission_id
@@ -2141,7 +2273,9 @@ def run_interactive(
                     target_id,
                     style=style,
                     show_details=show_details,
+                    report_delivery=reports,
                 )
+                last_mission_id = target_id
             except KeyboardInterrupt:
                 print(style.yellow("\n已停止本地观察；远端任务仍在该机器人上自主安全执行。"))
                 print(style.gray(f"💡 提示：输入 follow 继续追踪该任务进度，或输入 cancel 取消该任务 ({target_id})。"))
@@ -2171,6 +2305,7 @@ def run_interactive(
                     arg,
                     style=style,
                     show_details=show_details,
+                    report_delivery=reports,
                 )
                 if mid:
                     last_mission_id = mid
@@ -2190,6 +2325,7 @@ def _follow_mission_stream(
     reconnect_max_seconds: float = 4.0,
     max_reconnect_attempts: int | None = None,
     show_details: bool = False,
+    report_delivery: MissionReportDelivery | None = None,
 ) -> None:
     style = style or _GLOBAL_STYLE
     last_sequence = 0
@@ -2227,9 +2363,12 @@ def _follow_mission_stream(
                     reconnect_attempts = 0
                     reconnect_delay = max(0.01, reconnect_initial_seconds)
 
+                    event_type = str(event.get("event_type") or event.get("type") or "")
+                    if event_type in {"mission.report_ready", "mission.final_report_ready"} and report_delivery is not None:
+                        report_delivery.deliver(mission_id, event.get("payload"))
+                        continue
                     monitor.handle_event(event)
 
-                    event_type = str(event.get("event_type") or event.get("type") or "")
                     terminal = _MISSION_TERMINAL_EVENTS.get(event_type)
                     if terminal is not None:
                         monitor.render_phase_summary()
@@ -2245,6 +2384,7 @@ def _follow_mission_stream(
                         )
                         if terminal not in {"succeeded", "completed"}:
                             _print_terminal_reason(client, mission_id)
+                        _schedule_final_report(report_delivery, mission_id, event.get("payload"), style=style)
                         return
 
                 snapshot = _mission_status_snapshot(client, mission_id)
@@ -2263,6 +2403,7 @@ def _follow_mission_stream(
                     )
                     if terminal not in {"succeeded", "completed"}:
                         _print_terminal_reason(client, mission_id)
+                    _schedule_final_report(report_delivery, mission_id, snapshot, style=style)
                     return
             except KeyboardInterrupt:
                 raise
@@ -2290,6 +2431,54 @@ def _follow_mission_stream(
         monitor.stop()
 
 
+def _schedule_final_report(
+    delivery: MissionReportDelivery | None,
+    mission_id: str,
+    snapshot: Any,
+    *,
+    style: _Style,
+) -> None:
+    if delivery is None:
+        return
+    if isinstance(snapshot, dict):
+        if delivery.deliver(mission_id, snapshot.get("final_report")):
+            return
+        run = snapshot.get("run")
+        if isinstance(run, dict) and delivery.deliver(mission_id, run.get("final_report")):
+            return
+    if delivery.watch(mission_id):
+        MissionTerminalRenderer(style=style).render_thought(
+            "最终报告准备好后将自动显示；现在可以继续输入。",
+            label="Mission Report",
+            details=[f"手动查询：report {mission_id}"],
+        )
+
+
+def _display_final_report(
+    mission_id: str,
+    report: dict[str, Any],
+    *,
+    style: _Style | None = None,
+) -> None:
+    """Display bounded advisory content, never raw trace/hidden reasoning."""
+    def clean(value: Any, limit: int = 1200) -> str:
+        return _sanitize_terminal_text(redact_secrets(str(value)))[:limit]
+
+    lines = [clean(report["summary"], 6000)]
+    for key, label in (("completed", "已完成"), ("needs_attention", "需要注意")):
+        items = report.get(key)
+        if isinstance(items, list):
+            lines.extend(f"{label}：{clean(item)}" for item in items[:10])
+    next_action = report.get("next_operator_action")
+    if next_action:
+        lines.append(f"下一步建议：{clean(next_action)}")
+    if report.get("generated_by") == "deterministic_fallback":
+        lines.append("模型报告不可用或未配置；以上为根据执行记录生成的确定性报告。")
+    MissionTerminalRenderer(style=style or _GLOBAL_STYLE).render_final_response(
+        "\n".join(lines), title=f"📄 任务报告 · {clean(mission_id, 256)}",
+    )
+
+
 def _submit_and_follow(
     client: MissionGatewayClient,
     command: str,
@@ -2302,6 +2491,7 @@ def _submit_and_follow(
     max_reconnect_attempts: int | None = None,
     style: _Style | None = None,
     show_details: bool = False,
+    report_delivery: MissionReportDelivery | None = None,
 ) -> str | None:
     style = style or _GLOBAL_STYLE
     phase_streamed = False
@@ -2421,6 +2611,11 @@ def _submit_and_follow(
             print(f"提交澄清回答异常：{exc}")
             return None
         preview_status = str(preview.get("status") or "unknown")
+    if preview_status == "answered":
+        MissionTerminalRenderer(style=style).render_final_response(
+            str(preview.get("message") or ""), title="Mission Agent · 回答",
+        )
+        return None
     if preview_status != "preview_ready":
         print(f"无法生成任务预览：{preview.get('message') or preview_status}")
         return None
@@ -2434,6 +2629,11 @@ def _submit_and_follow(
             style=style,
             show_details=show_details,
         )
+    record_timing = getattr(client, 'record_timing', None)
+    timing_identity = {'artifact_id': preview.get('artifact_id'), 'session_id': preview.get('session_id')}
+    if callable(record_timing):
+        record_timing('confirmation_prompt_started', **timing_identity)
+    prompt_started = time.monotonic()
     confirmed = (
         confirm_fn(preview)
         if confirm_fn is not None
@@ -2445,6 +2645,9 @@ def _submit_and_follow(
         .lower()
         in {"y", "yes"}
     )
+    if callable(record_timing):
+        record_timing('confirmation_input_received', **timing_identity, confirmed=bool(confirmed),
+                      duration_ms=round((time.monotonic() - prompt_started) * 1000, 3))
     if not confirmed:
         print("未确认；任务没有下发。")
         return None
@@ -2480,6 +2683,7 @@ def _submit_and_follow(
         reconnect_initial_seconds=reconnect_initial_seconds,
         reconnect_max_seconds=reconnect_max_seconds,
         max_reconnect_attempts=max_reconnect_attempts,
+        report_delivery=report_delivery,
     )
     return mission_id
 
@@ -2500,17 +2704,19 @@ def _display_gateway_request_error(
 def _display_plan_preview(preview: dict[str, Any], style: _Style | None = None) -> None:
     """Render only fields sealed by the Gateway preview response."""
     style = style or _GLOBAL_STYLE
+    risk = str(preview.get("risk_level") or "UNKNOWN")
+    risk_label = {"low": "低", "medium": "中等", "high": "高", "critical": "极高"}.get(risk, risk)
     lines = [
-        f"Plan digest: {preview.get('plan_digest') or 'UNKNOWN'}",
-        f"Robots: {', '.join(preview.get('robot_ids') or []) or 'UNKNOWN'}",
-        f"Risk: {preview.get('risk_level') or 'UNKNOWN'}",
+        f"计划校验码：{preview.get('plan_digest') or '未知'}",
+        f"参与机器人：{', '.join(preview.get('robot_ids') or []) or '未知'}",
+        f"风险等级：{risk_label if risk != 'UNKNOWN' else '未知'}",
     ]
     for step in preview.get("steps") or []:
         if not isinstance(step, dict):
             continue
         index = step.get("index", "?")
-        robot_id = step.get("robot_id") or "UNKNOWN"
-        step_command = step.get("command") or "UNKNOWN"
+        robot_id = step.get("robot_id") or "未知"
+        step_command = step.get("command") or "未知"
         lines.append(f"{index}. [{robot_id}] {step_command}")
         target_text = _format_plan_target(step.get("target"))
         if target_text is not None:

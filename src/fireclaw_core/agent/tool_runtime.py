@@ -70,6 +70,7 @@ class AgentTool:
     max_execution_seconds: float = 30.0
     max_result_bytes: int = 256 * 1024
     metadata: dict[str, Any] = field(default_factory=dict)
+    result_kind: Literal['observation', 'plan_proposal'] = 'observation'
 
     def __post_init__(self) -> None:
         if not isinstance(self.name, str) or not self.name.strip():
@@ -89,6 +90,10 @@ class AgentTool:
             )
         if not callable(self.handler):
             raise TypeError(f"Agent Tool {self.name!r} handler must be callable.")
+        if self.result_kind not in {'observation', 'plan_proposal'}:
+            raise ValueError('Unsupported Tool result kind')
+        if self.result_kind == 'plan_proposal' and (self.effect != 'read' or self.roles != ('mission_agent',)):
+            raise ValueError('Plan proposal Tools must be read-only and Mission-only')
         if not self.roles or not self.modes:
             raise ValueError(
                 f"Agent Tool {self.name!r} must declare roles and modes."

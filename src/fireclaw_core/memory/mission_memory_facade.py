@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
+import json
+import hashlib
 import math
 from typing import Any, Callable
 
@@ -21,8 +23,12 @@ from fireclaw_core.memory.entity_memory import (
     EntityMemoryService,
     FireClawEntity,
 )
+from fireclaw_core.memory.evidence_reads import (
+    EvidenceReadSnapshots, bounded_entity_page, bounded_evidence_read, canonical_json, content_hash,
+)
 from fireclaw_core.memory.memory_lifecycle import MissionMemoryLifecycleStore
 from fireclaw_core.memory.working_memory import EmbodiedWorkingMemory, WorkingMemoryConfig
+from fireclaw_core.memory.world_scope import WorldMemoryScope
 
 
 MEMORY_RESTRICTED_READ_SCOPE = "memory.restricted.read"
@@ -146,6 +152,9 @@ class MissionMemoryFacade:
         self._entity_memory = entity_memory
         self._robot_state_provider = robot_state_provider
         self._lifecycle = lifecycle
+        self._read_snapshots = EvidenceReadSnapshots(
+            store.evidence_store.path.with_suffix(".reads.sqlite3"),
+        )
         self.config = config or MissionMemoryFacadeConfig()
         self._freshness_config = (
             working_memory.config if working_memory is not None else self.config.working_memory
@@ -154,6 +163,245 @@ class MissionMemoryFacade:
     @property
     def runtime_mode(self) -> str:
         return self._runtime_mode
+
+    @property
+    def world_scope(self) -> WorldMemoryScope | None:
+        return self._store.world_scope
+
+    def query_world_entities(
+        self, access: MemoryAccessContext, *, name: str | None = None,
+        entity_id: str | None = None, entity_kind: str | None = None,
+        limit: int | None = None, reference_at: str | None = None, offset: int = 0,
+        snapshot_id: str | None = None, view: str = "auto", max_chars: int = 5500,
+    ) -> dict[str, Any]:
+        """Read host-scoped world entities without admitting task logs as live state."""
+        self._validate_world_access(access)
+        scope = self.world_scope
+        assert scope is not None
+        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+            raise ValueError("World entity offset must be a non-negative integer.")
+        self._validate_read_chars(max_chars)
+        if view not in {"auto", "summary"}:
+            raise ValueError("World entity view must be auto or summary.")
+        if entity_kind is not None and (not isinstance(entity_kind, str) or entity_kind not in ENTITY_KINDS):
+            raise ValueError("Invalid shared world entity_kind.")
+        for key, value in (("name", name), ("entity_id", entity_id)):
+            if value is not None and (not isinstance(value, str) or not value.strip() or len(value) > 256):
+                raise ValueError(f"World entity {key} must contain 1-256 characters.")
+        filters = {key: value for key, value in (("name", name), ("entity_id", entity_id), ("entity_kind", entity_kind))
+                   if value is not None}
+        if snapshot_id is None:
+            source = self._world_snapshot_source()
+            if len(source) > 200_000:
+                raise ValueError("World memory snapshot exceeds the event scan budget.")
+            visible = self._world_visible_events(access, source)
+            descriptor = {
+                "source_count": len(source), "source_hash": self._world_source_hash(source),
+                "visibility_hash": content_hash([event.event_id for event in visible]),
+                "projection_version": 1, "freshness_policy": content_hash(asdict(self._freshness_config)),
+                "filters": filters, "reference_at": reference_at or datetime.now(timezone.utc).isoformat(),
+            }
+            snapshot_id = self._read_snapshots.create(self._world_principal(access), descriptor)
+        else:
+            descriptor, visible = self._load_world_snapshot(access, snapshot_id)
+            if filters and filters != descriptor["filters"]:
+                raise ValueError("World memory snapshot filters cannot be changed; start a new query.")
+            filters = descriptor["filters"]
+        entities = self._require_entity_memory().list_world_entities(
+            world_scope=scope, include_restricted=access.can_read_restricted,
+            source_events=visible,
+        )
+        name, entity_id, entity_kind = (filters.get(key) for key in ("name", "entity_id", "entity_kind"))
+        if entity_id is not None:
+            entities = [entity for entity in entities if entity.entity_id == entity_id]
+        if entity_kind is not None:
+            entities = [entity for entity in entities if entity.entity_kind == entity_kind]
+        if name is not None:
+            needle = name.strip().casefold()
+            entities = [entity for entity in entities if any(needle in alias.casefold() for alias in entity.aliases)]
+        bounded_limit = self._bounded_limit(limit)
+        total = len(entities)
+        reference = _parse_timestamp(descriptor["reference_at"])
+        payloads = []
+        for entity in entities[offset:offset + bounded_limit]:
+            payload = self._world_entity_payload(entity, reference, visible)
+            payload["available_fields"] = sorted(payload)
+            payload["detail_ref"] = {"snapshot_id": snapshot_id, "entity_id": entity.entity_id}
+            payloads.append(payload)
+        positioned = sum(entity.current_pose is not None for entity in entities)
+        result = self._envelope(
+            access,
+            {"memory_scope": "shared_world", "world_scope": scope.to_dict(),
+             "snapshot_id": snapshot_id, "snapshot_reference_at": descriptor["reference_at"],
+             "entities": payloads, "count": len(payloads), "total_entities": total,
+             "offset": offset, "next_offset": offset + len(payloads) if offset + len(payloads) < total else None,
+             "truncated": offset + len(payloads) < total, "retrieval_mode": "world_scoped_entity_projection",
+             "query": {**filters, "snapshot_id": snapshot_id, "offset": offset},
+             "legacy_unscoped_events_shared": False, "identity_evidence_included": False,
+             "structured_scan": {"complete": True, "checked_entity_records": total,
+                                 "with_historical_pose": positioned, "without_historical_pose": total - positioned,
+                                 "physical_identity_verified": False, "scope": "authorized_snapshot_filtered_entities"}},
+            evidence_ids=[],
+            requires_revalidation=True,
+        )
+        result = bounded_entity_page(result, max_chars=max_chars, summary_only=view == "summary")
+        result["catalog_coverage"] = self._read_snapshots.delivered(
+            snapshot_id, "catalog", offset, offset + result["count"], total,
+        )
+        result["page_bounded"] = True
+        if result["next_offset"] is not None:
+            result["next_query"] = {"snapshot_id": snapshot_id, "offset": result["next_offset"]}
+        if not result["catalog_coverage"]["complete"]:
+            result["resume_query"] = {"snapshot_id": snapshot_id, "offset": result["catalog_coverage"]["first_unread"]}
+        else:
+            result.pop("resume_query", None)
+        return result
+
+    def validate_world_snapshot(self, access: MemoryAccessContext, *, snapshot_id: str) -> None:
+        """Revalidate a retained host projection without delivering more data."""
+        self._validate_world_access(access)
+        self._load_world_snapshot(access, snapshot_id)
+
+    def read_world_evidence(
+        self, access: MemoryAccessContext, *, snapshot_id: str,
+        entity_id: str | None = None, event_id: str | None = None,
+        field: str = "", offset: int = 0, max_chars: int = 5500,
+    ) -> dict[str, Any]:
+        """Read an exact authorized entity/event or continue inside one large field."""
+        self._validate_world_access(access)
+        self._validate_read_chars(max_chars)
+        if (entity_id is None) == (event_id is None):
+            raise ValueError("Provide exactly one entity_id or event_id.")
+        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+            raise ValueError("Evidence offset must be a non-negative integer.")
+        target_id = entity_id if entity_id is not None else event_id
+        if not isinstance(target_id, str) or not target_id.strip() or len(target_id) > 256:
+            raise ValueError("Evidence ID must contain 1-256 characters.")
+        descriptor, visible = self._load_world_snapshot(access, snapshot_id)
+        entities = self._require_entity_memory().list_world_entities(
+            world_scope=self.world_scope, include_restricted=access.can_read_restricted, source_events=visible,
+        )
+        filters = descriptor["filters"]
+        entities = [entity for entity in entities
+                    if (not filters.get("entity_id") or entity.entity_id == filters["entity_id"])
+                    and (not filters.get("entity_kind") or entity.entity_kind == filters["entity_kind"])
+                    and (not filters.get("name") or any(filters["name"].strip().casefold() in alias.casefold() for alias in entity.aliases))]
+        if entity_id is not None:
+            entity = next((item for item in entities if item.entity_id == entity_id), None)
+            if entity is None:
+                raise ValueError("Evidence is unavailable in this authorized snapshot.")
+            value = self._world_entity_payload(entity, _parse_timestamp(descriptor["reference_at"]), visible)
+            kind = "entity"
+        else:
+            eligible = {source for entity in entities for source in self._world_entity_evidence_ids(entity, visible)}
+            by_id = {event.event_id: event for event in visible}
+            pending = list(eligible)
+            while pending:
+                source = by_id.get(pending.pop())
+                if source is not None:
+                    for parent in source.derived_from:
+                        if parent in by_id and parent not in eligible:
+                            eligible.add(parent)
+                            pending.append(parent)
+            if event_id not in eligible or event_id not in by_id:
+                raise ValueError("Evidence is unavailable in this authorized snapshot.")
+            value = redact_dict(by_id[event_id].to_mission_record().to_dict())
+            kind = "event"
+        metadata = self._envelope(access, {
+            "snapshot_id": snapshot_id, "record_kind": kind, "record_id": target_id, "field": field,
+            "historical_only": True, "can_authorize_action": False,
+        }, evidence_ids=[event_id] if event_id else self._world_entity_evidence_ids(entity, visible)[:4], requires_revalidation=True)
+        return bounded_evidence_read(
+            value, metadata=metadata, field=field, offset=offset, max_chars=max_chars,
+            continuation={"snapshot_id": snapshot_id, kind + "_id": target_id},
+            coverage=lambda start, end, total: self._read_snapshots.delivered(
+                snapshot_id, canonical_json([kind, target_id, field]), start, end, total,
+            ),
+        )
+
+    @staticmethod
+    def _validate_read_chars(value: int) -> None:
+        if isinstance(value, bool) or not isinstance(value, int) or not 2048 <= value <= 64_000:
+            raise ValueError("max_chars must be an integer between 2048 and 64000.")
+
+    def _validate_world_access(self, access: MemoryAccessContext) -> None:
+        self._validate_access(access)
+        if self.world_scope is None:
+            raise ValueError("Shared world memory is not configured.")
+        if not (access.scopes & {"state.read", "mission.read", "memory.world.read", "admin"}):
+            raise ValueError("Shared world memory requires state.read or memory.world.read.")
+
+    def _world_principal(self, access: MemoryAccessContext) -> str:
+        return content_hash({"requester_id": access.requester_id, "runtime_mode": access.runtime_mode,
+                             "world_scope": self.world_scope.to_dict(), "scopes": sorted(access.scopes)})
+
+    def _world_visible_events(
+        self, access: MemoryAccessContext, source: tuple[EmbodiedMemoryEvent, ...],
+    ) -> tuple[EmbodiedMemoryEvent, ...]:
+        return tuple(event for event in source
+                     if event.world_scope == self.world_scope and event.runtime_mode == access.runtime_mode
+                     and event.event_type in {"observation", "entity_mention", "entity_resolution"}
+                     and (access.can_read_restricted or event.sensitivity != "restricted")
+                     and (self._lifecycle is None or self._lifecycle.state(event.mission_id).operational))
+
+    def _world_snapshot_source(self) -> tuple[EmbodiedMemoryEvent, ...]:
+        return tuple(self._store.list_events(
+            event_types=frozenset({"observation", "entity_mention", "entity_resolution"}),
+            world_scope=self.world_scope, runtime_mode=self._runtime_mode,
+        ))
+
+    @staticmethod
+    def _world_source_hash(events: tuple[EmbodiedMemoryEvent, ...]) -> str:
+        digest = hashlib.sha256()
+        for event in events:
+            data = canonical_json(event.to_mission_record().to_dict()).encode("utf-8")
+            digest.update(str(len(data)).encode("ascii") + b":" + data)
+        return digest.hexdigest()
+
+    def _load_world_snapshot(
+        self, access: MemoryAccessContext, snapshot_id: str,
+    ) -> tuple[dict[str, Any], tuple[EmbodiedMemoryEvent, ...]]:
+        descriptor = self._read_snapshots.load(snapshot_id, self._world_principal(access))
+        if descriptor.get("projection_version") != 1 or descriptor.get("freshness_policy") != content_hash(asdict(self._freshness_config)):
+            raise ValueError("Memory snapshot projection policy changed; repeat the original query.")
+        source = self._world_snapshot_source()[:descriptor["source_count"]]
+        if len(source) != descriptor["source_count"] or self._world_source_hash(source) != descriptor["source_hash"]:
+            raise ValueError("Memory snapshot source changed; repeat the original query.")
+        visible = self._world_visible_events(access, source)
+        if content_hash([event.event_id for event in visible]) != descriptor["visibility_hash"]:
+            raise ValueError("Memory snapshot visibility changed; repeat the original query.")
+        return descriptor, visible
+
+    def _world_entity_evidence_ids(
+        self, entity: FireClawEntity, events: tuple[EmbodiedMemoryEvent, ...],
+    ) -> list[str]:
+        visible_ids = {event.event_id for event in events}
+        visible_entities = {event.payload.get("entity_id") for event in events if event.event_type == "entity_mention"}
+        mentions = set(entity.mention_event_ids)
+        resolutions = []
+        for event in events:
+            if event.event_type != "entity_resolution":
+                continue
+            payload = event.payload
+            related_ids = set(payload.get("entity_ids") or ()) | set(payload.get("candidate_entity_ids") or ())
+            related_ids.update(value for value in (payload.get("entity_id"), payload.get("target_entity_id")) if value is not None)
+            source_ids = set(event.derived_from) | set(payload.get("mention_event_ids") or ())
+            if not related_ids.issubset(visible_entities) or not source_ids.issubset(visible_ids):
+                continue
+            if entity.entity_id in related_ids or mentions.intersection(source_ids):
+                resolutions.append(event.event_id)
+        return _unique_ids([*self._entity_evidence_ids(entity), *resolutions])
+
+    def _world_entity_payload(
+        self, entity: FireClawEntity, reference: datetime, events: tuple[EmbodiedMemoryEvent, ...],
+    ) -> dict[str, Any]:
+        payload = self._entity_payload(entity, reference)
+        payload["evidence_event_ids"] = self._world_entity_evidence_ids(entity, events)
+        payload.pop("current_pose", None)
+        payload.update(last_observed_pose=entity.current_pose.to_dict() if entity.current_pose else None,
+                       memory_scope="shared_world", can_authorize_action=False)
+        # Normalize tuples before recursive secret redaction and JSON-pointer reads.
+        return redact_dict(json.loads(canonical_json(payload)))
 
     def get_current_context(
         self,

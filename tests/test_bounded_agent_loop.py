@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 
 import pytest
 
@@ -10,6 +11,7 @@ from fireclaw_core.agent.bounded_loop import (
     BoundedAgentLoop,
 )
 from fireclaw_core.agent.loop_checkpoint import (
+    AgentLoopCheckpoint,
     JsonlAgentLoopCheckpointStore,
 )
 
@@ -17,6 +19,42 @@ from fireclaw_core.agent.loop_checkpoint import (
 @dataclass(frozen=True)
 class Decision:
     operation: str
+
+
+def test_policy_failure_is_persisted_without_dispatch_or_secret(tmp_path):
+    store = JsonlAgentLoopCheckpointStore(tmp_path / "loop.jsonl")
+    calls = []
+
+    def decide(turn):
+        raise ValueError('task-failed: api_key="private-credential-value"')
+
+    result = BoundedAgentLoop(checkpoint_store=store).run(
+        run_id="run-failed", checkpoint_key="checkpoint-failed",
+        decide=decide, execute=lambda *args: calls.append(args),
+    )
+
+    assert result.reason_code == "policy_error"
+    assert result.error["code"] == "policy_exception"
+    assert result.error["error_type"] == "ValueError"
+    assert result.error["stage"] == "decision"
+    assert result.error["iteration"] == 1
+    assert result.attempts[0].operation == "policy_decision"
+    assert result.attempts[0].reason_code == "policy_exception"
+    assert calls == []
+    assert result.observations == ()
+    checkpoint = store.latest("checkpoint-failed")
+    assert checkpoint.error == result.error
+    assert checkpoint.pending_operation is None
+    serialized = json.dumps(result.to_dict()) + store.path.read_text()
+    assert "private-credential-value" not in serialized
+    assert "task-failed" in serialized
+    assert result.error["causes"][0]["frames"][-1]["function"] == "decide"
+    # Existing v1 checkpoints without the optional field remain readable.
+    legacy = checkpoint.to_dict()
+    legacy.pop("error")
+    restored = AgentLoopCheckpoint.from_dict(legacy)
+    assert restored.error is None
+    assert "error" not in restored.to_dict()
 
 
 def test_bounded_loop_returns_tool_observation_to_next_turn():

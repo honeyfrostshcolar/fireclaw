@@ -238,6 +238,7 @@ class RobotSubagentClient:
         limit: int,
         mission_id: str,
         runtime_mode: str,
+        timeout_seconds: float | None = None,
     ) -> dict[str, Any]:
         request_value = self._build_memory_replication_request(
             entry,
@@ -249,7 +250,7 @@ class RobotSubagentClient:
         try:
             with self._transport.open(
                 request_value,
-                timeout=self.timeout_seconds,
+                timeout=self.timeout_seconds if timeout_seconds is None else min(self.timeout_seconds, timeout_seconds),
             ) as response:
                 return _decode_json_response(
                     read_bounded_gateway_response(

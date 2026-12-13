@@ -26,5 +26,11 @@ def create_robot_adapter(
     if adapter == "ros1":
         if config_path is None:
             raise ValueError("ros1 adapter requires config_path.")
-        return Ros1RobotAdapter(config=load_ros1_adapter_config(config_path), transport=ros1_transport)
+        config = load_ros1_adapter_config(config_path)
+        return Ros1RobotAdapter(
+            config=config,
+            transport=ros1_transport,
+            pose_map_frame=config.pose_map_frame,
+            pose_base_frame=config.pose_base_frame,
+        )
     raise ValueError(f"Unknown adapter: {adapter}")

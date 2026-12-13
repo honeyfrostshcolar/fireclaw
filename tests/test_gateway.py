@@ -235,7 +235,11 @@ def _run(arguments, feedback_sink=None, cancellation_requested=None):
     deadline = time.monotonic() + {delay_seconds!r}
     while time.monotonic() < deadline:
         if callable(cancellation_requested) and cancellation_requested():
-            return {{"status": "cancelled", "cancelled": True}}
+            # This stateless dry-run fixture has no work left after returning.
+            # A cancellation result still needs explicit stopped evidence.
+            return {{"status": "cancelled", "cancelled": True,
+                     "runtime_stopped": True, "resource_release_safe": True,
+                     "cancellation_acknowledged": True}}
         time.sleep(0.01)
     return {{"status": "succeeded", "tool": {name!r}}}
 
@@ -758,6 +762,54 @@ def test_gateway_schedules_recoverable_robot_loop_on_startup(
     assert gateway.events.events_for_task("gateway-task-1")[-1]["type"] == (
         "task.resume_scheduled"
     )
+
+
+def test_gateway_keeps_robot_policy_error_without_physical_dispatch(tmp_path):
+    from fireclaw_core.agent.robot_agent import RobotAgentPlannerError
+    from fireclaw_core.mission.mission_scheduler import _task_terminal_trace_payload
+
+    gateway = FireClawGateway(GatewayConfig(
+        adapter="dry-run", robot_id="robot-gateway",
+        memory_path=str(tmp_path / "memory.jsonl"),
+        event_path=str(tmp_path / "events.jsonl"),
+        task_queue_path=str(tmp_path / "tasks.jsonl"),
+        robot_agent_checkpoint_path=str(tmp_path / "agent-loops.jsonl"),
+        deployment_profile=_simulation_profile(tmp_path),
+    ))
+
+    class FailingPolicy:
+        def decide(self, request):
+            raise RobotAgentPlannerError("Rate limit", details={
+                "code": "provider_api_error", "http_status": 429,
+                "message": "Rate limit", "model": "fake-model",
+            })
+
+    gateway.robot_agent_runtime = RobotAgentDeliberationRuntime(
+        policy=FailingPolicy(), checkpoint_store=gateway.agent_loop_checkpoints,
+    )
+    task = StructuredRobotTask(
+        task_id="structured-failed", robot_id="robot-gateway",
+        task_type="navigate", command="前往检查点",
+        target={"frame_id": "map", "pose": {"x": 1.48, "y": -1.58, "yaw": 0.0}},
+        required_skills=["navigate_to_point"],
+    )
+    result = gateway._run_robot_agent_structured_task(
+        agent=gateway._create_agent(task_id="queue-failed", session_id="mission-failed"),
+        task_object=task, session_id="mission-failed", task_id="queue-failed",
+    )
+    assert result["status"] == "failed"
+    assert result["error"]["code"] == "provider_api_error"
+    assert result["error"]["http_status"] == 429
+    assert result["execution"]["steps"] == []
+    events = gateway.events.events_for_task("queue-failed")
+    assert not any(event["type"] in {
+        "robot_agent.skill_dispatch_started", "skill.started", "action.started",
+    } for event in events)
+    terminal = next(e for e in events if e["type"] == "robot_agent.deliberation_finished")
+    assert terminal["payload"]["error"]["http_status"] == 429
+    public = _task_terminal_trace_payload({"status": "failed", "result": result})
+    assert public["error"]["code"] == "provider_api_error"
+    assert "causes" not in public["error"]
 
 
 def test_gateway_persists_physical_dispatch_boundaries(tmp_path):
@@ -1540,6 +1592,9 @@ def test_gateway_resource_admission_recovery_fails_closed_without_stop_witness(
             memory_path=str(tmp_path / "memory.jsonl"),
             event_path=str(tmp_path / "events.jsonl"),
             deployment_profile=_simulation_profile(tmp_path),
+            # The default mock navigation plugin contributes a stop witness.
+            # Disable it so this fixture really has no evidence provider.
+            plugin_configs={"fireclaw.navigation.move-base": {"enabled": False}},
         )
     )
     gateway.start()

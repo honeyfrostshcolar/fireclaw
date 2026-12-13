@@ -1,0 +1,22 @@
+{
+  "repository": "https://github.com/tianbot/abc_swarm",
+  "commit": "e0ec81ed65e03ac9bb285488124a7948cf46a330",
+  "license": "BSD-3-Clause",
+  "files": {
+    "leader_follower_control.py": {
+      "source_path": "src/abc_swarm/leader_follower_control.py",
+      "git_blob": "fb8979542a4cf40ce5afbd05b570b382833ad03a",
+      "sha256": "e37151c86fa3782521c1ac4de20b92cf83b175bbc5599b1ca2ebd31d195f12de"
+    },
+    "point_control.py": {
+      "source_path": "src/abc_swarm/point_control.py",
+      "git_blob": "ee630b087494fdfd415ed7f73b1e68f2b0f8d431",
+      "sha256": "bcd71eb5f77cc0b7e469d86d76053cdf2d7d97bf4cea80761dd25876c93a5ab7"
+    },
+    "feedback.py": {
+      "source_path": "src/abc_swarm/feedback.py",
+      "git_blob": "dda6294e32ebbfd624d7810036f866bc6df76b10",
+      "sha256": "0c0f988dcb6d8f21985c39bebb920d5e3db6830797d27c7cc604cc23ba019dde"
+    }
+  }
+}

@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from fireclaw_core.memory.memory_index import SqliteMemoryIndex
+from fireclaw_core.memory.world_scope import WorldMemoryScope
 from fireclaw_core.mission.mission_memory import MissionMemoryRecord, MissionMemoryStore
 
 
@@ -111,7 +112,7 @@ MEMORY_PRODUCER_EVIDENCE_KINDS: dict[str, frozenset[str]] = {
         "runtime_evidence",
     }),
     "operator_gateway": frozenset({"operator_assertion"}),
-    "perception": frozenset({"sensor_evidence"}),
+    "perception": frozenset({"sensor_evidence", "cognitive_artifact"}),
     "replay": frozenset(MEMORY_EVIDENCE_KINDS - {"derived_summary"}),
     "robot_adapter": frozenset({"runtime_evidence"}),
     "safety_gate": frozenset({"runtime_evidence"}),
@@ -121,7 +122,7 @@ MEMORY_PRODUCER_EVIDENCE_KINDS: dict[str, frozenset[str]] = {
 }
 
 MEMORY_EVIDENCE_EVENT_TYPES: dict[str, frozenset[str]] = {
-    "cognitive_artifact": frozenset({"entity_mention", "mission", "outcome", "plan", "subtask"}),
+    "cognitive_artifact": frozenset({"entity_mention", "mission", "observation", "outcome", "plan", "subtask"}),
     "derived_summary": frozenset({"episode", "gist", "lesson"}),
     "operator_assertion": frozenset({
         "command",
@@ -270,6 +271,7 @@ class EmbodiedMemoryEvent:
     sensitivity: str = "standard"
     derived_from: tuple[str, ...] = ()
     provenance: MemoryEventProvenance | None = None
+    world_scope: WorldMemoryScope | None = None
 
     def __post_init__(self) -> None:
         _require_nonempty("event_id", self.event_id)
@@ -279,6 +281,8 @@ class EmbodiedMemoryEvent:
                 f"Invalid embodied event type: {self.event_type}. "
                 f"Must be one of: {sorted(EMBODIED_EVENT_TYPES)}"
             )
+        if self.world_scope is not None and not isinstance(self.world_scope, WorldMemoryScope):
+            raise ValueError("world_scope must be a WorldMemoryScope.")
         _validate_runtime_mode(self.runtime_mode)
         _require_nonempty("source_type", self.source_type)
         _validate_timestamp("observed_at", self.observed_at)
@@ -319,6 +323,9 @@ class EmbodiedMemoryEvent:
             "derived_from": list(self.derived_from),
             "provenance": self.provenance.to_dict() if self.provenance is not None else None,
         }
+        if self.world_scope is not None:
+            content[EMBODIED_METADATA_KEY]["world_scope"] = self.world_scope.to_dict()
+            content[EMBODIED_METADATA_KEY]["schema_version"] = 3
         return MissionMemoryRecord(
             record_id=self.event_id,
             mission_id=self.mission_id,
@@ -377,6 +384,8 @@ class EmbodiedMemoryEvent:
             sensitivity=str(metadata.get("sensitivity") or "standard"),
             derived_from=derived_from,
             provenance=provenance,
+            world_scope=(WorldMemoryScope.from_dict(metadata["world_scope"])
+                         if metadata.get("world_scope") is not None else None),
         )
 
 
@@ -420,6 +429,14 @@ class EmbodiedMemoryProductionPolicy:
         if provenance.evidence_kind in {"cognitive_artifact", "derived_summary"}:
             if provenance.method_id is None:
                 raise ValueError(f"{provenance.evidence_kind} requires method_id")
+        if event.event_type == "observation" and provenance.evidence_kind == "cognitive_artifact":
+            # Only the perception boundary (or explicit replay) may publish
+            # model-interpreted observations; this does not grant planners a
+            # new observation-assertion capability.
+            if provenance.producer_type not in {"perception", "replay"}:
+                raise ValueError("cognitive observations require a perception producer")
+            if not event.derived_from:
+                raise ValueError("cognitive observations require source evidence ids")
         if provenance.evidence_kind == "derived_summary":
             if not event.derived_from:
                 raise ValueError("derived_summary requires derived_from evidence ids")
@@ -538,10 +555,14 @@ class EmbodiedMemoryStore:
         *,
         index_path: str | Path | None = None,
         indexing_policy: EmbodiedMemoryIndexingPolicy | None = None,
+        world_scope: WorldMemoryScope | None = None,
     ) -> None:
+        if world_scope is not None and not isinstance(world_scope, WorldMemoryScope):
+            raise ValueError("world_scope must be a WorldMemoryScope.")
         self._evidence = MissionMemoryStore(evidence_path)
         self._index = SqliteMemoryIndex(index_path) if index_path is not None else None
         self._indexing_policy = indexing_policy or EmbodiedMemoryIndexingPolicy()
+        self.world_scope = world_scope
 
     @property
     def evidence_store(self) -> MissionMemoryStore:
@@ -569,6 +590,7 @@ class EmbodiedMemoryStore:
         sensitivity: str = "standard",
         derived_from: tuple[str, ...] = (),
         event_id: str | None = None,
+        world_scope: WorldMemoryScope | None = None,
     ) -> EmbodiedMemoryEvent:
         timestamp = observed_at or _utc_now()
         event = EmbodiedMemoryEvent(
@@ -587,6 +609,7 @@ class EmbodiedMemoryStore:
             confidence=confidence,
             sensitivity=sensitivity,
             derived_from=derived_from,
+            world_scope=world_scope if world_scope is not None else self.world_scope,
         )
         self.append_event(event)
         return event
@@ -642,10 +665,24 @@ class EmbodiedMemoryStore:
         *,
         mission_id: str | None = None,
         event_type: str | None = None,
+        event_types: frozenset[str] | None = None,
+        world_scope: WorldMemoryScope | None = None,
+        runtime_mode: str | None = None,
     ) -> list[EmbodiedMemoryEvent]:
         events: list[EmbodiedMemoryEvent] = []
         for record in self._evidence.list_records(mission_id=mission_id):
             if record.record_type == "relation" or EMBODIED_METADATA_KEY not in record.content:
+                continue
+            if event_type is not None and record.record_type != event_type:
+                continue
+            if event_types is not None and record.record_type not in event_types:
+                continue
+            metadata = record.content[EMBODIED_METADATA_KEY]
+            if not isinstance(metadata, dict):
+                continue
+            if world_scope is not None and metadata.get("world_scope") != world_scope.to_dict():
+                continue
+            if runtime_mode is not None and metadata.get("runtime_mode") != runtime_mode:
                 continue
             try:
                 event = EmbodiedMemoryEvent.from_mission_record(record)
@@ -945,6 +982,7 @@ class EmbodiedMemoryProducer:
                 method_id=method_id,
                 sensor_id=sensor_id,
             ),
+            world_scope=self._store.world_scope,
         )
         self._policy.validate(event)
         self._store.append_event(event)

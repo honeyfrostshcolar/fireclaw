@@ -142,6 +142,56 @@ skills/
 - 根目录 `skills/` 保存仓库级或用户级 Agent 工作流；
 - 算法实现不应放在根目录 `skills/`。
 
+## Plugin Task Contracts
+
+可信插件可以通过 data-only service 声明公开 SDK `TaskTypeSpec`，服务 ID 为
+`fireclaw.task-type.<task_type>`。声明包含允许的 capability、成功 Tool、超时、
+风险与恢复策略；宿主投影到 Mission 任务类型目录与完成合同，不允许覆盖内置
+任务类型。声明本身不授予物理权限，各 Robot Gateway 仍校验精确任务授权。
+
+`TaskTypeSpec.reference_pose_parameter` 可声明 `target.parameters` 内一个顶层
+参考位姿字段，例如编队的 `reference_goal`。宿主在规划、封存预览、确认和下发前
+使用同一可信目录执行二维 map、有限数值和操作员坐标/朝向绑定校验；多个参与者
+可以引用同一明确目标。该参考目标不等于每个参与者的最终底盘位置，不应复制到
+所有参与者的 `target.pose` 或错误地产生各车必须重合的完成证据。未注册的参数
+字段不能替代目标校验，空参数也不是有效语义目标。
+
+插件参数放在 `MissionTarget.parameters` 中，沿任务图、持久化和 Robot 合同传递。
+它是有大小/深度限制的有限 JSON。`TaskTypeSpec.parameters_schema` 可以声明该对象
+的完整参数约束；模型收到同一声明，宿主在任务编译及预览、确认、下发校验中
+拒绝缺失或错误字段。Robot Tool schema 和受保护的 `TaskInputBindingSpec` 继续
+校验最终输入。核心不解释插件的算法、队形或控制参数。
+
+需要自行组织多个任务的插件通过现有 `register_tool(ToolSpec(...))` 注册规划
+Tool，声明 `result_kind='plan_proposal'`、`effect='read'`、
+`roles=('mission_agent',)`。名称、输入 schema、组队和依赖构造都由插件拥有。
+宿主不生成专用规划入口，不解释队形，也不展开参与者；普通规划入口继续可用。
+Tool 仍经过通用部署策略、角色过滤、超时、结果大小限制和调用审计。
+
+规划 Tool 返回有限 JSON：`intent`、`nodes` 和可选 `knowledge_refs`。
+每个节点包含 `node_id`、明确的 `robot_id`、`task_type`、`command`、`target`、
+`capability_required`、`completion_goal`，以及可选的 `depends_on`、
+`execution_mode`、`belief_assumptions`。插件必须返回全部普通成员节点及实际
+依赖关系。宿主在同一回合将结果作为 advisory 候选交给原图编译和校验，绑定
+当前操作员命令；`robot_assignments` 只限定通用节点分配，不授予运动权限。
+在线状态、安全、能力、容量、资源、完成合同、封存、确认和下发检查继续生效。
+
+插件自身约束通过 `register_service('fireclaw.plan-validator.<task_type>',
+PlanValidatorSpec(...))` 注册。只有声明该自定义任务类型的同一可信插件可以
+注册校验器；不能替换其他插件或内置任务合同。handler 接收候选计划的 JSON
+副本并返回最多 32 条、每条最多 1000 字符的错误。默认超时 1 秒（最高 5 秒），
+异常、超时或错误返回格式均拒绝计划。校验在预览、确认和下发路径复用。
+编队的成员齐全、参数相同、同组并行及共享参考等规则属于编队插件。
+
+插件内部再用自己的 Adapter 将稳定 Tool 请求转换成算法 API。更换算法时
+只修改插件后端、Adapter 或可信部署配置，不修改 FireClaw 核心与 SDK。
+算法入口不能来自模型参数。该边界改造是工程改进，不构成新的编队控制方法。
+
+可信只读 Tool 可在 metadata 中声明 `planning_read_once=True`。该 Tool 在当前
+冻结规划作用域执行完成后，从后续模型工具目录移出；新的预览可重新读取。
+普通状态查询和轮询默认不适用。当前 Agent Tool 业务反馈优先于自动检索的旧
+历史进入有限上下文，仍保留 advisory 权限；上下文压缩不能提升它的证据权限。
+
 ## FireClaw Legacy Identifiers
 
 以下现有名称形成兼容接口，但其实际语义比名称更接近 Tool：

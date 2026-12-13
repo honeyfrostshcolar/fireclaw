@@ -54,6 +54,7 @@ class PlanningDialogue:
     expires_at: str
     expires_at_epoch: float
     max_rounds: int
+    conversation_id: str = "default"
     turns: tuple[PlanningClarificationTurn, ...] = ()
     pending_question: str | None = None
     pending_reason_code: str | None = None
@@ -114,7 +115,7 @@ class PlanningDialogueStore:
 
     A restart intentionally drops pending questions instead of attempting to
     reconstruct operator intent. Starting a new command supersedes any older
-    pending dialogue owned by the same authenticated operator.
+    pending dialogue in the same authenticated operator conversation.
     """
 
     def __init__(
@@ -141,7 +142,7 @@ class PlanningDialogueStore:
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._lock = threading.RLock()
         self._records: dict[str, PlanningDialogue] = {}
-        self._active_by_operator: dict[str, str] = {}
+        self._active_by_conversation: dict[tuple[str, str], str] = {}
 
     def begin(
         self,
@@ -149,6 +150,7 @@ class PlanningDialogueStore:
         operator_id: str,
         command: str,
         target_robot: str | None,
+        conversation_id: str = "default",
     ) -> PlanningDialogue:
         normalized_operator = _bounded_nonempty(
             operator_id,
@@ -168,7 +170,8 @@ class PlanningDialogueStore:
         with self._lock:
             now = _aware_utc(self._clock())
             self._prune_expired_locked(now.timestamp())
-            prior_session = self._active_by_operator.get(normalized_operator)
+            conversation_key = (normalized_operator, conversation_id)
+            prior_session = self._active_by_conversation.get(conversation_key)
             if prior_session is not None:
                 self._remove_locked(prior_session)
             if len(self._records) >= self.max_records:
@@ -188,9 +191,10 @@ class PlanningDialogueStore:
                 expires_at=expires_at.isoformat(),
                 expires_at_epoch=expires_at.timestamp(),
                 max_rounds=self.max_rounds,
+                conversation_id=conversation_id,
             )
             self._records[session_id] = record
-            self._active_by_operator[normalized_operator] = session_id
+            self._active_by_conversation[conversation_key] = session_id
             return record
 
     def get(
@@ -342,11 +346,10 @@ class PlanningDialogueStore:
 
     def _remove_locked(self, session_id: str) -> None:
         record = self._records.pop(session_id, None)
-        if (
-            record is not None
-            and self._active_by_operator.get(record.operator_id) == session_id
-        ):
-            self._active_by_operator.pop(record.operator_id, None)
+        if record is not None:
+            conversation_key = (record.operator_id, record.conversation_id)
+            if self._active_by_conversation.get(conversation_key) == session_id:
+                self._active_by_conversation.pop(conversation_key, None)
 
 
 def _bounded_nonempty(value: str, *, field: str, limit: int) -> str:

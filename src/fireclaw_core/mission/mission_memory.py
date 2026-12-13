@@ -14,6 +14,7 @@ if TYPE_CHECKING:
     from fireclaw_core.memory.memory_index import SqliteMemoryIndex
 
 MEMORY_RECORD_TYPES = {
+    "conversation_message",
     "body_state",
     "command",
     "plan",

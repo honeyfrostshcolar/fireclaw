@@ -1,7 +1,7 @@
 {
   "id": "fireclaw.navigation.move-base",
   "name": "ROS1 move_base navigation",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Typed navigation status, bounded tuning, cancellation and costmap tools for ROS1 move_base.",
   "api_version": "1",
   "entrypoint": "plugin/entrypoint.py",
@@ -23,6 +23,19 @@
       "enabled": {
         "type": "boolean",
         "default": true
+      },
+      "namespace": {
+        "type": "string",
+        "default": "",
+        "description": "Trusted robot ROS namespace. Scopes navigation actions, tuning, cancellation and stop evidence."
+      },
+      "map_frame": {
+        "type": "string",
+        "default": "map"
+      },
+      "base_frame": {
+        "type": "string",
+        "description": "Robot-specific TF base frame; defaults to namespace/base_footprint."
       },
       "real_mutation_enabled": {
         "type": "boolean",

@@ -128,9 +128,27 @@ def load_config(path: Path) -> dict[str, Any]:
         raise ValueError("[network] must be a TOML table")
     cfg["network"] = network
 
+    # World identity is host-owned and shared by Mission/Robot memory writers.
+    from fireclaw_core.memory.world_scope import WorldMemoryScope
+    world_memory = raw.get("world_memory", {})
+    WorldMemoryScope.from_config(world_memory)
+    cfg["world_memory"] = world_memory
+    replication = raw.get("memory_replication", {})
+    if not isinstance(replication, dict):
+        raise ValueError("[memory_replication] must be a TOML table")
+    cfg["memory_replication"] = replication
+
     # [planner]
     planner = raw.get("planner", {})
     cfg["planner_type"] = planner.get("type")
+    planner_max_output_tokens = planner.get("max_output_tokens")
+    if planner_max_output_tokens is not None and (
+        isinstance(planner_max_output_tokens, bool)
+        or not isinstance(planner_max_output_tokens, int)
+        or planner_max_output_tokens < 1
+    ):
+        raise ValueError("[planner].max_output_tokens must be a positive integer")
+    cfg["planner_max_output_tokens"] = planner_max_output_tokens
 
     # [deployment] remains structured because role-specific policy and
     # sandbox tables are evaluated by the trusted host at startup.
@@ -175,6 +193,7 @@ def load_config(path: Path) -> dict[str, Any]:
 
     # [robot_agent.provider] — falls back to [provider] if absent
     ra_provider = ra.get("provider", {})
+    cfg["robot_agent_provider_name"] = ra_provider.get("name") or cfg.get("provider_name")
     cfg["robot_agent_provider_base_url"] = ra_provider.get("base_url") or cfg.get("provider_base_url")
     cfg["robot_agent_provider_api_key"] = ra_provider.get("api_key") or cfg.get("provider_api_key")
     cfg["robot_agent_provider_timeout_seconds"] = (

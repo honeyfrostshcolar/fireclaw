@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -16,6 +17,7 @@ class SensorDiscoveryProfileConfig:
     enabled: bool = True
     message_timeout_seconds: float = 2.0
     rules: tuple[SensorMappingRule, ...] = ()
+    topic_namespace: str | None = None
 
 
 @dataclass(frozen=True)
@@ -184,10 +186,17 @@ def _sensor_discovery_config(robot: dict[str, Any]) -> SensorDiscoveryProfileCon
                 confirmed_at=_optional_string(item, "confirmed_at"),
             )
         )
+    topic_namespace = raw.get("topic_namespace")
+    if topic_namespace is not None and (
+        not isinstance(topic_namespace, str)
+        or re.fullmatch(r"/(?:[A-Za-z_][A-Za-z0-9_]*)(?:/[A-Za-z_][A-Za-z0-9_]*)*", topic_namespace) is None
+    ):
+        raise ValueError("robot.sensor_discovery.topic_namespace must be an absolute ROS namespace.")
     return SensorDiscoveryProfileConfig(
         enabled=bool(raw.get("enabled", True)),
         message_timeout_seconds=float(raw.get("message_timeout_seconds", 2.0)),
         rules=tuple(rules),
+        topic_namespace=topic_namespace,
     )
 
 

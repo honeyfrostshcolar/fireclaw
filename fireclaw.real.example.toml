@@ -33,6 +33,16 @@ model = ""
 thinking = false                 # MiMo 深度思考：false 关闭，true 开启
 timeout_seconds = 60
 
+# Complete a reviewed real site/map identity to enable sharing by default.
+# Missing identity emits a startup warning; never activate placeholder IDs
+# or reuse simulation identity. Explicit enabled=false is for diagnostics only.
+# [world_memory]
+# environment_id = "replace-with-site-id"
+# map_id = "replace-with-map-id"
+# map_revision = "replace-with-map-revision"
+# frame_id = "map"
+# access_group = "replace-with-authorized-team"
+
 [mission]
 robot_profiles = ["/etc/fireclaw/fireclaw.real.toml"]
 group_timeout_seconds = 720

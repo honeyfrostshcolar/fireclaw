@@ -479,6 +479,21 @@ class MissionMemoryLifecycleStore:
         output.sort(key=lambda record: (record.approved_at, record.knowledge_id))
         return output[-limit:]
 
+    def get_knowledge(self, knowledge_id: str) -> ReusableKnowledgeRecord | None:
+        """Resolve approval at read time without a list-window visibility gap."""
+        _require_text("knowledge_id", knowledge_id)
+        latest = None
+        for value in self._read_jsonl(self.knowledge_path):
+            if value.get("knowledge_id") != knowledge_id:
+                continue
+            try:
+                latest = _knowledge_from_dict(value)
+            except ValueError:
+                continue
+        if latest is None or latest.status != "approved" or self.runtime_mode not in latest.applicable_runtime_modes:
+            return None
+        return latest
+
     def _mission_records(self, mission_id: str) -> list[MissionMemoryRecord]:
         state = self.state(mission_id)
         if state.state == "deleted":

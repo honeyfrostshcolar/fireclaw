@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
+from copy import deepcopy
+import hashlib
 import json
+import os
 from pathlib import Path
+from threading import RLock
 from typing import Any
 
 from fireclaw_core.task.terminal_outcome import (
@@ -53,6 +57,12 @@ class MissionRecord:
 class JsonlMissionRegistry:
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
+        self._lock = RLock()
+        self._projection_token: tuple[int, ...] | None = None
+        self._projection_digest: str | None = None
+        self._projection_ends_in_newline = True
+        self._missions: dict[str, MissionRecord] = {}
+        self._subtasks: dict[str, dict[tuple[str, str], MissionSubtaskRecord]] = {}
 
     def create_mission(
         self,
@@ -143,7 +153,9 @@ class JsonlMissionRegistry:
         })
 
     def get_mission(self, mission_id: str) -> MissionRecord | None:
-        return self._missions_by_id().get(mission_id)
+        # Frozen records still contain mutable results/lists. Never expose the
+        # projection's owned objects to a caller.
+        return deepcopy(self._missions_by_id().get(mission_id))
 
     def list_missions(self) -> list[MissionRecord]:
         """Return all missions with derived status."""
@@ -164,7 +176,7 @@ class JsonlMissionRegistry:
                 ))
             else:
                 result.append(mission)
-        return sorted(result, key=lambda m: (m.created_at, m.mission_id))
+        return deepcopy(sorted(result, key=lambda m: (m.created_at, m.mission_id)))
 
     def mission_trace(self, mission_id: str) -> dict[str, Any]:
         mission = self.get_mission(mission_id)
@@ -188,9 +200,31 @@ class JsonlMissionRegistry:
         return result
 
     def _missions_by_id(self) -> dict[str, MissionRecord]:
-        missions: dict[str, MissionRecord] = {}
-        subtasks: dict[str, dict[tuple[str, str], MissionSubtaskRecord]] = {}
-        for entry in self._read_entries():
+        with self._lock:
+            try:
+                token = self._stat_token(self.path.stat())
+            except FileNotFoundError:
+                self._missions, self._subtasks = {}, {}
+                self._projection_token = None
+                self._projection_digest = None
+                return {}
+            if token != self._projection_token:
+                token, entries, reset, digest, ends_in_newline = self._read_delta()
+                missions = {} if reset else dict(self._missions)
+                subtasks = {} if reset else {key: dict(value) for key, value in self._subtasks.items()}
+                self._project_entries(entries, missions, subtasks)
+                self._missions, self._subtasks = missions, subtasks
+                self._projection_token, self._projection_digest = token, digest
+                self._projection_ends_in_newline = ends_in_newline
+            return dict(self._missions)
+
+    @staticmethod
+    def _project_entries(
+        entries: list[dict[str, Any]],
+        missions: dict[str, MissionRecord],
+        subtasks: dict[str, dict[tuple[str, str], MissionSubtaskRecord]],
+    ) -> dict[str, MissionRecord]:
+        for entry in entries:
             entry_type = entry.get("type")
             if entry_type == "mission":
                 mission_value = entry.get("mission")
@@ -245,6 +279,47 @@ class JsonlMissionRegistry:
                     )
         return missions
 
+    @staticmethod
+    def _stat_token(stat: os.stat_result) -> tuple[int, ...]:
+        return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+    def _read_delta(self) -> tuple[tuple[int, ...], list[dict[str, Any]], bool, str, bool]:
+        """Reuse parsed history only after verifying the complete old prefix.
+
+        Unchanged authorities need one stat. On append, hashing old bytes in C
+        avoids reparsing every historical result while detecting even an
+        in-place prefix edit followed by growth. Replacement/truncation rebuilds
+        the projection. No time-based cache or stale authority fallback.
+        """
+        for _ in range(3):
+            with self.path.open('rb') as handle:
+                token = self._stat_token(os.fstat(handle.fileno()))
+                old = self._projection_token
+                reuse = (old is not None and token[:2] == old[:2]
+                         and token[2] > old[2] and self._projection_ends_in_newline)
+                digest = hashlib.sha256()
+                if reuse:
+                    remaining = old[2]
+                    while remaining:
+                        chunk = handle.read(min(1024 * 1024, remaining))
+                        if not chunk:
+                            break
+                        digest.update(chunk)
+                        remaining -= len(chunk)
+                    reuse = remaining == 0 and digest.hexdigest() == self._projection_digest
+                if not reuse:
+                    handle.seek(0)
+                    digest = hashlib.sha256()
+                payload = handle.read(token[2] - handle.tell())
+                if (self._stat_token(os.fstat(handle.fileno())) != token
+                        or self._stat_token(self.path.stat()) != token):
+                    continue
+            entries = [value for line in payload.splitlines() if line.strip()
+                       if isinstance(value := json.loads(line), dict)]
+            digest.update(payload)
+            return token, entries, not reuse, digest.hexdigest(), (not token[2] or payload.endswith(b'\n'))
+        raise OSError('Mission registry changed during snapshot read; retry with fresh authority')
+
     def _read_entries(self) -> list[dict[str, Any]]:
         if not self.path.exists():
             return []
@@ -260,10 +335,10 @@ class JsonlMissionRegistry:
         return entries
 
     def _append(self, entry: dict[str, Any]) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self.path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(entry, ensure_ascii=False, sort_keys=True))
-            handle.write("\n")
+        with self._lock:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with self.path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(entry, ensure_ascii=False, sort_keys=True) + "\n")
 
 
 def _find_subtask(

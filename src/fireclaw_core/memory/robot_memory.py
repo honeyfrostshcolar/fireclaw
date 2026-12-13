@@ -48,6 +48,7 @@ class RobotMemoryRecorder:
         sensor_producer: EmbodiedMemoryProducer,
         runtime_mode: str,
         entity_extraction_pipeline: EntityExtractionPipeline | None = None,
+        perception_producer: EmbodiedMemoryProducer | None = None,
     ) -> None:
         if robot_producer.producer_type != "robot_adapter":
             raise ValueError("robot_producer must use producer_type robot_adapter")
@@ -62,6 +63,9 @@ class RobotMemoryRecorder:
         self._sensor_producer = sensor_producer
         self._runtime_mode = runtime_mode
         self._entity_extraction_pipeline = entity_extraction_pipeline
+        if perception_producer is not None and perception_producer.producer_type != "perception":
+            raise ValueError("perception_producer must use producer_type perception")
+        self._perception_producer = perception_producer
 
     def record_snapshot(
         self,
@@ -139,6 +143,42 @@ class RobotMemoryRecorder:
             pose=pose,
             confidence=confidence,
             sensitivity=sensitivity,
+        )
+        return event.event_id if event is not None else None
+
+    def record_visual_observation(
+        self, *, mission_id: str, robot_id: str, subtask_id: str,
+        sensor_id: str, payload: dict[str, Any], observed_at: str,
+    ) -> str | None:
+        """Persist image-backed VLM interpretation, never an object pose.
+
+        The trusted acquisition event is distinct from the derived cognitive
+        observation. No aggregate detection confidence is invented for a scene,
+        and an LLM interpretation is never relabeled as raw sensor evidence.
+        """
+        image = payload.get("image", {})
+        if self._perception_producer is None:
+            raise ValueError("visual_observation_requires_perception_producer")
+        acquisition = self._safe_record(
+            self._robot_producer,
+            mission_id=mission_id, robot_id=robot_id, subtask_id=subtask_id,
+            event_type="observation", evidence_kind="runtime_evidence",
+            payload={"observation_kind": "rgb_frame", "image": image,
+                     "authority": "advisory", "position_status": "unknown"},
+            source_type="rgb_camera_frame", sensor_id=sensor_id,
+            source_id=image.get("sha256"), observed_at=observed_at,
+        )
+        if acquisition is None:
+            return None
+        event = self._safe_record(
+            self._perception_producer,
+            mission_id=mission_id, robot_id=robot_id, subtask_id=subtask_id,
+            event_type="observation", evidence_kind="cognitive_artifact",
+            payload={**payload, "source_image_event_id": acquisition.event_id},
+            source_type="rgb_vlm_scene", sensor_id=sensor_id,
+            source_id=image.get("sha256"), method_id="fireclaw.rgb-vlm:v1",
+            observed_at=observed_at, sensitivity="standard",
+            derived_from=(acquisition.event_id,),
         )
         return event.event_id if event is not None else None
 

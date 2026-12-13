@@ -38,12 +38,17 @@ def generate_mission_final_report(
     llm_error: str | None = None
     if callable(generator):
         try:
+            source_options: dict[str, Any] = {}
+            source_factory = getattr(mission_agent, "context_source_reader", None)
+            if getattr(planner, "supports_context_sources", False) is True and callable(source_factory):
+                source_options["source_reader"] = source_factory(mission_id)
             value = generator(
                 mission_id=mission_id,
                 command=command,
                 mission_status=status,
                 trace=dict(trace),
                 corrections=[dict(item) for item in corrections],
+                **source_options,
             )
             normalized = _normalize_model_report(value)
             normalized.update(

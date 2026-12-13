@@ -5,11 +5,18 @@ import re
 from typing import Any
 
 _SECRET_PATTERNS: list[tuple[re.Pattern[str], str]] = [
-    (re.compile(r"sk-[A-Za-z0-9]{8,}"), "sk-***"),
+    (re.compile(r"\bsk-[A-Za-z0-9][A-Za-z0-9_-]{7,}"), "sk-***"),
     (re.compile(r"Bearer\s+[A-Za-z0-9._-]{8,}"), "Bearer ***"),
     (re.compile(r"api_key[=:]\s*[A-Za-z0-9._-]{8,}"), "api_key=***"),
     (re.compile(r"password[=:]\s*\S{4,}"), "password=***"),
     (re.compile(r"token[=:]\s*[A-Za-z0-9._-]{8,}"), "token=***"),
+    (
+        re.compile(
+            r'''(?i)(["']?(?:api[_-]?key|password|access_token|token)["']?\s*[:=]\s*)'''
+            r'''["'][^"']+["']'''
+        ),
+        r'\1"***"',
+    ),
 ]
 
 

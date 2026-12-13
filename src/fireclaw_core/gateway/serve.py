@@ -8,6 +8,7 @@ import signal
 import sys
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from fireclaw_core.gateway.auth import resolve_gateway_api_token
 from fireclaw_core.gateway.network_security import GatewayNetworkPolicy
@@ -29,6 +30,8 @@ from fireclaw_core.planner.planner_builder import build_planner
 from fireclaw_core.agent.robot_registry import load_robot_registry
 from fireclaw_core.subagent.subagent_client import RobotSubagentClient
 from fireclaw_core.memory.reconciliation import EmbodiedMemoryReconciler
+from fireclaw_core.memory.replication_config import load_replication_security
+from fireclaw_core.memory.world_scope import WorldMemoryScope
 from fireclaw_core.rag.runtime_retrieval import RagRuntimeConfig
 from fireclaw_core.policy.deployment import deployment_profile_from_config
 
@@ -73,6 +76,9 @@ def start_server(
     robot_gateway_tls: GatewayTlsClientConfig | None = None,
     network_policy: GatewayNetworkPolicy | None = None,
     planner_type: str = "deterministic",
+    planner_max_output_tokens: int = 3072,
+    plugin_paths: tuple[str, ...] | None = None,
+    plugin_configs: dict[str, dict[str, Any]] | None = None,
     provider_base_url: str | None = None,
     provider_api_key: str | None = None,
     provider_timeout_seconds: float = 60.0,
@@ -93,6 +99,8 @@ def start_server(
     planning_dialogue_max_rounds: int | None = None,
     planning_dialogue_ttl_seconds: float | None = None,
     embodied_runtime_mode: str | None = None,
+    world_scope: WorldMemoryScope | None = None,
+    memory_replication: dict[str, Any] | None = None,
     memory_rag: RagRuntimeConfig | None = None,
     external_knowledge_rag: RagRuntimeConfig | None = None,
     deployment_config: dict[str, Any] | None = None,
@@ -140,6 +148,7 @@ def start_server(
     )
     planner = build_planner(
         planner_type=planner_type,
+        max_output_tokens=planner_max_output_tokens,
         provider_base_url=provider_base_url,
         provider_api_key=provider_api_key,
         provider_timeout_seconds=provider_timeout_seconds,
@@ -148,6 +157,8 @@ def start_server(
         model_catalog_path=model_catalog_path,
         llm_trace_path=llm_trace_path,
         deployment_profile=deployment_profile,
+        plugin_paths=plugin_paths,
+        plugin_configs=plugin_configs,
     )
 
     planning_timeout_seconds = (
@@ -179,11 +190,20 @@ def start_server(
         memory_audit_dir=data_dir / "memory-audit",
         reusable_knowledge=data_dir / "reusable-knowledge.jsonl",
         embodied_runtime_mode=embodied_runtime_mode,
+        world_scope=world_scope,
         memory_rag=memory_rag,
         external_knowledge_rag=external_knowledge_rag,
     )
 
+    # Automatic keys are only for a local simulation listener. Robot endpoint
+    # locality is checked below before any request is made.
+    replication_security = load_replication_security(
+        memory_replication, role="mission", runtime_mode=embodied_runtime_mode,
+        local_only=host in {"127.0.0.1", "::1", "localhost"},
+    )
     robot_client = RobotSubagentClient(
+        replication_identity=replication_security.identity if replication_security else None,
+        replication_key_provider=replication_security.key_provider if replication_security else None,
         api_token=resolve_gateway_api_token(
             robot_gateway_api_token,
             env_var="FIRECLAW_ROBOT_GATEWAY_TOKEN",
@@ -215,6 +235,10 @@ def start_server(
         registry = agent.registry
     else:
         registry = load_robot_registry(paths.robot_registry)
+    if memory_replication and memory_replication.get("auto_create_local_keys"):
+        if any(urlparse(entry.base_url).hostname not in {"127.0.0.1", "::1", "localhost"}
+               for entry in registry.enabled_entries(include_stale=True)):
+            raise ValueError("Automatic replication keys require loopback Robot endpoints")
     config = MissionGatewayConfig(
         host=host,
         port=port,
@@ -253,6 +277,7 @@ def start_server(
         subagent_registry=agent.subagent_registry,
         session_lineage_store=agent.session_lineage_store,
         memory_reconciler=memory_reconciler,
+        replication_security=replication_security,
         runtime_identity=runtime_identity,
         plan_artifact_store=PlanArtifactStore(
             data_dir / "plan-artifacts.jsonl"
@@ -275,6 +300,9 @@ def run_server_blocking(
     robot_gateway_tls: GatewayTlsClientConfig | None = None,
     network_policy: GatewayNetworkPolicy | None = None,
     planner_type: str = "deterministic",
+    planner_max_output_tokens: int = 3072,
+    plugin_paths: tuple[str, ...] | None = None,
+    plugin_configs: dict[str, dict[str, Any]] | None = None,
     provider_base_url: str | None = None,
     provider_api_key: str | None = None,
     provider_timeout_seconds: float = 60.0,
@@ -295,6 +323,8 @@ def run_server_blocking(
     planning_dialogue_max_rounds: int | None = None,
     planning_dialogue_ttl_seconds: float | None = None,
     embodied_runtime_mode: str | None = None,
+    world_scope: WorldMemoryScope | None = None,
+    memory_replication: dict[str, Any] | None = None,
     memory_rag: RagRuntimeConfig | None = None,
     external_knowledge_rag: RagRuntimeConfig | None = None,
     deployment_config: dict[str, Any] | None = None,
@@ -313,6 +343,9 @@ def run_server_blocking(
         robot_gateway_tls=robot_gateway_tls,
         network_policy=network_policy,
         planner_type=planner_type,
+        planner_max_output_tokens=planner_max_output_tokens,
+        plugin_paths=plugin_paths,
+        plugin_configs=plugin_configs,
         provider_base_url=provider_base_url,
         provider_api_key=provider_api_key,
         provider_timeout_seconds=provider_timeout_seconds,
@@ -333,6 +366,8 @@ def run_server_blocking(
         planning_dialogue_max_rounds=planning_dialogue_max_rounds,
         planning_dialogue_ttl_seconds=planning_dialogue_ttl_seconds,
         embodied_runtime_mode=embodied_runtime_mode,
+        world_scope=world_scope,
+        memory_replication=memory_replication,
         memory_rag=memory_rag,
         external_knowledge_rag=external_knowledge_rag,
         deployment_config=deployment_config,

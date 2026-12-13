@@ -1121,16 +1121,30 @@ class SqliteResourceLeaseManager:
         reason: str | None,
         task_id: str,
         closed_at: str,
+        source: str = "runtime_failure",
     ) -> int:
+        if source not in {"runtime_failure", "operator_emergency"}:
+            raise ValueError("invalid resource admission freeze source")
         with self.store.transaction() as connection:
+            previous = self.admission_state()
+            operator_stop = previous.get("closed") and (
+                previous.get("source") == "operator_emergency"
+                or str(previous.get("task_id") or "").startswith("emergency-")
+            )
+            payload = {
+                "closed": True,
+                "reason": reason,
+                "task_id": task_id,
+                "closed_at": closed_at,
+                "source": source,
+            }
+            if operator_stop and source != "operator_emergency":
+                # Cancellation/lost callbacks may arrive after an operator
+                # stop. They must not turn it into an auto-recoverable fault.
+                payload = {**previous, "source": "operator_emergency"}
             revision = self.store.set_flag(
                 "resource_admission",
-                {
-                    "closed": True,
-                    "reason": reason,
-                    "task_id": task_id,
-                    "closed_at": closed_at,
-                },
+                payload,
             )
             self._supersede_pending_recovery_requests(
                 connection=connection,
@@ -1141,6 +1155,16 @@ class SqliteResourceLeaseManager:
 
     def admission_state(self) -> dict[str, Any]:
         return self.store.get_flag("resource_admission") or {"closed": False}
+
+    def has_unrecovered_operator_stop(self) -> bool:
+        # Older versions could overwrite the freeze flag in a late lost
+        # callback. The committed event order retains the operator's intent.
+        rows = self.store.read(
+            "SELECT type FROM events WHERE type IN "
+            "('emergency_stop.activated', 'resource_admission.recovered') "
+            "ORDER BY sequence DESC LIMIT 1"
+        )
+        return bool(rows and rows[0]["type"] == "emergency_stop.activated")
 
     def admission_snapshot(self) -> dict[str, Any]:
         rows = self.store.read(
@@ -1459,6 +1483,95 @@ class SqliteResourceLeaseManager:
                     **opened,
                     "revision": expected_flag_revision + 1,
                 },
+            }
+
+    def recover_simulation_admission(
+        self,
+        *,
+        robot_id: str,
+        runtime_mode: str,
+        expected_revision: int,
+        runtime_instance: dict[str, Any],
+        stop_evidence: dict[str, Any],
+        recovered_at: str,
+    ) -> dict[str, Any]:
+        """Atomically retire an old simulation generation, without replaying it.
+
+        This is an internal startup policy, not an operator confirmation bypass
+        exposed through HTTP. Real mode and operator emergency stops are never
+        eligible. Active leases created in the new instance remain blockers.
+        """
+
+        from fireclaw_core.safety.simulation_restart import validate_simulation_restart
+
+        if runtime_mode != "simulation":
+            raise ResourceAdmissionRecoveryError(
+                "simulation_recovery_mode_required", "Automatic recovery requires simulation mode."
+            )
+        with self.store.transaction() as connection:
+            frozen = self.admission_snapshot()
+            if frozen["revision"] != expected_revision:
+                raise ResourceAdmissionRecoveryError(
+                    "resource_admission_changed", "Resource admission changed during startup checks."
+                )
+            if self.has_unrecovered_operator_stop():
+                raise ResourceAdmissionRecoveryError(
+                    "freeze_requires_manual_recovery", "An operator emergency stop still requires manual recovery."
+                )
+            try:
+                started = validate_simulation_restart(
+                    runtime_instance, robot_id=robot_id, admission=frozen,
+                    now=datetime.fromisoformat(recovered_at),
+                )
+            except ValueError as exc:
+                raise ResourceAdmissionRecoveryError(str(exc), str(exc)) from exc
+            self._validate_stop_evidence(
+                stop_evidence, robot_id=robot_id, confirmed_at=recovered_at,
+            )
+            if stop_evidence.get("gateway_active_task_ids") or stop_evidence.get("active_leases"):
+                raise ResourceAdmissionRecoveryError(
+                    "simulation_resources_still_active", "New simulation resources are still active."
+                )
+            rows = connection.execute(
+                "SELECT * FROM resource_leases WHERE robot_id = ? AND expires_at > ?",
+                (robot_id, recovered_at),
+            ).fetchall()
+            leases = [_resource_lease(row) for row in rows]
+            if any(datetime.fromisoformat(lease.acquired_at) >= started for lease in leases):
+                raise ResourceAdmissionRecoveryError(
+                    "resource_lease_still_active", "A resource lease belongs to the new runtime."
+                )
+            # Preserve the rows so acquire() advances the generation and stale
+            # releases cannot affect a newly acquired resource.
+            for lease in leases:
+                connection.execute(
+                    "UPDATE resource_leases SET expires_at = ? WHERE robot_id = ? AND resource_name = ?",
+                    (recovered_at, robot_id, lease.resource_name),
+                )
+            opened = {
+                "closed": False,
+                "recovered_at": recovered_at,
+                "recovered_by": {"source": "simulation_startup", "role": "system"},
+                "recovery_mode": "simulation_restart",
+                "runtime_instance": runtime_instance,
+                "previous_freeze": frozen,
+            }
+            updated = connection.execute(
+                "UPDATE runtime_flags SET payload_json = ?, revision = revision + 1 "
+                "WHERE key = 'resource_admission' AND revision = ?",
+                (_json(opened), expected_revision),
+            )
+            if updated.rowcount != 1:
+                raise ResourceAdmissionRecoveryError(
+                    "resource_admission_changed", "Resource admission changed before recovery committed."
+                )
+            self._supersede_pending_recovery_requests(
+                connection=connection, superseded_at=recovered_at,
+                reason="simulation_runtime_restarted", robot_id=robot_id,
+            )
+            return {
+                "admission": {**opened, "revision": expected_revision + 1},
+                "retired_leases": [lease.to_dict() for lease in leases],
             }
 
     def _validate_stop_evidence(

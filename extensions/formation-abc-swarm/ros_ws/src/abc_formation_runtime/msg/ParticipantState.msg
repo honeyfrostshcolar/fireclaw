@@ -1,0 +1,12 @@
+std_msgs/Header header
+string instance_id
+string robot_id
+string binding_digest
+string operation_id
+string goal_digest
+string phase
+string reason_code
+bool ready
+bool formation_ready
+bool done
+bool stopped

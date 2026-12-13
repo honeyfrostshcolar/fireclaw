@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+import json
 import re
 from typing import Any, Mapping, Protocol, Sequence
 
@@ -38,7 +39,7 @@ from fireclaw_core.task.terminal_outcome import (
     ROBOT_TASK_TERMINAL_STATUSES,
     robot_task_operator_message,
 )
-from fireclaw_core.context.manager import StructuredSemanticCompactor
+from fireclaw_core.memory.context_sources import ContextSourceReader, source_card
 from fireclaw_core.plugin.plugin_host import FireClawPluginHost
 from fireclaw_core.plugin.extension_loader import (
     FireClawExtensionLoadReport,
@@ -130,6 +131,7 @@ class FireClawAgent:
         else:
             self.available_sensors = set()
         self.session_id = session_id
+        self._context_source_runtime_mode = embodied_runtime_mode
         self.planner = planner or RuleBasedPlanner()
         self._event_sink = event_sink
         self._cancellation_requested = cancellation_requested
@@ -1076,6 +1078,8 @@ class FireClawAgent:
             "robot_agent_deliberation": deliberation_trace,
             "memory_error": None,
         }
+        if isinstance(deliberation_trace.get("error"), dict):
+            result["error"] = dict(deliberation_trace["error"])
         self._apply_terminal_message_contract(result)
         self._attach_execution_event(
             result,
@@ -1181,13 +1185,22 @@ class FireClawAgent:
     def _build_planner_context(self, turn_index: int) -> PlannerContext:
         records = self._recent_session_records(limit=50)
         compaction_manifest = None
-        if len(records) > 5:
-            summary, compaction = StructuredSemanticCompactor().compact(
-                "session_history",
-                records[:-5],
-            )
-            records = [summary, *records[-5:]]
-            compaction_manifest = compaction.to_dict()
+        memory_path = getattr(self.memory, "path", None)
+        reader = ContextSourceReader(
+            principal={"role": "robot_interactive", "session_id": self.session_id,
+                       "runtime_mode": self._context_source_runtime_mode, "dry_run": self.dry_run},
+            path=memory_path.with_suffix(".sources.sqlite3") if hasattr(memory_path, "with_suffix") else None,
+        )
+        advisory = reader.prepare({"session_history": records})
+        selected = []
+        for record in reversed(advisory["session_history"]):
+            value = record if len(json.dumps(record, ensure_ascii=False)) <= 8000 else source_card(record)
+            if len(json.dumps([value, *selected], ensure_ascii=False)) > 24_000:
+                value = source_card(record)
+            if len(json.dumps([value, *selected], ensure_ascii=False)) <= 24_000:
+                selected.insert(0, value)
+        records = selected
+        advisory["session_history"] = records
         context_id = (
             f"{self.session_id}:robot-interactive-context:{turn_index}"
         )
@@ -1204,7 +1217,7 @@ class FireClawAgent:
                 "skills": self.registry.list_metadata(),
             },
             "continuity": {},
-            "advisory": {"session_history": records},
+            "advisory": advisory,
             "context_policy": {
                 "safety_critical_context_preserved": True,
                 "semantic_compaction": (
@@ -1219,6 +1232,7 @@ class FireClawAgent:
             skills=self.registry.list_metadata(),
             context_envelope=context_envelope,
             context_manifest=context_manifest,
+            source_reader=reader,
         )
 
     def _recent_session_records(self, limit: int) -> list[dict[str, Any]]:

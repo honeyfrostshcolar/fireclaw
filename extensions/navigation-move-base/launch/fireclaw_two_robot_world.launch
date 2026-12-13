@@ -1,0 +1,68 @@
+<?xml version="1.0"?>
+<!-- Two Burger robots share one world/map; independent navigation and sensors.
+     The first retains the existing unprefixed interface and stored identity. -->
+<launch>
+  <arg name="gui" default="false"/>
+  <arg name="seed" default="0"/>
+  <arg name="rgb_camera" default="true"/>
+  <arg name="first_x" default="-2.0"/>
+  <arg name="first_y" default="-0.5"/>
+  <arg name="first_yaw" default="0.0"/>
+  <arg name="second_x" default="-2.0"/>
+  <arg name="second_y" default="0.8"/>
+  <arg name="second_yaw" default="0.0"/>
+  <arg name="map_file" default="$(find turtlebot3_navigation)/maps/map.yaml"/>
+
+  <include file="$(dirname)/fireclaw_acceptance_world.launch">
+    <arg name="gui" value="$(arg gui)"/>
+    <arg name="seed" value="$(arg seed)"/>
+    <arg name="rgb_camera" value="$(arg rgb_camera)"/>
+    <arg name="map_file" value="$(arg map_file)"/>
+    <arg name="initial_x" value="$(arg first_x)"/>
+    <arg name="initial_y" value="$(arg first_y)"/>
+    <arg name="initial_yaw" value="$(arg first_yaw)"/>
+  </include>
+
+  <include file="$(find fireclaw_turtlebot3_burger)/launch/robot_instance.launch">
+    <arg name="namespace" value="robot2"/>
+    <arg name="model_name" value="turtlebot3_burger_2"/>
+    <arg name="rgb_camera" value="$(arg rgb_camera)"/>
+    <arg name="initial_x" value="$(arg second_x)"/>
+    <arg name="initial_y" value="$(arg second_y)"/>
+    <arg name="initial_yaw" value="$(arg second_yaw)"/>
+  </include>
+
+  <group ns="robot2">
+    <!-- Frames below are explicit; do not prefix the shared map a second time. -->
+    <param name="amcl/tf_prefix" value=""/>
+    <param name="move_base/tf_prefix" value=""/>
+    <include file="$(dirname)/fireclaw_navigation.launch">
+      <arg name="map_file" value="$(arg map_file)"/>
+      <arg name="scan_topic" value="/robot2/scan"/>
+      <arg name="scan_frame" value="robot2/base_scan"/>
+      <arg name="cmd_vel_topic" value="/robot2/cmd_vel"/>
+      <arg name="odom_topic" value="/robot2/odom"/>
+      <arg name="map_frame" value="map"/>
+      <arg name="odom_frame" value="robot2/odom"/>
+      <arg name="base_frame" value="robot2/base_footprint"/>
+      <arg name="footprint" value="[[-0.105,-0.105],[-0.105,0.105],[0.041,0.105],[0.041,-0.105]]"/>
+      <arg name="max_linear_velocity" value="0.22"/>
+      <arg name="max_angular_velocity" value="2.75"/>
+      <arg name="min_translational_velocity" value="0.11"/>
+      <arg name="min_angular_velocity" value="1.37"/>
+      <arg name="max_linear_acceleration" value="2.5"/>
+      <arg name="max_angular_acceleration" value="3.2"/>
+      <arg name="laser_max_range" value="3.5"/>
+      <arg name="odom_alpha1" value="0.1"/>
+      <arg name="odom_alpha2" value="0.1"/>
+      <arg name="odom_alpha3" value="0.1"/>
+      <arg name="odom_alpha4" value="0.1"/>
+      <arg name="obstacle_range" value="3.0"/>
+      <arg name="raytrace_range" value="3.5"/>
+      <arg name="inflation_radius" value="0.55"/>
+      <arg name="initial_pose_x" value="$(arg second_x)"/>
+      <arg name="initial_pose_y" value="$(arg second_y)"/>
+      <arg name="initial_pose_yaw" value="$(arg second_yaw)"/>
+    </include>
+  </group>
+</launch>

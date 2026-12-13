@@ -1,0 +1,17 @@
+# Second robot in fireclaw_two_robot_world.launch. Shared map, robot-local base.
+robot_id: "gazebo_turtlebot3_2"
+namespace: "/robot2"
+pose_map_frame: "map"
+pose_base_frame: "robot2/base_footprint"
+transport:
+  enabled: true
+  wait_for_server_seconds: 10.0
+  wait_for_result_seconds: 360.0
+emergency_stop:
+  interface: service
+  name: "/robot2/fireclaw/emergency_stop"
+  type: "std_srvs/Trigger"
+diagnostics:
+  topic_allowlist: ["/robot2/*", "/tf", "/tf_static", "/clock"]
+  frame_allowlist: ["map", "robot2/*"]
+  action_allowlist: ["/robot2/move_base"]

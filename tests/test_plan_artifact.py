@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import json
+from pathlib import Path
 
 import pytest
 
@@ -374,6 +375,36 @@ def test_target_binding_rejects_llm_invented_coordinate():
     errors = validate_plan_target_binding(plan)
 
     assert any("not bound to an explicit coordinate" in error for error in errors)
+
+
+@pytest.mark.parametrize("heading", ["朝向为 0", "yaw=0", "朝向为 1.57", "yaw=-2.34"])
+def test_target_binding_rejects_omitted_explicit_heading_including_zero(heading):
+    base = _plan()
+    plan = replace(base, command=f"前往 map 坐标 (2.0, 1.5)，{heading}", subtasks=[
+        replace(base.subtasks[0], target={"frame_id": "map", "pose": {"x": 2.0, "y": 1.5}}),
+    ])
+    assert any("must include pose.yaw" in error for error in validate_plan_target_binding(plan))
+
+
+def test_target_binding_keeps_unspecified_heading_optional():
+    base = _plan()
+    plan = replace(base, subtasks=[replace(
+        base.subtasks[0], target={"frame_id": "map", "pose": {"x": 2.0, "y": 1.5}},
+    )])
+    assert validate_plan_target_binding(plan) == []
+
+
+def test_captured_live_omitted_zero_heading_is_rejected_until_explicitly_repaired():
+    fixture = json.loads((Path(__file__).parent / "fixtures/embodied_eval/firefighting/omitted_zero_heading.json").read_text())
+    plan = mission_plan_from_dict(fixture["plan"])
+    assert plan.command == fixture["operator_command"]
+    assert "yaw" not in plan.subtasks[0].target["pose"]
+    assert any("must include pose.yaw" in error for error in validate_plan_target_binding(plan))
+    target = plan.subtasks[0].target
+    corrected = replace(plan, subtasks=[replace(plan.subtasks[0], target={
+        **target, "pose": {**target["pose"], "yaw": 0.0},
+    })])
+    assert validate_plan_target_binding(corrected) == []
 
 
 def test_target_binding_rejects_changed_coordinate_or_unstated_heading():

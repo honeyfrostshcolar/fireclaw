@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from copy import deepcopy
 from datetime import datetime, timezone
 from typing import Any, Iterable
+from fireclaw_core.execution.skill_plugin import validate_object_schema
 
 from fireclaw_core.mission.task_graph import (
     MissionEvidenceRequirement,
@@ -22,6 +24,9 @@ class TaskTypeDefinition:
     risk_level: str = "low"
     result_evidence_kind: str | None = None
     result_criteria: dict[str, Any] | None = None
+    description: str | None = None
+    reference_pose_parameter: str | None = None
+    parameters_schema: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
         if not self.task_type.strip():
@@ -66,6 +71,12 @@ class TaskTypeDefinition:
         if self.result_evidence_kind is not None:
             result["result_evidence_kind"] = self.result_evidence_kind
             result["result_criteria"] = dict(self.result_criteria or {})
+        if self.description:
+            result["description"] = self.description
+        if self.reference_pose_parameter is not None:
+            result["reference_pose_parameter"] = self.reference_pose_parameter
+        if self.parameters_schema is not None:
+            result['parameters_schema'] = deepcopy(self.parameters_schema)
         return result
 
 
@@ -77,6 +88,7 @@ class TaskTypeRegistry:
         definitions: Iterable[TaskTypeDefinition] = (),
     ) -> None:
         self._definitions: dict[str, TaskTypeDefinition] = {}
+        self._plan_validators: dict[str, Any] = {}
         for definition in definitions:
             self.register(definition)
 
@@ -103,6 +115,28 @@ class TaskTypeRegistry:
 
     def definitions(self) -> tuple[TaskTypeDefinition, ...]:
         return tuple(self._definitions[name] for name in self.names())
+
+    def register_plan_validator(self, spec) -> None:
+        self.require(spec.task_type)
+        if spec.task_type in self._plan_validators:
+            raise ValueError('Duplicate plan validator: ' + spec.task_type)
+        self._plan_validators[spec.task_type] = spec
+
+    def validate_plan(self, payload: dict[str, Any]) -> list[str]:
+        from fireclaw_core.plugin.trusted_callback import invoke_trusted_callback
+        present = {task.get('task_type') for task in payload.get('subtasks', []) if isinstance(task, dict)}
+        errors = []
+        for task_type in sorted(present & self._plan_validators.keys()):
+            spec = self._plan_validators[task_type]
+            try:
+                result = invoke_trusted_callback(spec.handler, deepcopy(payload), timeout_seconds=spec.timeout_seconds)
+                if (not isinstance(result, (list, tuple)) or len(result) > 32
+                        or any(not isinstance(item, str) or not item.strip() or len(item) > 1000 for item in result)):
+                    raise ValueError('Plan validator must return at most 32 bounded error strings')
+                errors.extend(result)
+            except Exception as exc:
+                errors.append(f'Plugin plan validation failed for {task_type!r}: {type(exc).__name__}.')
+        return errors
 
 
 DEFAULT_TASK_TYPE_DEFINITIONS = (
@@ -134,6 +168,8 @@ DEFAULT_TASK_TYPE_DEFINITIONS = (
         default_timeout_seconds=120.0,
         recovery_policy="replan",
         risk_level="medium",
+        description="Moves the robot only. It cannot inspect, suppress fire, manipulate, or carry objects; "
+                    "such requests need separately supported task types.",
     ),
     TaskTypeDefinition(
         task_type="fire_suppression",
@@ -161,6 +197,7 @@ DEFAULT_TASK_TYPE_DEFINITIONS = (
         success_skills=("patrol",),
         default_timeout_seconds=240.0,
         recovery_policy="replan",
+        description="Route following only; no manipulation, suppression or transport.",
     ),
     TaskTypeDefinition(
         task_type="transport",
@@ -220,6 +257,10 @@ class CompletionContractCompiler:
     ) -> CompiledCompletionContract:
         definition = self.registry.require(task_type)
         errors: list[str] = []
+        if definition.parameters_schema is not None:
+            errors.extend(validate_object_schema(
+                definition.parameters_schema, target.parameters, path='target.parameters',
+            ))
         if capability_required not in definition.allowed_capabilities:
             errors.append(
                 f"Mission task_type {task_type!r} does not allow capability "

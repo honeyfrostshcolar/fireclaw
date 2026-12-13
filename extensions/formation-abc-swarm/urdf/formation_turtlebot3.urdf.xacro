@@ -1,0 +1,14 @@
+<?xml version="1.0"?>
+<!-- Formation arena contact override; the robot-owned model stays unchanged.
+     The wheel joint axis is local Z. A friction direction along local X rotates
+     into the ground normal near quarter turns, making a zero-command robot
+     drift. Local Z stays tangent to the floor throughout wheel revolutions. -->
+<robot name="formation_turtlebot3" xmlns:xacro="http://ros.org/wiki/xacro">
+  <xacro:include filename="$(find fireclaw_turtlebot3_burger)/urdf/fireclaw_turtlebot3.urdf.xacro"/>
+  <gazebo reference="wheel_left_link">
+    <fdir1>0 0 1</fdir1>
+  </gazebo>
+  <gazebo reference="wheel_right_link">
+    <fdir1>0 0 1</fdir1>
+  </gazebo>
+</robot>

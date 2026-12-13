@@ -8,6 +8,7 @@ Tool contributions; Gateway code does not name these Tools.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+import re
 from typing import Any
 
 from fireclaw_plugin_sdk import PluginApi
@@ -35,7 +36,35 @@ def _backend(api: PluginApi) -> Any | None:
         return injected
     adapter = str(api.services.get("adapter") or "")
     if adapter == "ros1":
-        return Ros1MoveBaseBackend()
+        namespace = api.config.get("namespace", "")
+        if not isinstance(namespace, str):
+            raise ValueError("navigation namespace must be a string")
+        parts = namespace.strip("/").split("/") if namespace.strip("/") else []
+        if any(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", part) is None for part in parts):
+            raise ValueError("navigation namespace must contain ROS name segments")
+        prefix = "/" + "/".join(parts) if parts else ""
+        action = f"{prefix}/move_base"
+        base_frame = api.config.get("base_frame", f"{'/'.join(parts) + '/' if parts else ''}base_footprint")
+        map_frame = api.config.get("map_frame", "map")
+        for value in (base_frame, map_frame):
+            if (not isinstance(value, str) or not value.strip("/")
+                    or any(part in {"", ".", ".."} for part in value.strip("/").split("/"))
+                    or any(char.isspace() for char in value)):
+                raise ValueError("navigation frames must be non-empty TF frame ids")
+        return Ros1MoveBaseBackend(
+            action_name=action,
+            clear_costmaps_service=f"{action}/clear_costmaps",
+            scope_namespaces={
+                "move_base": action,
+                "dwa": f"{action}/DWAPlannerROS",
+                "local_costmap": f"{action}/local_costmap",
+                "global_costmap": f"{action}/global_costmap",
+            },
+            stop_evidence_odom_topic=f"{prefix}/odom",
+            stop_evidence_cmd_vel_topic=f"{prefix}/cmd_vel",
+            pose_map_frame=map_frame.lstrip("/"),
+            pose_base_frame=base_frame.lstrip("/"),
+        )
     if api.mode == "simulation" and adapter in {
         "dry-run",
         "simulator",

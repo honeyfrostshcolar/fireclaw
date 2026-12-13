@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
@@ -102,9 +103,19 @@ class FleetDoctor:
     def _check_reachability(self) -> list[FleetDoctorFinding]:
         """Ping each enabled robot's /state endpoint."""
         findings: list[FleetDoctorFinding] = []
-        for entry in self.registry.enabled_entries():
+        entries = self.registry.enabled_entries()
+        if not entries:
+            return findings
+
+        def probe(entry):
             result = self.subagent_client.check_presence(entry)
-            checked_at = datetime.now(timezone.utc).isoformat()
+            return result, datetime.now(timezone.utc).isoformat()
+
+        # Presence reads are independent. Preserve registry order and timestamp
+        # each completed probe rather than waiting serially for the slowest peer.
+        with ThreadPoolExecutor(max_workers=min(8, len(entries))) as pool:
+            results = list(pool.map(probe, entries))
+        for entry, (result, checked_at) in zip(entries, results):
             if not result.get("online"):
                 findings.append(FleetDoctorFinding(
                     severity="error",
