@@ -1,8 +1,10 @@
 # FireClaw 首次设置
 
-要连接小车和上位机，请看[配对测试指南](vehicle-pairing.md)。可先安装上位机，稍后再配对。指南包含两种架构的下载链接、重连步骤和现场检查清单。
+**下载便携包后**，请先看[双端分步接入](vehicle-pairing.md)和[AI 配置指南](ai-setup.md)。运行 `./fireclaw`，上位机选 **3**，小车选 **2**。配置 AI 和配对小车均可稍后完成。
 
-`fireclaw setup` 是仿真首次使用入口。它校验并物化与 wheel catalog 固定 SHA 对应的 companion bundle，
+## 源码与仿真部署
+
+下面说明源码安装与配套 Gazebo 资源的用法。使用 `fireclaw setup --mode simulation` 进入仿真设置。它校验并物化与 wheel catalog 固定 SHA 对应的 companion bundle，
 在内容寻址目录中续接构建 ROS workspace，生成只引用稳定 release 的无凭据 TurtleBot3 Gazebo Profile，
 完成受管部署，然后启动 Gateway 并打开 Web Console。该流程可以从普通 wheel + companion bundle 开始，
 不要求 Profile 指向源码树或 `devel/setup.bash`。
