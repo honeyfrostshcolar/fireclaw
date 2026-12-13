@@ -2,12 +2,13 @@
 
 ## 1. 架构拓扑与发布边界
 
-FireClaw 发布分为两个正交的交付产物：
+FireClaw 按使用场景提供以下交付产物。
 
 | 产物名称 | 格式 | 职责范围 | 体积预算 |
 |---|---|---|---|
 | **Core Wheel** (`fireclaw-*.whl`) | 标准 Python wheel | `fireclaw_core` 与 SDK Python 模块、Web Console 静态资源（HTML/CSS/JS）、Package-owned setup 模板、Simulation catalog 元数据、CLI 入口点 | ≤ 4 MiB；实际大小以当次 Release Check 输出为准 |
 | **Simulation Bundle** (`fireclaw-sim-*.tar.gz`) | 确定性 gzip tarball | ROS1 导航与 TurtleBot3 仿真运行源码、Plugin manifest、Launch/Map/World 配置与 upstream provenance | ≤ 16 MiB 压缩 / ≤ 64 MiB 解压；实际大小以当次 Release Check 输出为准 |
+| **Portable Bundle** (`fireclaw-<version>-tui-linux-<arch>.tar.gz`) | gzip tarball | 经过检查的 Core Wheel、Python 与目标平台二进制依赖、启动器。解压后运行 `./fireclaw` | 随 Python 及依赖版本变化 |
 
 ---
 
@@ -76,3 +77,21 @@ rm -r -- "$ARTIFACT_DIR"
 ```
 
 上述两个 release tool 会从 `--repo-root/src` 引导仓库源码，因此可由未安装 `fireclaw` 的干净 Python venv 运行；这不替代 wheel 的隔离安装 smoke。
+
+## 制作离线便携包
+
+准备与目标架构匹配的 [Python Build Standalone install_only 发布包](https://github.com/astral-sh/python-build-standalone/releases)和该发布包的官方 SHA-256。选择 CPython 3.12。在同架构、同 Python 版本的构建环境，用已检查的 Core Wheel 收集依赖 wheel。
+
+```bash
+python -m pip download --only-binary=:all: --dest /path/to/wheelhouse '/path/to/fireclaw-0.1.0-py3-none-any.whl[perception]'
+python -m tools.release.portable_install \
+  --wheel /path/to/fireclaw-0.1.0-py3-none-any.whl \
+  --python-archive /path/to/cpython-install_only.tar.gz \
+  --python-sha256 '<官方 SHA-256>' \
+  --wheelhouse /path/to/wheelhouse \
+  --output-dir results/portable-install
+```
+
+构建器在临时目录中核验 Core Wheel 和 Python 发布包，从本地 wheelhouse 安装并运行入口检查。包内的 `installation.json` 记录应用、Python、依赖版本与校验值。发布前在目标设备上解压运行，由现场配置分别验证上位机连接和车端 ROS 驱动、Profile 与服务启动。仿真所需的 Simulation Bundle 按其原有方式单独交付。
+
+在 x86_64 Linux 上制作 aarch64 包时，可为构建器加上 `--python-runner /path/to/qemu-aarch64-static`，并用 `QEMU_LD_PREFIX` 指向 aarch64 的系统库目录。wheelhouse 使用 aarch64 的依赖包。构建器运行目标 Python 来确定架构并验证安装。发行包内置 ARM64 Python，在目标设备上原生运行。
