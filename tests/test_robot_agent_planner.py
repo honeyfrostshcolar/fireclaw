@@ -48,6 +48,7 @@ class FakeRuntime:
         tools,
         temperature=0.0,
         max_tokens=4096,
+        tool_choice=None,
     ):
         self.last_tools = tools
         self.calls.append(
@@ -56,6 +57,7 @@ class FakeRuntime:
                 "tools": tools,
                 "temperature": temperature,
                 "max_tokens": max_tokens,
+                "tool_choice": tool_choice,
             }
         )
         if self.error is not None:
@@ -130,6 +132,7 @@ def test_llm_robot_agent_planner_parses_plan_tool_call() -> None:
         "navigate_to_point",
     ]
     assert plan.steps[0].reason == "check route"
+    assert runtime.calls[0]["tool_choice"] == "required"
     assert runtime.calls[0]["tools"][0]["function"]["name"] == (
         "create_robot_local_plan"
     )
