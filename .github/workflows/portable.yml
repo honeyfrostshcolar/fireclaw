@@ -27,10 +27,10 @@ jobs:
       PYTHON_SHA: ${{ matrix.digest }}
       PIP_DISABLE_PIP_VERSION_CHECK: '1'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
       - name: Verify the standalone interpreter and download locked wheels
@@ -44,6 +44,10 @@ jobs:
           echo "$PYTHON_SHA  $RUNNER_TEMP/python.tar.gz" | sha256sum --check -
           python -m pip download --only-binary=:all: --no-deps --require-hashes \
             --dest "$RUNNER_TEMP/wheels" -r tools/release/portable-requirements.txt
+          # The isolated wheel smoke test installs the core with --no-deps
+          # and inherits the build interpreter's packages.
+          python -m pip install --no-index --no-deps --require-hashes \
+            --find-links "$RUNNER_TEMP/wheels" -r tools/release/portable-requirements.txt
       - name: Build the application and verify the companion simulation bundle
         shell: bash
         run: |
@@ -77,7 +81,7 @@ jobs:
           if [[ "$ARCH" == x86_64 ]]; then
             cp "$RUNNER_TEMP"/sim/*.tar.gz "$RUNNER_TEMP/out/"
           fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: installers-${{ matrix.arch }}
           path: ${{ runner.temp }}/out/*.tar.gz
@@ -92,7 +96,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v6
         with:
           pattern: installers-*
           merge-multiple: true
