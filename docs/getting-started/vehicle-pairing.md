@@ -4,14 +4,14 @@
 
 ## 1. 下载安装包
 
-[上位机对话预览版](https://github.com/honeyfrostshcolar/fireclaw/releases/tag/v0.1.0-tui-preview.20261213)的车端和上位机共用一套程序。在每台设备上按 `uname -m` 的结果选包。
+[最新 Linux 便携版](https://github.com/honeyfrostshcolar/fireclaw/releases/latest)的车端和上位机共用一套程序。在每台设备上按 `uname -m` 的结果选包。
 
 | 架构 | 便携包 |
 | --- | --- |
-| `x86_64` | [Intel 或 AMD 64 位 Linux](https://github.com/honeyfrostshcolar/fireclaw/releases/download/v0.1.0-tui-preview.20261213/fireclaw-0.1.0-tui-linux-x86_64.tar.gz) |
-| `aarch64` 或 `arm64` | [ARM64 Linux](https://github.com/honeyfrostshcolar/fireclaw/releases/download/v0.1.0-tui-preview.20261213/fireclaw-0.1.0-tui-linux-aarch64.tar.gz) |
+| `x86_64` | [Intel 或 AMD 64 位 Linux](https://github.com/honeyfrostshcolar/fireclaw/releases/latest/download/fireclaw-0.1.0-tui-linux-x86_64.tar.gz) |
+| `aarch64` 或 `arm64` | [ARM64 Linux](https://github.com/honeyfrostshcolar/fireclaw/releases/latest/download/fireclaw-0.1.0-tui-linux-aarch64.tar.gz) |
 
-完整解压到新目录，保留 `python` 文件夹。包里有 **开始使用.sh**、**上位机主界面.sh** 和 **车端自动接入.sh**。旧版用户可用原系统账号运行新版，沿用 `~/.fireclaw` 里的设置。校验文件见 [SHA256SUMS](https://github.com/honeyfrostshcolar/fireclaw/releases/download/v0.1.0-tui-preview.20261213/SHA256SUMS)。
+完整解压到新目录，保留 `python` 文件夹。包里有 **开始使用.sh**、**上位机主界面.sh** 和 **车端自动接入.sh**。旧版用户可用原系统账号运行新版，沿用 `~/.fireclaw` 里的设置。校验文件见 [SHA256SUMS](https://github.com/honeyfrostshcolar/fireclaw/releases/latest/download/SHA256SUMS)。
 
 ## 2. 第一次启动
 

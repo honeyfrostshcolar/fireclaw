@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -18,6 +19,9 @@ _LAUNCHER = """#!/bin/sh
 set -eu
 fireclaw_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 export PATH="$fireclaw_dir:$PATH"
+if [ "${1:-}" = formation-check ]; then
+    exec "$fireclaw_dir/python/bin/python3" -I -B "$fireclaw_dir/extensions/formation-abc-swarm/tools/check_portable.py"
+fi
 if [ "$#" -eq 0 ]; then
     set -- onboard --resume
 fi
@@ -33,6 +37,7 @@ _SHORTCUTS = {
     "上位机配对.sh": "setup --mode station",
     "设备管理.sh": "devices",
     "系统诊断.sh": "diagnose",
+    "编队自检.sh": "formation-check",
 }
 
 _ROLE_LAUNCHER = """#!/bin/sh
@@ -99,10 +104,52 @@ _QUICK_START = """FireClaw · 上位机对话版
   ./fireclaw devices     设备管理、换车或忘记本机当前配对
   ./fireclaw diagnose    系统诊断
   ./fireclaw setup --hardware-only    仅检查车端硬件
-仿真电脑选 1，Gazebo 环境和仿真资源需另备。
+  ./fireclaw formation-check    离线检查双车、三车规划和领航切换工具
+仿真电脑选 1，Gazebo 环境和标准仿真资源包需另备。
+编队仿真请先运行「编队自检.sh」。用法见 extensions/formation-abc-swarm/USAGE.md。
+ROS 1、Gazebo 和可选的 PPO 训练工程及模型权重需另备。
 AI 不读取车端状态，不控制车辆。配对只开放只读查看，未授权实车动作。
 请勿分享配对码、密钥或 ~/.fireclaw 数据目录。
 """
+
+
+def _install_simulation_sources(bundle: Path) -> dict[str, str]:
+    """Export only the selected committed files, never a developer's ROS workspace."""
+    root = Path(__file__).resolve().parents[2]
+    revision = subprocess.check_output(
+        ["git", "rev-parse", "--verify", "HEAD"], cwd=root, text=True,
+    ).strip()
+    catalog = "src/fireclaw_core/resources/simulation_bundles/turtlebot3-burger-v1.json"
+    resources = json.loads(subprocess.check_output(["git", "show", f"{revision}:{catalog}"], cwd=root))
+    plugin = "extensions/formation-abc-swarm"
+    paths = [
+        *resources["include_paths"], plugin,
+        "fireclaw.sim.example.toml", "fireclaw.sim.robot3.example.toml",
+        "examples/robot_profiles/gazebo_turtlebot3*.toml",
+        "examples/ros1_configs/gazebo_turtlebot3*_move_base.yaml",
+        "tools/simulation/prepare_two_robot_config.py", "tools/simulation/curriculum_fixtures.py",
+    ]
+    # The build host may have private TOML files, logs, model weights or Catkin
+    # products next to the examples. Read the exact Git tree, not a recursive glob.
+    export = bundle.parent / "simulation-sources.tar"
+    subprocess.run(["git", "archive", "--format=tar", "-o", str(export), revision, "--", *paths],
+                   check=True, cwd=root)
+    with tarfile.open(export) as archive:
+        for member in archive:
+            path = Path(member.name)
+            if member.isdir() or "tests" in path.parts:
+                continue
+            if (not member.isfile() or path.is_absolute() or ".." in path.parts
+                    or path.suffix in {".pt", ".pth", ".pyc", ".log", ".bag"}
+                    or {"build", "devel", "install", "logs", "results"}.intersection(path.parts)):
+                raise ValueError(f"Unexpected portable source: {member.name}")
+            target = bundle / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with archive.extractfile(member) as source, target.open("xb") as output:
+                shutil.copyfileobj(source, output)
+            target.chmod(0o755 if member.mode & 0o111 else 0o644)
+    manifest = json.loads((bundle / plugin / "fireclaw.plugin.json").read_text(encoding="utf-8"))
+    return {"source_commit": revision, "formation_plugin_version": manifest["version"]}
 
 
 def build_portable_bundle(
@@ -167,6 +214,10 @@ def build_portable_bundle(
             check=True,
         )
         subprocess.run(pip + ["check"], check=True)
+        # Noetic may require a different interpreter. Provide the same pure
+        # Python wheel without exposing the launcher's native 3.12 dependencies.
+        (bundle / "ros-support").mkdir()
+        shutil.copyfile(wheel, bundle / "ros-support" / wheel.name)
         # The launcher uses -m so it also works after the bundle is relocated.
         (python.parent / "fireclaw").unlink()
         launcher = bundle / "fireclaw"
@@ -187,6 +238,7 @@ def build_portable_bundle(
                 "sha256": download["archive_info"]["hashes"]["sha256"],
             })
         manifest = {
+            **_install_simulation_sources(bundle),
             "schema_version": 1,
             "target": f"linux-{architecture}",
             "fireclaw_version": inspection.version,
@@ -203,6 +255,8 @@ def build_portable_bundle(
         else:
             entrypoint = python_command + ["-m", "fireclaw_core"]
         subprocess.run(entrypoint + ["help", "setup"], cwd=stage, check=True)
+        check = bundle / "extensions/formation-abc-swarm/tools/check_portable.py"
+        subprocess.run(python_command + [str(check)], cwd=stage, check=True)
         candidate = stage / artifact.name
         with tarfile.open(candidate, "w:gz", compresslevel=6) as archive:
             archive.add(bundle, arcname=name)

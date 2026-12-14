@@ -2,6 +2,23 @@
 
 插件注册、Gateway 启动和只读查询都不会启动编队参与进程。每个入选机器人分别授权 `execute_formation`，按需启动或复用健康节点。节点只驱动本车，空闲时不发布速度。每个任务持续持有本车的 `robot_motion` 和 `local_navigation`，直到确认全队安全停车。
 
+## 从便携包开始
+
+完整解压后双击 **编队自检.sh**，或在解压目录执行 `./fireclaw formation-check`。看到双车和三车计划通过，说明安装包已能加载编队插件和换领工具。自检不连接车辆，也不需要 ROS、模型或网络。
+
+**需要实际运行编队仿真时**，请在准备好 ROS 1 Noetic、Gazebo、Catkin 和编译依赖的仿真电脑上操作。以下命令中的仓库根目录也可用解压目录。使用能导入 `rospy` 的独立 Python 3.10 环境，安装包内的同版本应用 wheel。安装依赖可能需要网络，不要替换系统 Python。
+
+```bash
+source /opt/ros/noetic/setup.bash
+python -c 'import rospy'
+python -m pip install ros-support/fireclaw-*.whl
+export SETUPTOOLS_USE_DISTUTILS=stdlib
+catkin_make -C robots/turtlebot3_burger/ros_ws -DPYTHON_EXECUTABLE=/usr/bin/python3
+cp -n fireclaw.sim.example.toml fireclaw.sim.toml
+```
+
+然后继续下一节构建编队运行时，按[自主选队步骤](#让-agent-自主选队)准备配置。标准单车仿真向导和三车编队场地分别启动。不要把仿真配置用于实车。PPO 领航切换另需可信的 `leader_switch` 工程和权重，普通选队不需要。
+
 ## 构建
 
 从仓库根目录使用系统 Python 构建：

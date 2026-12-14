@@ -4,7 +4,7 @@
 
 ## 新设备安装
 
-每台设备单独运行 `uname -m`，按架构选 [x86_64](https://github.com/honeyfrostshcolar/fireclaw/releases/download/v0.1.0-tui-preview.20261213/fireclaw-0.1.0-tui-linux-x86_64.tar.gz) 或 [ARM64](https://github.com/honeyfrostshcolar/fireclaw/releases/download/v0.1.0-tui-preview.20261213/fireclaw-0.1.0-tui-linux-aarch64.tar.gz) 包。完整解压到新目录，包内已包含 Python 和应用依赖。Linux x86_64 经过原生测试，ARM64 使用 QEMU 验证。麒麟和实际车端的系统、ROS 及驱动仍需在设备上确认。
+每台设备单独运行 `uname -m`，按架构选 [x86_64](https://github.com/honeyfrostshcolar/fireclaw/releases/latest/download/fireclaw-0.1.0-tui-linux-x86_64.tar.gz) 或 [ARM64](https://github.com/honeyfrostshcolar/fireclaw/releases/latest/download/fireclaw-0.1.0-tui-linux-aarch64.tar.gz) 包。完整解压到新目录，包内已包含 Python 和应用依赖。Linux x86_64 经过原生测试，ARM64 使用 QEMU 验证。麒麟和实际车端的系统、ROS 及驱动仍需在设备上确认。
 
 | 设备 | 首次使用 | 日常使用 |
 | --- | --- | --- |
@@ -130,7 +130,7 @@ fireclaw station --no-browser
 
 便携包中的虚拟车 `/plan` 无需此步骤。要实际启动 TurtleBot3 仿真，请在配好 ROS 1 Noetic、Catkin、Gazebo 及相关编译依赖的电脑上操作，参见[仿真环境指南](../deployment/ros1-gazebo-debugging-guide.md)。
 
-1. 下载本版的 [TurtleBot3 Burger 仿真资源包](https://github.com/honeyfrostshcolar/fireclaw/releases/download/v0.1.0-tui-preview.20261213/fireclaw-sim-turtlebot3-burger-v1.tar.gz)。保留原文件名和压缩格式，放到 `fireclaw` 启动器旁。该资源包与本版应用校验目录匹配，独立于源码中的新实验场景。
+1. 下载本版的 [TurtleBot3 Burger 仿真资源包](https://github.com/honeyfrostshcolar/fireclaw/releases/latest/download/fireclaw-sim-turtlebot3-burger-v1.tar.gz)。保留原文件名和压缩格式，放到 `fireclaw` 启动器旁。该资源包与本版应用校验目录匹配，独立于源码中的新实验场景。
 2. 在解压目录运行 `./fireclaw setup`，选 **1 仿真电脑**，确认已准备好资源。也可用下方命令直接指定文件。
 3. 程序会校验文件，准备工作区、生成仿真配置并启动服务。首次编译可能需要较长时间。若提示 Catkin 构建失败，请依据提示查看 `catkin_make.log`。如果日志出现 `importlib_metadata` 缺少 `EntryPoints`，请检查 ROS 所用系统 Python 的 `setuptools` 与 `importlib_metadata` 是否兼容。
 

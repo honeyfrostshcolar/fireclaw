@@ -1,5 +1,11 @@
 # FireClaw 发布产物与分发契约 (Distribution Contract)
 
+## 主分支发布流程
+
+每次推送 `master` 都会触发 [Linux 便携包发布](../../.github/workflows/portable.yml)。两个架构分别使用同一个提交、按 SHA-256 固定的 CPython 和依赖 wheel。通过分发校验、解压启动、编队自检和只读硬件检查后，再一起发布两个安装包、配套仿真资源包和 `SHA256SUMS`。任一架构失败时保留上次成功的下载入口。旧提交延迟完成时不应覆盖最新下载入口。
+
+发布人员应核对 GitHub Actions 已成功完成，在对应提交运行 `bash tools/release/sync_portable.sh`。脚本从该提交的 `portable-<提交前12位>` 标签取回附件，验证 SHA-256、安装包架构和完整提交号，再将两个压缩包同步至项目根目录的 `最新安装包/`。原始附件留在 `results/portable-install/`。核对 [GitHub 最新版](https://github.com/honeyfrostshcolar/fireclaw/releases/latest) 指向本次提交后才算发布完成。用户原先解压的目录和本机配置保持不变。
+
 ## 1. 架构拓扑与发布边界
 
 FireClaw 按使用场景提供以下交付产物。
@@ -8,7 +14,7 @@ FireClaw 按使用场景提供以下交付产物。
 |---|---|---|---|
 | **Core Wheel** (`fireclaw-*.whl`) | 标准 Python wheel | `fireclaw_core` 与 SDK Python 模块、Web Console 静态资源（HTML/CSS/JS）、Package-owned setup 模板、Simulation catalog 元数据、CLI 入口点 | ≤ 4 MiB；实际大小以当次 Release Check 输出为准 |
 | **Simulation Bundle** (`fireclaw-sim-*.tar.gz`) | 确定性 gzip tarball | ROS1 导航与 TurtleBot3 仿真运行源码、Plugin manifest、Launch/Map/World 配置与 upstream provenance | ≤ 16 MiB 压缩 / ≤ 64 MiB 解压；实际大小以当次 Release Check 输出为准 |
-| **Portable Bundle** (`fireclaw-<version>-tui-linux-<arch>.tar.gz`) | gzip tarball | 经过检查的 Core Wheel、Python 与目标平台二进制依赖、启动器。解压后运行 `./fireclaw` | 随 Python 及依赖版本变化 |
+| **Portable Bundle** (`fireclaw-<version>-tui-linux-<arch>.tar.gz`) | gzip tarball | Core Wheel、独立 Python、目标平台依赖、启动器、编队插件、仿真源码和示例。解压后运行 `./fireclaw`，编队自检用 `./fireclaw formation-check` | 随 Python 及依赖版本变化 |
 
 ---
 
@@ -80,10 +86,10 @@ rm -r -- "$ARTIFACT_DIR"
 
 ## 制作离线便携包
 
-准备与目标架构匹配的 [Python Build Standalone install_only 发布包](https://github.com/astral-sh/python-build-standalone/releases)和该发布包的官方 SHA-256。选择 CPython 3.12。在同架构、同 Python 版本的构建环境，用已检查的 Core Wheel 收集依赖 wheel。
+在干净的 Git 检出目录构建。编队插件和仿真源码从当前提交导出，Core Wheel 也应由同一提交构建。准备对应架构的 [Python Build Standalone install_only 发布包](https://github.com/astral-sh/python-build-standalone/releases)及官方 SHA-256。选用 CPython 3.12，在同架构、同 Python 版本的环境中准备依赖。
 
 ```bash
-python -m pip download --only-binary=:all: --dest /path/to/wheelhouse '/path/to/fireclaw-0.1.0-py3-none-any.whl[perception]'
+python -m pip download --only-binary=:all: --no-deps --require-hashes --dest /path/to/wheelhouse -r tools/release/portable-requirements.txt
 python -m tools.release.portable_install \
   --wheel /path/to/fireclaw-0.1.0-py3-none-any.whl \
   --python-archive /path/to/cpython-install_only.tar.gz \

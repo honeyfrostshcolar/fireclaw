@@ -1,0 +1,133 @@
+name: Publish Linux installers
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.repository == 'honeyfrostshcolar/fireclaw' && github.ref == 'refs/heads/master'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            os: ubuntu-24.04
+            digest: 7e1adaea26c959d13aa1120be1ae62a1ea1bb52adcb382679fffe9217e22adff
+          - arch: aarch64
+            os: ubuntu-24.04-arm
+            digest: 518e24b37e356775d82d5609cd9d48e27e211381a39ae416381ba696bf76c25c
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      ARCH: ${{ matrix.arch }}
+      PYTHON_SHA: ${{ matrix.digest }}
+      PIP_DISABLE_PIP_VERSION_CHECK: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify the standalone interpreter and download locked wheels
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "$ARCH"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          curl -fsSL --retry 4 --max-time 180 -o "$RUNNER_TEMP/python.tar.gz" \
+            "https://github.com/astral-sh/python-build-standalone/releases/download/20261124/cpython-3.12.16%2B20261124-${ARCH}-unknown-linux-gnu-install_only_stripped.tar.gz"
+          echo "$PYTHON_SHA  $RUNNER_TEMP/python.tar.gz" | sha256sum --check -
+          python -m pip download --only-binary=:all: --no-deps --require-hashes \
+            --dest "$RUNNER_TEMP/wheels" -r tools/release/portable-requirements.txt
+      - name: Build the application and verify the companion simulation bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip wheel . --no-deps --wheel-dir "$RUNNER_TEMP/core"
+          python -m tools.release.simulation_bundle --repo-root . --output-dir "$RUNNER_TEMP/sim"
+          PIP_NO_INDEX=1 python -m tools.release.distribution_check --repo-root . \
+            --wheel "$RUNNER_TEMP"/core/fireclaw-*.whl --simulation-bundle "$RUNNER_TEMP"/sim/*.tar.gz
+      - name: Assemble and test the relocated installer
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m tools.release.portable_install --wheel "$RUNNER_TEMP"/core/fireclaw-*.whl \
+            --python-archive "$RUNNER_TEMP/python.tar.gz" --python-sha256 "$PYTHON_SHA" \
+            --wheelhouse "$RUNNER_TEMP/wheels" --output-dir "$RUNNER_TEMP/out"
+          mkdir "$RUNNER_TEMP/unpacked"
+          cd "$RUNNER_TEMP/unpacked"
+          tar -xzf "$RUNNER_TEMP"/out/fireclaw-*-tui-linux-"$ARCH".tar.gz
+          cd fireclaw-*-tui-linux-"$ARCH"
+          ./fireclaw formation-check
+          ROS_MASTER_URI=offline ./fireclaw setup --hardware-only --json > "$RUNNER_TEMP/check.json"
+          python - <<'PY'
+          import json, os, pathlib
+          install = json.loads(pathlib.Path("installation.json").read_text())
+          assert install["source_commit"] == os.environ["GITHUB_SHA"]
+          probe = json.loads((pathlib.Path(os.environ["RUNNER_TEMP"]) / "check.json").read_text())
+          assert probe["hardware_check"]["host"]["architecture"] == os.environ["ARCH"]
+          assert probe["hardware_check"]["motion_authorized"] is False
+          assert probe["robot_action_started"] is False
+          PY
+          if [[ "$ARCH" == x86_64 ]]; then
+            cp "$RUNNER_TEMP"/sim/*.tar.gz "$RUNNER_TEMP/out/"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installers-${{ matrix.arch }}
+          path: ${{ runner.temp }}/out/*.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: installers-*
+          merge-multiple: true
+          path: out
+      - name: Publish the verified pair together and keep older builds off the latest link
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        working-directory: out
+        run: |
+          set -euo pipefail
+          tag="portable-${GITHUB_SHA:0:12}"
+          if gh release view "$tag" --json isDraft --jq '.isDraft' 2>/dev/null | grep -qx false; then
+            echo "Already published $tag"
+            exit 0
+          fi
+          files=(fireclaw-*-tui-linux-x86_64.tar.gz fireclaw-*-tui-linux-aarch64.tar.gz fireclaw-sim-*.tar.gz)
+          test "${#files[@]}" -eq 3
+          sha256sum "${files[@]}" > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          base="https://github.com/$GH_REPO/releases/download/$tag"
+          cat > notes.md <<EOF
+          **每台设备只下载一份。** [Intel / AMD 电脑]($base/${files[0]}) · [ARM64 电脑和车载板]($base/${files[1]})
+
+          完整解压到新目录，运行 **开始使用.sh**。已有用户沿用原系统账号，保留本机设置。上位机首次选 3，小车首次选 2。
+
+          **编队仅供仿真。** 运行 **编队自检.sh** 可离线验证双车和三车规划。ROS 1、Gazebo、可选的 PPO 工程与权重需另备。配对仅开放只读访问。
+
+          [仿真说明](https://github.com/$GH_REPO/blob/$GITHUB_SHA/extensions/formation-abc-swarm/USAGE.md) · [标准仿真资源包]($base/${files[2]}) · [SHA256SUMS]($base/SHA256SUMS)
+          EOF
+          latest=false
+          head=$(gh api "repos/$GH_REPO/commits/master" --jq .sha)
+          if [[ "$head" == "$GITHUB_SHA" ]]; then latest=true; fi
+          gh release create "$tag" --target "$GITHUB_SHA" --latest="$latest" \
+            --title "FireClaw Linux 便携版 · ${GITHUB_SHA:0:8} · 编队仿真预览" \
+            --notes-file notes.md "${files[@]}" SHA256SUMS
+          gh release view "$tag" --json url,assets --jq '.url, (.assets[] | .name)'

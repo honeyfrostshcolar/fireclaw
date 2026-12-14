@@ -32,7 +32,7 @@ export FIRECLAW_HOME="$(mktemp -d)"
 
 ## 集成测试
 
-部分测试需要本机回环端口、ROS Noetic、Catkin 及相应编译依赖。将[本版配套资源](https://github.com/honeyfrostshcolar/fireclaw/releases/download/v0.1.0-tui-preview.20261213/fireclaw-sim-turtlebot3-burger-v1.tar.gz)保存到仓库根目录，保持原文件名，使用下面的命令。应用会按内置的 SHA-256 校验资源，源码中正在开发的仿真场景和配套发布包可能处于不同版本。
+部分测试需要本机回环端口、ROS Noetic、Catkin 及相应编译依赖。将[本版配套资源](https://github.com/honeyfrostshcolar/fireclaw/releases/latest/download/fireclaw-sim-turtlebot3-burger-v1.tar.gz)保存到仓库根目录，保持原文件名，使用下面的命令。应用会按内置的 SHA-256 校验资源，源码中正在开发的仿真场景和配套发布包可能处于不同版本。
 
 ```bash
 export FIRECLAW_SIMULATION_BUNDLE="$PWD/fireclaw-sim-turtlebot3-burger-v1.tar.gz"

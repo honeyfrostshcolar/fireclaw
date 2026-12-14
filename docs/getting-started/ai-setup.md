@@ -1,6 +1,6 @@
 # 上位机 AI 配置与试用
 
-使用 [FireClaw 上位机对话预览版](https://github.com/honeyfrostshcolar/fireclaw/releases/tag/v0.1.0-tui-preview.20261213)，有无小车都能设置 AI。车端只读配对和硬件检查无需模型密钥。
+使用 [FireClaw 最新 Linux 便携版](https://github.com/honeyfrostshcolar/fireclaw/releases/latest)，有无小车都能设置 AI。车端只读配对和硬件检查无需模型密钥。
 
 ## 1. 进入模型向导
 
