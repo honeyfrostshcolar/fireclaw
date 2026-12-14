@@ -1,0 +1,24 @@
+<?xml version="1.0"?>
+<!-- Start after the validated simulation. No cmd_vel, lease or action clients. -->
+<launch>
+  <arg name="python" default="$(optenv CONDA_PREFIX /usr)/bin/python"/>
+  <arg name="source" default="$(dirname)/../../../../leader_switch"/>
+  <arg name="binding" default="$(dirname)/../config/gazebo_fleet.json"/>
+  <arg name="arena_map" default="false"/>
+  <arg name="worker_required" default="true"/>
+  <arg name="map_topic" default="$(eval '/formation/fireclaw_fleet/arena_map' if arg('arena_map') else '/map')"/>
+  <arg name="static_map" default="$(arg arena_map)"/>
+  <arg name="map_flag" value="$(eval '--static-map' if arg('static_map') else '')"/>
+  <!-- Optional retrained policy. Empty keeps the frozen v5 checkpoint. -->
+  <arg name="checkpoint" default=""/>
+  <arg name="checkpoint_sha256" default=""/>
+  <arg name="torch_threads" default="0"/>
+  <arg name="dispatch_handover" default="false"/>
+  <arg name="checkpoint_flag" value="$(eval ('--checkpoint &quot;' + arg('checkpoint') + '&quot; --checkpoint-sha256 ' + arg('checkpoint_sha256')) if arg('checkpoint') else '')"/>
+  <arg name="dispatch_flag" value="$(eval '--dispatch-handover' if arg('dispatch_handover') else '')"/>
+  <node pkg="abc_formation_runtime" type="formation_arena_map.py" name="formation_arena_map"
+        if="$(arg arena_map)" args="--world &quot;$(dirname)/../validation/open_arena.world&quot;"/>
+  <node pkg="abc_formation_runtime" type="ppo_observer.py" name="formation_ppo_observer"
+        launch-prefix="&quot;$(arg python)&quot; -B" output="screen" required="$(arg worker_required)"
+        args="--source &quot;$(arg source)&quot; --binding &quot;$(arg binding)&quot; --map-topic $(arg map_topic) $(arg map_flag) --torch-threads $(arg torch_threads) $(arg dispatch_flag) $(arg checkpoint_flag)"/>
+</launch>

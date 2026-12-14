@@ -1567,6 +1567,9 @@ class LLMMissionPlanner:
                 for schema in self.agent_tool_runtime.tool_schemas():
                     name = schema['function']['name']
                     projection = self.agent_tool_runtime.projection(name)
+                    if (projection is not None
+                            and projection.tool.metadata.get('planning_catalog_visible') is False):
+                        continue
                     if (name in completed_reads and projection is not None
                             and projection.tool.effect == 'read'
                             and projection.tool.metadata.get('planning_read_once') is True):

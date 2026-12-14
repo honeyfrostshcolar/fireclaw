@@ -6,7 +6,7 @@ POLICY = dict(distance_m=.6, distance_tolerance_m=.10, lateral_tolerance_m=.15,
               hold_seconds=1., goal_position_tolerance_m=.10, goal_yaw_tolerance_rad=.15,
               process_distance_tolerance_m=.15, process_lateral_tolerance_m=.20,
               process_minimum_ratio=.80, process_grace_seconds=5.)
-RUNTIME_CONTRACT = 'relative-column-evaluation-v1'
+RUNTIME_CONTRACT = 'selected-column-handover-v6'
 RESULT_FIELDS = ('formation_achieved', 'navigation_goal_reached', 'formation_geometry_ok',
     'follower_behind', 'evaluation_status', 'formation_distance_m', 'formation_distance_error_m',
     'formation_lateral_error_m', 'formation_process_passed', 'formation_process_samples',

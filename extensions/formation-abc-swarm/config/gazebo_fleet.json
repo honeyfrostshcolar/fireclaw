@@ -1,0 +1,42 @@
+{
+  "group_id": "fireclaw_fleet",
+  "scene_id": "formation_fleet_arena_v1",
+  "vehicle_profile": "mission_ppo_v5",
+  "leader_handover": true,
+  "map_frame": "map",
+  "workspace_bounds": [
+    -3.5,
+    3.5,
+    -3.5,
+    3.5
+  ],
+  "members": [
+    {
+      "robot_id": "gazebo_turtlebot3",
+      "base_frame": "base_footprint",
+      "odom_topic": "/odom",
+      "scan_topic": "/scan",
+      "scan_frame": "base_scan",
+      "cmd_topic": "/cmd_vel",
+      "navigation_status_topic": "/move_base/status"
+    },
+    {
+      "robot_id": "gazebo_turtlebot3_2",
+      "base_frame": "robot2/base_footprint",
+      "odom_topic": "/robot2/odom",
+      "scan_topic": "/robot2/scan",
+      "scan_frame": "robot2/base_scan",
+      "cmd_topic": "/robot2/cmd_vel",
+      "navigation_status_topic": "/robot2/move_base/status"
+    },
+    {
+      "robot_id": "gazebo_turtlebot3_3",
+      "base_frame": "robot3/base_footprint",
+      "odom_topic": "/robot3/odom",
+      "scan_topic": "/robot3/scan",
+      "scan_frame": "robot3/base_scan",
+      "cmd_topic": "/robot3/cmd_vel",
+      "navigation_status_topic": "/robot3/move_base/status"
+    }
+  ]
+}

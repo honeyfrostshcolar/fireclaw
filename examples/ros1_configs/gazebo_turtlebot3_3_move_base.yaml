@@ -1,0 +1,17 @@
+# Third robot in formation_simulation.launch with fleet enabled. Shared map, robot-local base.
+robot_id: "gazebo_turtlebot3_3"
+namespace: "/robot3"
+pose_map_frame: "map"
+pose_base_frame: "robot3/base_footprint"
+transport:
+  enabled: true
+  wait_for_server_seconds: 10.0
+  wait_for_result_seconds: 360.0
+emergency_stop:
+  interface: service
+  name: "/robot3/fireclaw/emergency_stop"
+  type: "std_srvs/Trigger"
+diagnostics:
+  topic_allowlist: ["/robot3/*", "/tf", "/tf_static", "/clock"]
+  frame_allowlist: ["map", "robot3/*"]
+  action_allowlist: ["/robot3/move_base"]

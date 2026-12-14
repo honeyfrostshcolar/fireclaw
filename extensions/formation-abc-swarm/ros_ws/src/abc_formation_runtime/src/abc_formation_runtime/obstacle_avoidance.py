@@ -87,7 +87,7 @@ class AvoidanceResult:
     min_distance: float
 
 
-def trajectory_clear(command, points, age):
+def trajectory_clear(command, points, age, robot_radius=APF['robot_radius']):
     """Check the swept disc through reaction delay and a braking-distance bound.
 
     This conservative local check assumes static returns and the configured
@@ -95,9 +95,10 @@ def trajectory_clear(command, points, age):
     """
     v, w = command
     horizon = APF['reaction_time'] + age + abs(v) / APF['braking_acceleration']
-    radius = APF['robot_radius'] + APF['clearance']
-    for step in range(17):
-        t = horizon * step / 16
+    radius = robot_radius + APF['clearance']
+    steps = max(16, math.ceil(abs(v) * horizon / .02))
+    for step in range(steps + 1):
+        t = horizon * step / steps
         if abs(w) < 1e-8:
             x, y = v * t, 0.0
         else:
@@ -108,25 +109,41 @@ def trajectory_clear(command, points, age):
 
 
 class PotentialField:
-    def __init__(self):
+    def __init__(self, robot_radius=APF['robot_radius']):
         self.side = 0
+        self.robot_radius = max(APF['robot_radius'], robot_radius)
 
-    def apply(self, nominal, scan, max_linear, attractive=None, forward_only=False):
+    def _guard(self, command, scan, minimum, active):
+        # Faster chassis may need to brake before entering the APF influence
+        # zone. Check the actual outgoing command even with no nearby returns.
+        v, w = command
+        horizon = APF['reaction_time'] + scan['age'] + abs(v) / APF['braking_acceleration']
+        reach = self.robot_radius + APF['clearance'] + abs(v) * horizon
+        if minimum > reach:
+            return AvoidanceResult(command, active, False, False, minimum)
+        for scale in (1., .75, .5, .25, 0.):
+            candidate = (scale*v, w)
+            if trajectory_clear(candidate, scan['points'], scan['age'], self.robot_radius):
+                return AvoidanceResult(candidate, active or scale < 1., scale < 1., False, minimum)
+        return AvoidanceResult((0., 0.), True, True, True, minimum)
+
+    def apply(self, nominal, scan, max_linear, attractive=None, forward_only=False,
+              max_reverse=None, max_angular=APF['max_angular']):
         points = scan['points']
         minimum = min((math.hypot(x, y) for x, y, _ in points), default=math.inf)
-        radius = APF['robot_radius'] + APF['clearance']
+        radius = self.robot_radius + APF['clearance']
         if minimum <= radius:
             return AvoidanceResult((0., 0.), True, True, True, minimum)
         nearby = [(x, y, weight, math.hypot(x, y)) for x, y, weight in points
                   if math.hypot(x, y) < APF['influence_distance']]
         if not nearby:
             self.side = 0
-            return AvoidanceResult(nominal, False, False, False, minimum)
+            return self._guard(nominal, scan, minimum, False)
         fx, fy = attractive if attractive is not None else (nominal[0], .1 * nominal[1])
         demand = math.hypot(fx, fy)
         # Never invent translation during final orientation or a commanded hold.
         if demand < 1e-6 or (attractive is None and abs(nominal[0]) < 1e-5):
-            return AvoidanceResult(nominal, False, False, False, minimum)
+            return self._guard(nominal, scan, minimum, False)
         gx, gy = fx / demand, fy / demand
         rep_x = rep_y = 0.0
         for x, y, weight, distance in nearby:
@@ -149,15 +166,7 @@ class PotentialField:
         fx, fy = fx + rep_x, fy + rep_y
         sign = 1 if forward_only or nominal[0] >= 0 else -1
         heading = math.atan2(sign * fy, sign * fx)
-        v = sign * min(max_linear, math.hypot(fx, fy)) * max(0., math.cos(heading))
-        w = max(-APF['max_angular'], min(APF['max_angular'], APF['heading_gain'] * heading))
-        command, limited = (v, w), False
-        if not trajectory_clear(command, points, scan['age']):
-            limited = True
-            # Reducing speed preserves the chosen turn; zero translation is safe
-            # for the circular footprint unless the current pose is already close.
-            for scale in (.75, .5, .25, 0.):
-                command = (v * scale, w)
-                if trajectory_clear(command, points, scan['age']):
-                    break
-        return AvoidanceResult(command, True, limited, False, minimum)
+        speed = max_reverse if sign < 0 and max_reverse is not None else max_linear
+        v = sign * min(speed, math.hypot(fx, fy)) * max(0., math.cos(heading))
+        w = max(-max_angular, min(max_angular, APF['heading_gain'] * heading))
+        return self._guard((v, w), scan, minimum, True)

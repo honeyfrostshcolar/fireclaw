@@ -73,7 +73,7 @@ def test_recovery_witness_is_local_and_never_overlaps_an_active_handler(monkeypa
     backend, published, _ = fake_observer(monkeypatch)
     provider = witness.FormationStopEvidence(backend)
     with pytest.raises(ValueError, match='local robot'):
-        provider.collect_stop_evidence(robot_id=backend.binding.peer['robot_id'])
+        provider.collect_stop_evidence(robot_id=backend.binding.robot_ids[1])
     backend.execution_lock.acquire()
     try:
         assert provider.collect_stop_evidence(robot_id=backend.binding.local_id)['status'] == 'unknown'

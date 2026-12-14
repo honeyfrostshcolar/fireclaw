@@ -89,6 +89,7 @@ cd fireclaw-0.1.0-tui-linux-x86_64
 
 ## 仿真和开发
 
+- **多车编队与领航切换**　从当前源码构建 ROS 1 插件，按[三车 Gazebo 使用说明](extensions/formation-abc-swarm/USAGE.md#让-agent-自主选队)配置候选车辆。自主选队可单独使用。启用 PPO 换领另需本地 `leader_switch` 工程和权重。此功能仅用于仿真，未包含在上面的 0.1.0 对话预览包中。
 - **Gazebo 仿真**　需要 ROS 1、Gazebo 和[配套 TurtleBot3 资源包](https://github.com/honeyfrostshcolar/fireclaw/releases/download/v0.1.0-tui-preview.20261213/fireclaw-sim-turtlebot3-burger-v1.tar.gz)。将资源包原样放在 `fireclaw` 启动器旁，运行 `./fireclaw setup` 选 **1 仿真电脑**。详见[仿真设置](docs/getting-started/first-run-setup.md#仿真设置)。
 - **从源码开发**　参阅[开发安装与验证](docs/getting-started/development.md)、[系统架构](docs/assets/fireclaw-architecture.svg)、[插件说明](extensions/README.md)和[上位机命令](docs/getting-started/station-tui.md)。
 - **了解项目**　可观看 [Gazebo 巡检演示](docs/assets/fireclaw-gazebo-patrol-demo.webm)，或阅读[自主探索](extensions/exploration-explore-lite/README.md)、[三维地形仿真](extensions/exploration-terrain-gazebo/README.md)和[探索与具身记忆评测](docs/evaluation/firefighting-curriculum-level9-exploration-memory.zh-CN.md)。

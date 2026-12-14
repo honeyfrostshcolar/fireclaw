@@ -1,8 +1,8 @@
 {
   "id": "fireclaw.formation.abc-swarm",
   "name": "ABC Swarm formation",
-  "version": "0.4.1",
-  "description": "Independent two-robot formation with local lidar APF avoidance, separate participant authorization and on-demand ROS1 runtime. Validated simulation arena only.",
+  "version": "0.8.0",
+  "description": "Agent-selected column teams with local lidar APF avoidance, separate participant authorization and on-demand ROS1 runtime. Validated simulation arena only.",
   "api_version": "1",
   "entrypoint": "plugin/entrypoint.py",
   "runtime": "runtime/fireclaw.runtime.json",
@@ -23,6 +23,19 @@
         "properties": {
           "factory": {"type": "string", "description": "Trusted installed module:callable; never an LLM argument."},
           "config": {"type": "object"}
+        }
+      },
+      "coordinator": {
+        "type": "object", "additionalProperties": false,
+        "properties": {
+          "placement": {"type": "string", "enum": ["mission_agent", "designated_node"]},
+          "leader_switch_authority": {"type": "string", "enum": ["advisory_relay", "coordinator_only"]},
+          "ppo_source": {"type": "string"},
+          "checkpoint": {"type": "string"},
+          "checkpoint_sha256": {"type": "string"},
+          "map_topic": {"type": "string"},
+          "static_map": {"type": "boolean"},
+          "torch_threads": {"type": "integer", "minimum": 1, "maximum": 32}
         }
       }
     }

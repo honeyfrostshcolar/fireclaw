@@ -39,11 +39,12 @@ class ReadOnlyClient(RobotSubagentClient):
 
 def verify(config_path, *, root, output, profiles, binding_path, algorithm, runs):
     config = load_config(config_path)
+    fleet = len(profiles) > 2
     summaries = []
     for number in range(runs):
         out = output / ('model-preview-' + str(number + 1))
         out.mkdir()
-        for filename in ('memory.jsonl', 'missions.jsonl', 'conversations.jsonl'):
+        for filename in (() if fleet else ('memory.jsonl', 'missions.jsonl', 'conversations.jsonl')):
             original = root / 'data/mission' / filename
             if original.exists():
                 shutil.copyfile(original, out / filename)
@@ -71,6 +72,9 @@ def verify(config_path, *, root, output, profiles, binding_path, algorithm, runs
                 configured_runtime_mode='simulation'))
         command = ('让 gazebo_turtlebot3 作为领航，gazebo_turtlebot3_2 作为跟随，'
                    '使用 column_0_6m 编队前往 map 坐标 (0.2, -0.5)，目标朝向为 0。请使用编队工具执行。')
+        if fleet:
+            command = ('查看当前可用车辆，自主决定队伍人数、队员和领航顺序。'
+                       '请编队前往 map 坐标 (0.2, -0.5)，目标朝向为 0。')
         started = time.monotonic()
         try:
             preview = gateway.plan_mission(command, operator=DEFAULT_LOCAL_OPERATOR)
@@ -79,17 +83,21 @@ def verify(config_path, *, root, output, profiles, binding_path, algorithm, runs
             attempts = preview.get('deliberation_attempts', [])
             traces = [json.loads(line) for line in (out / 'llm-traces.jsonl').read_text().splitlines()]
             calls = [call['name'] for trace in traces for call in trace.get('tool_calls', [])]
-            valid = (preview.get('status') == 'preview_ready' and len(tasks) == 2
-                and {task['robot_id'] for task in tasks} == {'gazebo_turtlebot3', 'gazebo_turtlebot3_2'}
+            selected = tasks[0]['target'].get('parameters', {}).get('robot_ids', []) if tasks else []
+            valid = (preview.get('status') == 'preview_ready' and 2 <= len(tasks) <= len(profiles)
+                and len(tasks) == len(set(selected)) == len(selected)
+                and {task['robot_id'] for task in tasks} == set(selected)
+                and set(selected) <= {p.robot_id for p in capabilities}
+                and (not fleet or {'list_formation_candidates', 'assess_formation'} <= set(calls))
                 and len({task['execution_group'] for task in tasks}) == 1
-                and tasks[0]['target'].get('parameters') == tasks[1]['target'].get('parameters')
+                and all(t['target'].get('parameters') == tasks[0]['target'].get('parameters') for t in tasks)
                 and all(task.get('task_type') == 'formation' and 'pose' not in task['target']
                     and task['target']['parameters']['reference_goal'] == dict(frame_id='map', x=.2, y=-.5, yaw=0.) for task in tasks)
                 and 'propose_joint_formation' in calls)
             summary = dict(status='passed' if valid else 'failed', configured_model=config['model'],
                 preview_status=preview.get('status'), elapsed_seconds=time.monotonic() - started,
                 model_requests=len(traces), tool_calls=calls, tasks_dispatched=0, confirmations=0,
-                private_live_gateway_state=True, history_copied=True,
+                private_live_gateway_state=True, history_copied=not fleet, selected=selected,
                 rejected_proposals=sum(attempt.get('outcome') == 'rejected' for attempt in attempts))
             (out / 'summary.json').write_text(json.dumps(summary, ensure_ascii=False, indent=2))
             print(json.dumps(dict(stage='configured_model_preview', **summary), ensure_ascii=False), flush=True)

@@ -24,6 +24,7 @@ for directory in (WORKSPACE / 'src/abc_formation_runtime/src', WORKSPACE / 'deve
 from abc_formation_runtime.protocol import Binding, PROFILE_ID, PROFILE, validated_tf_stamp
 from abc_formation_runtime.obstacle_avoidance import scan_points
 from abc_formation_runtime.evaluation import POLICY, RUNTIME_CONTRACT, RESULT_FIELDS, FEEDBACK_FIELDS
+from .coordinator import FormationCoordinator, inspect_deployment
 
 
 def evaluation_values(message: Any, fields: tuple[str, ...]) -> dict[str, Any]:
@@ -50,7 +51,8 @@ def result(status: str, reason: str, *, stopped: bool = True, **data: Any) -> di
 
 
 class Ros1FormationBackend:
-    def __init__(self, binding: Binding, *, startup_timeout: float = 15.0):
+    def __init__(self, binding: Binding, *, startup_timeout: float = 15.0,
+                 monitor_teams: bool = False, coordinator_config: Mapping[str, Any] | None = None):
         self.binding = binding
         self.startup_timeout = float(startup_timeout)
         self.lock = threading.RLock()
@@ -66,10 +68,19 @@ class Ros1FormationBackend:
         self.own_odom: tuple[float, Any] | None = None
         self.odometry: dict[str, tuple[float, Any]] = {}
         self.scans: dict[str, tuple[float, Any]] = {}
+        self.observations: dict[str, tuple[float, Any, str]] = {}
+        self.grid_snapshot: tuple[Any, float, bool] | None = None
         self.active: str | None = None
         self.last_result: dict[str, Any] | None = None
         self.uncertain = False
-        self.binding_conflict = False
+        self.binding_conflicts: set[str] = set()
+        self.active_team: tuple[str, ...] = ()
+        self.monitor_teams = monitor_teams
+        self.coordinator_config = dict(coordinator_config) if coordinator_config else {}
+        self._coordinator = FormationCoordinator(binding, self.coordinator_config) if monitor_teams else None
+        self.handover_pub: Any = None
+        self.advice: dict[str, tuple[float, dict[str, Any]]] = {}
+        self.full_advice: dict[str, tuple[float, dict[str, Any]]] = {}
 
     def _prepare(self) -> Any:
         with self.lock:
@@ -84,22 +95,36 @@ class Ros1FormationBackend:
                 rospy.init_node('fireclaw_formation_tools', anonymous=True, disable_signals=True)
             self.client = actionlib.SimpleActionClient(self.binding.endpoint() + '/execute', messages.FormationAction)
             self.lease_pub = rospy.Publisher(self.binding.endpoint() + '/lease', messages.ParticipantLease, queue_size=1)
-            self.subscribers = []
+            self.subscribers = [rospy.Subscriber(self.binding.root + '/leader_advice',
+                importlib.import_module('std_msgs.msg').String, self._advice_cb, queue_size=2)]
+            if self.monitor_teams:
+                occupancy_grid = importlib.import_module('nav_msgs.msg').OccupancyGrid
+                map_topic = str(self.coordinator_config.get('map_topic')
+                                or self.binding.coordinator.get('map_topic', '/map'))
+                self.subscribers.append(rospy.Subscriber(map_topic, occupancy_grid,
+                    self._map_cb, queue_size=1, buff_size=8 * 1024 * 1024))
+                self.handover_pub = rospy.Publisher(self.binding.root + '/handover',
+                    messages.LeaderHandover, queue_size=2)
             for member in self.binding.raw['members']:
                 identity = member['robot_id']
                 self.subscribers.append(rospy.Subscriber(self.binding.endpoint(identity) + '/state',
                     messages.ParticipantState, self._state_cb, identity, queue_size=1))
                 self.subscribers.append(rospy.Subscriber(member['odom_topic'], odometry, self._odom_cb, identity, queue_size=1))
                 self.subscribers.append(rospy.Subscriber(member['scan_topic'], laser_scan, self._scan_cb, identity, queue_size=1))
+                if self.monitor_teams:
+                    self.subscribers.append(rospy.Subscriber(self.binding.endpoint(identity) + '/observation',
+                        messages.FormationObservation, self._observation_cb, identity, queue_size=1))
             self.listener = importlib.import_module('tf').TransformListener()
             self.messages, self.ros = messages, rospy
             return rospy
 
     def _state_cb(self, message: Any, identity: str) -> None:
-        if message.robot_id == identity and message.binding_digest != self.binding.common_digest:
-            self.binding_conflict = True
-        elif message.robot_id == identity:
+        if message.robot_id == identity:
             with self.lock:
+                if message.binding_digest != self.binding.common_digest:
+                    self.binding_conflicts.add(identity)
+                    self.states.pop(identity, None)
+                    return
                 self.states[identity] = (time.monotonic(), message)
 
     def _odom_cb(self, message: Any, identity: str) -> None:
@@ -120,14 +145,208 @@ class Ros1FormationBackend:
             if not old or message.header.stamp > old[1].header.stamp:
                 self.scans[identity] = (time.monotonic(), message)
 
+    def _observation_cb(self, message: Any, identity: str) -> None:
+        if (getattr(message, 'binding_digest', '') != self.binding.common_digest
+                or getattr(message, 'leader_id', None) != identity):
+            return
+        op_id = getattr(message, 'operation_id', '')
+        if not op_id:
+            return
+        with self.lock:
+            previous = self.observations.get(op_id)
+            if previous and (message.handover_epoch < previous[1].handover_epoch
+                             or message.header.stamp.to_sec() < previous[1].header.stamp.to_sec()):
+                return
+            self.observations[op_id] = (time.monotonic(), message, identity)
+
+    def _map_cb(self, message: Any) -> None:
+        static = bool(self.coordinator_config.get('static_map',
+                      self.binding.coordinator.get('static_map', False)))
+        with self.lock:
+            self.grid_snapshot = (message, time.monotonic(), static)
+
+    def ros_time(self) -> float:
+        return self.ros.get_time() if self.ros is not None else time.monotonic()
+
+    def get_observation(self, operation_id: str | None) -> tuple[float, Any, str] | None:
+        if not operation_id:
+            return None
+        with self.lock:
+            return self.observations.get(operation_id)
+
+    def get_grid_snapshot(self) -> tuple[Any, float, bool] | None:
+        with self.lock:
+            return self.grid_snapshot
+
+    def get_full_advice(self, operation_id: str | None = None) -> dict[str, Any] | None:
+        with self.lock:
+            now = time.monotonic()
+            for op_key, (received, data) in self.full_advice.items():
+                if operation_id and op_key != operation_id:
+                    continue
+                if now - received <= 2.5:
+                    return dict(data)
+        return None
+
+    def record_coordinator_advice(self, data: Mapping[str, Any]) -> None:
+        op_id = data.get('operation_id')
+        if not isinstance(op_id, str) or not op_id:
+            return
+        now = time.monotonic()
+        with self.lock:
+            self.full_advice[op_id] = (now, dict(data))
+            keys = ('status', 'operation_id', 'instance_id', 'goal_digest', 'leader_id', 'robot_ids',
+                    'suggested_leader_id', 'stamp', 'history_frames', 'handover_epoch',
+                    'handover_locked', 'role_order')
+            entry = {k: data[k] for k in keys if k in data}
+            self.advice[op_id] = (now, entry)
+
+    def dispatch_handover(self, proposal: Mapping[str, Any], *, mission_elapsed_s: float = 0.0,
+                          stage_elapsed_s: float = 0.0, coordinator_id: str = 'mission_agent') -> None:
+        if self.handover_pub is None:
+            raise RuntimeError('coordinator_handover_publisher_unavailable')
+        pose2d = getattr(self, '_pose2d_cls', None) or importlib.import_module('geometry_msgs.msg').Pose2D
+        msg = self.messages.LeaderHandover(
+            binding_digest=self.binding.common_digest,
+            operation_id=proposal['operation_id'],
+            goal_digest=proposal['goal_digest'],
+            instance_id=coordinator_id,
+            proposal_digest=proposal['proposal_digest'],
+            from_epoch=int(proposal['from_epoch']),
+            handover_epoch=int(proposal['handover_epoch']),
+            from_leader_id=proposal['from_leader_id'],
+            to_leader_id=proposal['to_leader_id'],
+            role_order=list(proposal['role_order']),
+            route_poses=[pose2d(float(x), float(y), float(yaw)) for x, y, yaw in proposal['route_poses']],
+            map_revision=str(proposal.get('map_revision', '')),
+            advice_stamp=float(proposal.get('advice_stamp', 0.)),
+            mission_elapsed_s=float(mission_elapsed_s),
+            stage_elapsed_s=float(stage_elapsed_s),
+        )
+        msg.header.frame_id = self.binding.raw['map_frame']
+        msg.header.stamp = self.ros.Time.now()
+        self.handover_pub.publish(msg)
+
+    def inspect_deployment(self, operation_id: str | None = None) -> dict[str, Any]:
+        latest_full = self.get_full_advice(operation_id or self.active)
+        sync = None
+        if self._coordinator is not None and self.ros is not None:
+            try:
+                sync = self._coordinator.summarize_team(self, operation_id).get('sync_metrics')
+            except Exception:
+                sync = None
+        return inspect_deployment(self.binding, coordinator_config=self.coordinator_config,
+                                  latest_advice=latest_full, sync_metrics=sync)
+
+    def summarize_team(self, operation_id: str | None = None) -> dict[str, Any]:
+        if self._coordinator is None:
+            raise RuntimeError('coordinator_requires_mission_agent')
+        return self._coordinator.summarize_team(self, operation_id)
+
+    def plan_routes(self, operation_id: str | None = None) -> dict[str, Any]:
+        if self._coordinator is None:
+            raise RuntimeError('coordinator_requires_mission_agent')
+        return self._coordinator.plan_routes(self, operation_id)
+
+    def infer_leader(self, operation_id: str | None = None, *, force_refresh: bool = False) -> dict[str, Any]:
+        if self._coordinator is None:
+            raise RuntimeError('coordinator_requires_mission_agent')
+        return self._coordinator.infer_leader(self, operation_id, force_refresh=force_refresh)
+
+    def assign_leader(self, operation_id: str, leader_id: str, *, proposal: Mapping[str, Any] | None = None,
+                      role_order: list[str] | None = None,
+                      route_poses: list[list[float]] | None = None) -> dict[str, Any]:
+        if self._coordinator is None:
+            raise RuntimeError('coordinator_requires_mission_agent')
+        return self._coordinator.assign_leader(self, operation_id, leader_id, proposal=proposal,
+                                               role_order=role_order, route_poses=route_poses)
+
+    def _advice_cb(self, message: Any) -> None:
+        """Surface a small, bounded preview only for the current authorized team."""
+        if len(message.data) > 65536:
+            return
+        try:
+            data = json.loads(message.data)
+        except (ValueError, RecursionError):
+            return
+        with self.lock:
+            if (not isinstance(data, dict) or data.get('leader_id') not in self.binding.robot_ids
+                    or data.get('binding_digest') != self.binding.common_digest):
+                return
+            leader = data['leader_id']
+            op_id = data.get('operation_id')
+            if data.get('status') == 'unavailable':
+                if op_id in self.advice and self.advice[op_id][1]['leader_id'] == leader:
+                    self.advice.pop(op_id)
+                return
+            try:
+                team = self.binding.selection(data.get('robot_ids'))
+            except ValueError:
+                return
+            if (data.get('status') != 'advisory' or len(team) != 3 or leader not in team
+                    or not isinstance(op_id, str) or not op_id
+                    or (not self.monitor_teams and (op_id != self.active
+                                                    or tuple(team) != self.active_team))
+                    or data.get('suggested_leader_id') not in team
+                    or type(data.get('history_frames')) is not int or not 1 <= data['history_frames'] <= 5
+                    or type(data.get('stamp')) not in (float, int)
+                    or not 0 < data['stamp'] < 1e12):
+                return
+            if self.monitor_teams:
+                self.full_advice[op_id] = time.monotonic(), dict(data)
+            keys = ('status', 'operation_id', 'instance_id', 'goal_digest', 'leader_id', 'robot_ids',
+                    'suggested_leader_id', 'stamp', 'history_frames')
+            entry = {key: data.get(key) for key in keys}
+            for optional in ('handover_epoch', 'handover_locked', 'role_order'):
+                if optional in data:
+                    entry[optional] = data[optional]
+            self.advice[op_id] = time.monotonic(), entry
+
+    def _current_advice(self, operation_id: str | None) -> dict[str, Any] | None:
+        with self.lock:
+            if self.ros is None:
+                return None
+            matches = []
+            for received, data in self.advice.values():
+                if ((operation_id and data['operation_id'] != operation_id)
+                        or time.monotonic()-received > 2.5 or not -.1 <= self.ros.get_time()-data['stamp'] <= 2.5):
+                    continue
+                for identity in data['robot_ids']:
+                    state = self._fresh_state(identity)
+                    state_leader = getattr(state, 'handover_leader_id', '') if state else ''
+                    if (not state or not state.ready or state.phase != 'moving'
+                            or state.operation_id != data['operation_id'] or state.goal_digest != data['goal_digest']
+                            or (state_leader and state_leader != data['leader_id'])
+                            or ('handover_epoch' in data and getattr(state, 'handover_epoch', 0) != data['handover_epoch'])
+                            or (identity == data['leader_id'] and state.instance_id != data['instance_id'])):
+                        break
+                else:
+                    matches.append(data)
+            # Ambiguous concurrent missions require an explicit operation_id.
+            if len(matches) == 1:
+                return {k: v for k, v in matches[0].items() if k not in ('instance_id', 'goal_digest')}
+            return None
+
     def status(self, operation_id: str | None = None) -> dict[str, Any]:
         state = self._fresh_state()
+        advice = self._current_advice(operation_id or self.active)
+        if self.monitor_teams and advice:
+            return dict(status='observing', operation_id=advice['operation_id'], robot_ids=advice['robot_ids'],
+                        leader_id=advice['leader_id'], handover_epoch=advice.get('handover_epoch', 0),
+                        role_order=advice.get('role_order', advice['robot_ids']),
+                        phase='moving', profile_id=PROFILE_ID, vehicle_profile=self.binding.vehicle.name,
+                        leader_advice=advice, runtime='ready')
         if operation_id and operation_id not in {self.active, (self.last_result or {}).get('operation_id')}:
             return dict(status='unknown', operation_id=operation_id)
         return dict(status='running' if self.active else 'idle', robot_id=self.binding.local_id,
             runtime='ready' if state else 'not_started' if self.process is None else 'unavailable',
             phase=state.phase if state else None, operation_id=self.active,
-            profile_id=PROFILE_ID, robot_ids=list(self.binding.robot_ids),
+            leader_id=(getattr(state, 'handover_leader_id', '') or None) if state else None,
+            handover_epoch=getattr(state, 'handover_epoch', 0) if state else 0,
+            handover_state=getattr(state, 'handover_state', 'none') if state else None,
+            role_order=list(getattr(state, 'handover_role_order', ())) if state else [],
+            profile_id=PROFILE_ID, vehicle_profile=self.binding.vehicle.name, robot_ids=list(self.active_team),
+            candidate_ids=list(self.binding.robot_ids), leader_advice=advice,
             requires_stop_recovery=self.uncertain, last_result=self.last_result,
             evaluation_policy=dict(POLICY), evaluation_contract=RUNTIME_CONTRACT)
 
@@ -139,8 +358,20 @@ class Ros1FormationBackend:
                 if self.active is None and self.finished.is_set():
                     self.uncertain = False
 
+    def candidates(self) -> dict[str, Any]:
+        return self._inspect(self.binding.robot_ids, discovery=True)
+
     def assess(self, arguments: Mapping[str, Any]) -> dict[str, Any]:
         goal = self.binding.goal(dict(arguments))
+        report = self._inspect(goal['robot_ids'])
+        report['reference_goal'] = goal['reference_goal']
+        return report
+
+    def _inspect(self, robot_ids, *, discovery: bool = False) -> dict[str, Any]:
+        report = dict(advisory=True, profile_id=PROFILE_ID, robot_ids=list(robot_ids),
+                      vehicle_profile=self.binding.vehicle.name, leader_limits=vars(self.binding.vehicle.leader).copy(),
+                      requires_participant_authorization=True, fixed_order=self.binding.raw.get('fixed_order', False),
+                      workspace_bounds=self.binding.raw['workspace_bounds'], spacing_m=POLICY['distance_m'])
         try:
             rospy = self._prepare()
             scene = rospy.get_param('/fireclaw/scene_id', '')
@@ -148,24 +379,36 @@ class Ros1FormationBackend:
             evidence = []
             deadline = time.monotonic() + 1.0
             while True:
-                evidence = self._member_evidence()
+                evidence = self._member_evidence(robot_ids)
                 if all(item['fresh'] for item in evidence) or time.monotonic() >= deadline:
                     break
                 time.sleep(.05)
-            live = all(item['fresh'] for item in evidence)
-            return dict(status='assessed', eligible=valid and live and not self.uncertain and not self.binding_conflict,
-                reason_code='binding_mismatch' if self.binding_conflict else 'scene_not_validated' if not valid else 'feedback_unavailable_or_stale' if not live else 'eligible_in_validated_scene',
-                advisory=True, profile_id=PROFILE_ID, reference_goal=goal['reference_goal'],
-                robot_ids=list(self.binding.robot_ids), requires_participant_authorization=True,
-                members=evidence, runtime=self.status()['runtime'])
+            for item in evidence:
+                identity = item['robot_id']
+                state = self._fresh_state(identity)
+                reason = ('binding_mismatch' if identity in self.binding_conflicts else
+                          'scene_not_validated' if not valid else
+                          'stop_unconfirmed' if identity == self.binding.local_id and self.uncertain else
+                          'feedback_unavailable_or_stale' if not item['fresh'] else
+                          'participant_busy_or_unready' if state and
+                          (state.phase not in ('idle', 'terminal') or not state.ready) else '')
+                item.update(eligible=not reason, reason_code=reason or 'eligible_in_validated_scene')
+            eligible = [item['robot_id'] for item in evidence if item['eligible']]
+            report.update(members=evidence, eligible_ids=eligible, runtime=self.status()['runtime'])
+            if discovery:
+                return dict(report, status='candidates', scene_valid=valid)
+            return dict(report, status='assessed', eligible=len(eligible) == len(robot_ids),
+                        reason_code=next((i['reason_code'] for i in evidence if not i['eligible']),
+                                         'eligible_in_validated_scene'))
         except Exception as exc:
-            return dict(status='unavailable', eligible=False, advisory=True,
+            return dict(report, status='unavailable', eligible=False, eligible_ids=[],
                         reason_code='ros_runtime_unavailable', error_type=type(exc).__name__)
 
-    def _member_evidence(self) -> list[dict[str, Any]]:
+    def _member_evidence(self, robot_ids=None) -> list[dict[str, Any]]:
         from abc_formation_runtime.vendor.feedback import odometry_error
         evidence = []
-        for member in self.binding.raw['members']:
+        for identity in self.binding.robot_ids if robot_ids is None else robot_ids:
+            member = self.binding.members[identity]
             with self.lock:
                 odom = self.odometry.get(member['robot_id'])
                 scan = self.scans.get(member['robot_id'])
@@ -175,6 +418,8 @@ class Ros1FormationBackend:
                     raise ValueError('No odometry')
                 received, message = odom
                 velocity = message.twist.twist
+                if message.child_frame_id.lstrip('/') != member['base_frame']:
+                    raise ValueError('Unexpected odometry frame')
                 if odometry_error(message.header.stamp.to_sec(), self.ros.get_time(),
                                   time.monotonic() - received, velocity.linear.x, velocity.angular.z):
                     raise ValueError('Stale odometry')
@@ -185,8 +430,11 @@ class Ros1FormationBackend:
                 query = validated_tf_stamp(stamp, now_stamp)
                 translation, rotation = self.listener.lookupTransform(
                     self.binding.raw['map_frame'], member['base_frame'], query)
-                if not all(math.isfinite(v) for v in (*translation, *rotation)):
+                if (not all(math.isfinite(v) for v in (*translation, *rotation))
+                        or abs(sum(v*v for v in rotation) - 1) > .001):
                     raise ValueError('Invalid TF')
+                qx, qy, qz, qw = rotation
+                yaw = math.atan2(2*(qw*qz + qx*qy), 1-2*(qy*qy + qz*qz))
                 if scan is None:
                     raise ValueError('No laser scan')
                 scan_received, laser = scan
@@ -198,7 +446,7 @@ class Ros1FormationBackend:
                             laser.range_min, laser.range_max)
                 self.listener.lookupTransform(self.binding.raw['map_frame'], member['scan_frame'], laser.header.stamp)
                 item.update(fresh=True, frame_id=self.binding.raw['map_frame'],
-                            pose=dict(x=translation[0], y=translation[1]), pose_age_seconds=age,
+                            pose=dict(x=translation[0], y=translation[1], yaw=yaw), pose_age_seconds=age,
                             laser_age_seconds=now_ros - laser.header.stamp.to_sec())
                 if not self.binding.inside(translation):
                     item['fresh'] = False
@@ -214,12 +462,12 @@ class Ros1FormationBackend:
         # Never replace a same-named node whose health/binding is unknown.
         discover_until = time.monotonic() + .4
         while self._fresh_state() is None and time.monotonic() < discover_until:
-            if self.binding_conflict:
+            if self.binding_conflicts.intersection(self.active_team or (self.binding.local_id,)):
                 raise RuntimeError('existing_runtime_binding_mismatch')
             if callable(cancelled) and cancelled():
                 raise InterruptedError('cancelled_before_goal')
             time.sleep(.04)
-        if self.binding_conflict:
+        if self.binding_conflicts.intersection(self.active_team or (self.binding.local_id,)):
             raise RuntimeError('existing_runtime_binding_mismatch')
         state = self._fresh_state()
         if state is None:
@@ -309,13 +557,14 @@ class Ros1FormationBackend:
 
     def execute(self, arguments: Mapping[str, Any], *, feedback_sink: Any = None,
                 cancellation_requested: Any = None) -> dict[str, Any]:
-        values = self.binding.goal(dict(arguments))
+        values = self.binding.local_goal(dict(arguments))
         if not self.execution_lock.acquire(blocking=False):
             return result('failed', 'participant_busy')
         sent = False
         self.finished.clear()
         self.cancel_event.clear()
         self.active = values['operation_id']
+        self.active_team = tuple(values['robot_ids'])
         try:
             if self.uncertain:
                 return self._remember(result('lost', 'previous_stop_unconfirmed', stopped=False, operation_id=self.active))
@@ -325,6 +574,9 @@ class Ros1FormationBackend:
                 return self._remember(result('cancelled', 'cancelled_before_goal', operation_id=self.active))
             goal = self.messages.FormationGoal()
             goal.operation_id, goal.robot_ids, goal.profile_id = self.active, values['robot_ids'], values['profile_id']
+            if 'sequence' in values:
+                seq = values['sequence']
+                goal.sequence_id, goal.stage_index, goal.stage_count = seq['id'], seq['index'], seq['count']
             target = values['reference_goal']
             goal.reference_goal.header.frame_id = target['frame_id']
             goal.reference_goal.header.stamp = self.ros.Time.now()
@@ -398,7 +650,7 @@ class Ros1FormationBackend:
                 min_obstacle_distance_m=message.min_obstacle_distance_m if math.isfinite(message.min_obstacle_distance_m) else None,
                 goal_distance_m=message.goal_distance_m if math.isfinite(message.goal_distance_m) else None,
                 formation_error_m=message.formation_error_m if math.isfinite(message.formation_error_m) else None,
-                operation_id=self.active, profile_id=PROFILE_ID, robot_ids=list(self.binding.robot_ids),
+                operation_id=self.active, profile_id=PROFILE_ID, robot_ids=values['robot_ids'],
                 evaluation_policy=dict(POLICY), evaluation_contract=RUNTIME_CONTRACT,
                 message=evaluation_message(evaluation, message.runtime_stopped), **evaluation)
             if message.final_pose.header.stamp.to_sec() > 0:
@@ -421,7 +673,11 @@ class Ros1FormationBackend:
             return self._remember(result('lost' if sent else 'failed', 'formation_backend_error', stopped=not sent,
                           operation_id=self.active, error_type=type(exc).__name__, message=str(exc)[:300]))
         finally:
-            self.active = None
+            with self.lock:
+                self.active = None
+                self.active_team = ()
+                self.advice.clear()
+                self.full_advice.clear()
             self.finished.set()
             self.execution_lock.release()
 

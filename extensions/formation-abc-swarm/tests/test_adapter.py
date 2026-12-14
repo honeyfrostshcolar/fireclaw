@@ -44,8 +44,8 @@ def test_old_scene_cannot_be_admitted_by_fresh_feedback_after_contact_upgrade(mo
     ros = SimpleNamespace(get_param=lambda key, default=None:
         True if key == '/use_sim_time' else 'formation_apf_arena_v2')
     monkeypatch.setattr(backend, '_prepare', lambda: ros)
-    monkeypatch.setattr(backend, '_member_evidence', lambda:
-        [dict(robot_id=identity, fresh=True) for identity in backend.binding.robot_ids])
+    monkeypatch.setattr(backend, '_member_evidence', lambda ids:
+        [dict(robot_id=identity, fresh=True) for identity in ids])
     output = backend.assess(goal())
     assert all(member['fresh'] for member in output['members'])
     assert not output['eligible'] and output['reason_code'] == 'scene_not_validated'

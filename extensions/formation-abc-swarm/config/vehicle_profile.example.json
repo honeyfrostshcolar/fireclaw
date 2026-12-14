@@ -1,0 +1,18 @@
+{
+  "name": "measured_car_v1",
+  "leader": {
+    "forward": 0.40,
+    "reverse": 0.20,
+    "yaw_rate": 1.0
+  },
+  "follower": {
+    "forward": 0.40,
+    "reverse": 0.20,
+    "yaw_rate": 1.0
+  },
+  "length_m": 0.30,
+  "width_m": 0.20,
+  "waypoint_tolerance_m": 0.08,
+  "formation_tolerance_m": 0.18,
+  "formation_yaw_tolerance_deg": 15
+}

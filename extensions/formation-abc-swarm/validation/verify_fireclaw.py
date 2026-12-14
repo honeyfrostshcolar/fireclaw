@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Exercise formation through two real FireClaw Gateways and an isolated Gazebo.
+"""Exercise selected formation teams through real FireClaw Gateways and an isolated Gazebo.
 
 Uses a deterministic model-response fixture through the public planning Tool
 and normal per-task confirmation. Optional --model-config adds read-only model
 previews. Always uses a private ROS master and generated robot configuration.
 """
 from concurrent.futures import ThreadPoolExecutor
+from itertools import combinations
 import argparse
 import copy
 import json
@@ -31,6 +32,8 @@ from curriculum_fixtures import both_robots_moving
 from fireclaw_core.infra import tomllib_compat as tomllib
 from fireclaw_core.agent.robot_registry import RobotRegistryEntry
 from fireclaw_core.agent.tool_runtime import AgentToolRuntime
+from fireclaw_core.context.manager import ContextManagementPolicy, ModelAwareContextManager
+from fireclaw_core.provider.model_catalog import ModelDescriptor
 from fireclaw_core.planner.llm_planner import LLMMissionPlanner
 from fireclaw_core.plugin.extension_loader import load_fireclaw_extensions
 from fireclaw_core.plugin.plugin_host import FireClawPluginHost
@@ -43,6 +46,31 @@ from fireclaw_core.subagent.subagent_client import RobotSubagentClient
 
 def emit(stage, **data):
     print(json.dumps(dict(stage=stage, **data), ensure_ascii=False), flush=True)
+
+
+def measured_timing(frames, decisions, goal, vehicle, yaw_tolerance):
+    """Compare the first route ETA with subsequent ROS pose evidence."""
+    if not decisions:
+        return {}
+    decision = decisions[0]
+    first = decision['stamp']
+    incumbent = decision['robot_ids'].index(decision['leader_id'])
+    final_leader_id = decisions[-1]['leader_id']
+    final_leader = decision['robot_ids'].index(final_leader_id)
+    def arrived(frame):
+        x, y, yaw = frame['poses'][final_leader]
+        diff = yaw - goal['yaw']
+        return (math.hypot(x-goal['x'], y-goal['y']) <= vehicle.waypoint_tolerance_m
+                and abs(math.atan2(math.sin(diff), math.cos(diff))) <= yaw_tolerance)
+    reached = next((f['stamp'] for f in frames if f['valid'] and f['stamp'] >= first and arrived(f)), None)
+    stopping = next((f['stamp'] for f in frames if f['phase'] == 'stopping'), None)
+    result = dict(incumbent_route_eta_s=decision['candidates'][incumbent]['duration_s'],
+        observed_leader_arrival_s=reached-first if reached is not None else None,
+        arrival_to_team_stop_request_s=stopping-reached if reached is not None and stopping is not None else None,
+        decision_to_team_stop_request_s=stopping-first if stopping is not None else None)
+    if final_leader != incumbent:
+        result['new_leader_route_eta_s'] = decision['candidates'][final_leader]['duration_s']
+    return result
 
 
 def free_port():
@@ -71,6 +99,13 @@ def main():
     parser.add_argument('--obstacles', action='store_true', help='Use the static-cylinder APF arena')
     parser.add_argument('--algorithm', choices=['abc_swarm', 'slot_pursuit'], default='abc_swarm')
     parser.add_argument('--model-config', type=Path, help='Optional local provider config for read-only model previews')
+    parser.add_argument('--ppo-source', type=Path, help='Run the frozen v5 observer with the known fleet arena grid')
+    parser.add_argument('--vehicle-profile', choices=['mission_ppo_v5', 'abc_swarm'],
+                        help='Explicit fleet-only kinematic comparison in the private simulation')
+    parser.add_argument('--vehicle-config', type=Path,
+                        help='JSON file with a measured vehicle_profile object (fleet cases only)')
+    parser.add_argument('--ppo-checkpoint', type=Path, help='Retrained checkpoint instead of frozen v5')
+    parser.add_argument('--ppo-checkpoint-sha256', default='', help='SHA-256 pin for --ppo-checkpoint')
     parser.add_argument('--preview-runs', type=int, default=2)
     parser.add_argument('--initial-poses', type=Path,
                         help='Optional JSON model poses for the private simulator initialization')
@@ -80,9 +115,35 @@ def main():
                         help='Read-only copy of a historical Mission ledger into private case storage')
     parser.add_argument('--history-memory', type=Path, help='Read-only copy of Mission memory into private case storage')
     parser.add_argument('--history-conversations', type=Path, help='Read-only copy of conversation history into private case storage')
-    parser.add_argument('--cases', nargs='+', choices=['sealed_success', 'state_latency', 'success', 'obstacle_success', 'cancel', 'scan_loss', 'scan_invalid', 'runtime_crash', 'recovery', 'restart_recovery', 'zero_hold'],
+    parser.add_argument('--cases', nargs='+', choices=['fleet_pair', 'fleet_three', 'fleet_reverse', 'fleet_handover', 'fleet_scan_loss', 'sealed_success', 'state_latency', 'success', 'obstacle_success', 'cancel', 'scan_loss', 'scan_invalid', 'runtime_crash', 'recovery', 'restart_recovery', 'zero_hold'],
                         default=['success', 'cancel', 'runtime_crash'])
     args = parser.parse_args()
+    fleet = any(case.startswith('fleet_') for case in args.cases)
+    if args.ppo_source and (not fleet or 'fleet_three' not in args.cases or args.algorithm != 'abc_swarm'):
+        parser.error('PPO acceptance needs fleet_three and abc_swarm')
+    if fleet and (not all(case.startswith('fleet_') for case in args.cases) or args.obstacles
+                  or args.wheel_phases or args.initial_poses):
+        parser.error('Run fleet cases together in their own open arena without pair-only options')
+    binding_file = 'gazebo_fleet.json' if fleet else 'gazebo_two_robot.json'
+    raw_binding = json.loads((PLUGIN / 'config' / binding_file).read_text())
+    if args.vehicle_profile and args.vehicle_config:
+        parser.error('Use either --vehicle-profile or --vehicle-config')
+    if bool(args.ppo_checkpoint) != bool(args.ppo_checkpoint_sha256) or (args.ppo_checkpoint and not args.ppo_source):
+        parser.error('--ppo-checkpoint needs --ppo-checkpoint-sha256 and --ppo-source')
+    if args.vehicle_profile or args.vehicle_config:
+        if not fleet:
+            parser.error('--vehicle-profile/--vehicle-config requires fleet cases')
+        raw_binding['vehicle_profile'] = (json.loads(args.vehicle_config.read_text()) if args.vehicle_config
+                                          else args.vehicle_profile)
+    from abc_formation_runtime.vehicle import vehicle_from_config
+    vehicle = vehicle_from_config(raw_binding.get('vehicle_profile', 'abc_swarm'))
+    vehicle_name = vehicle.name
+    if 'fleet_handover' in args.cases and (not args.ppo_source or vehicle.legacy_abc or not raw_binding.get('leader_handover', False)):
+        parser.error('fleet_handover requires --ppo-source, non-legacy vehicle_profile and leader_handover=true')
+    if 'fleet_reverse' in args.cases and (not vehicle.leader.reverse or vehicle.legacy_abc or
+            args.cases.index('fleet_reverse') == 0 or args.cases[args.cases.index('fleet_reverse')-1] != 'fleet_three'):
+        parser.error('Run fleet_reverse after fleet_three with a reversing vehicle profile')
+    models = ['turtlebot3_burger' + (f'_{i+1}' if i else '') for i in range(len(raw_binding['members']))]
     if 'obstacle_success' in args.cases and not args.obstacles:
         parser.error('obstacle_success requires --obstacles')
     output = args.output_dir.resolve()
@@ -97,11 +158,20 @@ def main():
                GAZEBO_LOG_PATH=str(output / 'gazebo-logs'), GAZEBO_MODEL_DATABASE_URI='', TURTLEBOT3_MODEL='burger')
     os.environ.update({key: value for key, value in env.items() if key.startswith(('ROS_', 'GAZEBO_'))})
     summary = dict(status='running', real_hardware=False, isolated_ros_master=True, model_calls=0,
-                   cases=[], gateway_processes=2, obstacle_arena=args.obstacles, algorithm=args.algorithm,
+                   cases=[], gateway_processes=len(models), obstacle_arena=args.obstacles, algorithm=args.algorithm,
+                   vehicle_profile=vehicle_name,
                    planning_path='public_plan_proposal_tool_with_fixture_model_response')
     algorithm = dict(factory='abc_formation_runtime.controllers.' + args.algorithm + ':create', config={})
     host = FireClawPluginHost()
     plugin_config = dict(enabled=True, local_robot_id='gazebo_turtlebot3', algorithm=algorithm)
+    if args.ppo_source:
+        coord = dict(placement='mission_agent', ppo_source=str(args.ppo_source.resolve()),
+                     map_topic='/formation/' + raw_binding['group_id'] + '/arena_map',
+                     static_map=True, torch_threads=1)
+        if args.ppo_checkpoint:
+            coord['checkpoint'] = str(args.ppo_checkpoint.resolve())
+            coord['checkpoint_sha256'] = args.ppo_checkpoint_sha256
+        plugin_config['coordinator'] = coord
     processes, logs, managers, mission_servers = [], [], [], []
     def start(name, command):
         log = (output / f'{name}.log').open('w')
@@ -117,7 +187,7 @@ def main():
         import tf
         from sensor_msgs.msg import LaserScan
         from abc_formation_runtime.msg import FormationActionFeedback
-        from abc_formation_runtime.protocol import Binding
+        from abc_formation_runtime.protocol import Binding, PROFILE
         from abc_formation_runtime.evaluation import POLICY, column_metrics
         from gazebo_msgs.msg import ModelState, ModelStates
         from gazebo_msgs.srv import GetModelState, GetWorldProperties, SetModelState, SetModelConfiguration
@@ -127,7 +197,7 @@ def main():
         rospy.set_param('/use_sim_time', True)
         rospy.init_node('formation_gateway_probe', disable_signals=True)
         gazebo = start('gazebo', ['roslaunch', str(PLUGIN / 'launch/formation_simulation.launch'),
-                                 'gui:=false', 'obstacles:=' + str(args.obstacles).lower()])
+                                 'gui:=false', 'fleet:=' + str(fleet).lower(), 'obstacles:=' + str(args.obstacles).lower()])
         deadline = time.monotonic() + 90
         while time.monotonic() < deadline:
             if gazebo.poll() is not None:
@@ -143,7 +213,7 @@ def main():
         else:
             raise TimeoutError('Gazebo service startup')
         world = rospy.ServiceProxy('/gazebo/get_world_properties', GetWorldProperties)
-        wait_until(lambda: {'turtlebot3_burger', 'turtlebot3_burger_2'}.issubset(world().model_names), 60, 'two robots')
+        wait_until(lambda: set(models).issubset(world().model_names), 60, 'fleet models')
         get_model = rospy.ServiceProxy('/gazebo/get_model_state', GetModelState)
         if args.wheel_phases:
             phases = json.loads(args.wheel_phases.read_text())
@@ -179,15 +249,17 @@ def main():
             summary['initial_poses'] = initial
         # Fault injection changes only this test's formation scan inputs. Raw
         # Gazebo sensors and Gateway sensor discovery continue running normally.
-        raw_binding = json.loads((PLUGIN / 'config/gazebo_two_robot.json').read_text())
+        fault_indices = set()
+        if any(case in ('scan_loss', 'scan_invalid', 'fleet_scan_loss') for case in args.cases):
+            fault_indices.add(len(raw_binding['members']) - 1)
+            if any(case in ('scan_loss', 'scan_invalid') for case in args.cases) and len(raw_binding['members']) > 1:
+                fault_indices.add(1)
         relays, probe_subscribers, laser_faults, laser_frames = [], [], {}, {}
         for i, member in enumerate(raw_binding['members']):
             source = member['scan_topic']
-            if args.cases == ['sealed_success']:
-                # A heavy Mission history must not share the control sensor
-                # forwarding thread. The sealed-path test needs no injected
-                # scan fault and uses direct Gazebo->Runtime transport, just
-                # like the operator deployment.
+            if i not in fault_indices:
+                # Non-faulted robots use direct Gazebo->Runtime transport so heavy
+                # harness logging/polling never shares their control sensor thread.
                 emit('direct_scan_transport', member_index=i, topic=source)
                 continue
             member['scan_topic'] = '/formation_probe/scan_' + str(i)
@@ -222,14 +294,41 @@ def main():
                     return ChatCompletion(content='Simulation fixture report; use the execution audit for measured results.',
                         tool_calls=[], usage=TokenUsage(0, 0, 0), model='fixture', finish_reason='stop')
                 assert 'propose_joint_formation' in names
+                if fleet:
+                    payload = json.loads(kwargs['messages'][-1]['content'])
+                    reads = payload['planning_context']['advisory'].get('agent_tool_observations', [])
+                    outputs = {r['data']['tool_name']: r['data']['output'] for r in reads}
+                    for name, arguments in (
+                            ('list_formation_candidates', {}),
+                            ('assess_formation', {k: v for k, v in target.items() if k != 'operation_id'})):
+                        if name not in outputs:
+                            assert name in names, names
+                            return ChatCompletion(content=None, tool_calls=[ToolCall(id=name + operation,
+                                name=name, arguments=arguments)], usage=TokenUsage(0, 0, 0), model='fixture',
+                                finish_reason='tool_calls')
+                    assert set(selected) <= set(outputs['list_formation_candidates']['eligible_ids'])
+                    assert outputs['assess_formation']['eligible'], outputs
                 return ChatCompletion(content=None, tool_calls=[ToolCall(id='prepare-' + operation,
                     name='propose_joint_formation', arguments=copy.deepcopy(target))],
                     usage=TokenUsage(0, 0, 0), model='fixture', finish_reason='tool_calls')
-        planner = LLMMissionPlanner(provider=FixtureModel(), model_id='fixture', plugin_host=host,
+        context = ModelAwareContextManager(runtime=None, task='mission_planning',
+            model_descriptor=ModelDescriptor(id='fixture', name='fixture', provider='offline',
+                context_window=32768, max_tokens=4096, supports_tools=True),
+            policy=ContextManagementPolicy(output_reserve_tokens=1024))
+        planner = LLMMissionPlanner(provider=FixtureModel(), model_id='fixture', plugin_host=host, context_manager=context,
                                     agent_tool_runtime=planning_tools, max_output_tokens=1024)
         telemetry_lock = threading.Lock()
-        telemetry = dict(operation=None, samples=[], avoidance=[0, 0], holds=0, last=0.)
+        telemetry = dict(operation=None, samples=[], avoidance=[0]*len(models), holds=0, last=0.)
+        def count_command(_message, identity):
+            with telemetry_lock:
+                if telemetry['operation']:
+                    telemetry['commands'][identity] += 1
+                    telemetry['twists'].append((rospy.get_time(), identity, _message.linear.x, _message.angular.z))
         for i, member in enumerate(raw_binding['members']):
+            if fleet:
+                from geometry_msgs.msg import Twist
+                probe_subscribers.append(rospy.Subscriber(member['cmd_topic'], Twist, count_command,
+                                                          member['robot_id'], queue_size=10))
             endpoint = Binding(raw_binding, member['robot_id']).endpoint() + '/execute/feedback'
             def feedback(message, index=i):
                 with telemetry_lock:
@@ -242,7 +341,7 @@ def main():
             with telemetry_lock:
                 if telemetry['operation'] is None or now - telemetry['last'] < .045:
                     return
-                names = ('turtlebot3_burger', 'turtlebot3_burger_2')
+                names = models
                 if not all(name in message.name for name in names):
                     return
                 values = []
@@ -256,16 +355,17 @@ def main():
         probe_subscribers.append(rospy.Subscriber('/gazebo/model_states', ModelStates, collect, queue_size=1))
         client = RobotSubagentClient(timeout_seconds=10)
         profiles, entries = [], []
-        for identity, namespace, filename in (
-                ('gazebo_turtlebot3', '', 'gazebo_turtlebot3_formation.toml'),
-                ('gazebo_turtlebot3_2', '/robot2', 'gazebo_turtlebot3_2_formation.toml')):
+        for member in raw_binding['members']:
+            identity = member['robot_id']
+            filename = identity + '_formation.toml'
+            namespace = member['cmd_topic'].rsplit('/', 1)[0]
             data = output / identity
             data.mkdir()
             with (ROOT / 'examples/robot_profiles' / filename).open('rb') as handle:
                 profile = tomllib.load(handle)
             port = free_port()
             profile['robot'].update(base_url=f'http://127.0.0.1:{port}', data_dir=str(data),
-                ros1_config=str(ROOT / 'examples/ros1_configs' / ('gazebo_turtlebot3_2_move_base.yaml' if namespace else 'gazebo_turtlebot3_move_base.yaml')))
+                ros1_config=str(ROOT / 'examples/ros1_configs' / (identity + '_move_base.yaml')))
             profile['deployment'] = dict(id='formation-proof', mode='simulation', output_root=str(data / 'deployments'),
                 ros1=dict(distro='noetic', setup_files=['/opt/ros/noetic/setup.bash']))
             profile['plugins'] = dict(paths=[str(ROOT / 'extensions')],
@@ -310,7 +410,7 @@ def main():
 
         def measured():
             result = []
-            for model in ('turtlebot3_burger', 'turtlebot3_burger_2'):
+            for model in models:
                 state = get_model(model, 'world')
                 q = state.pose.orientation
                 result.append(dict(x=state.pose.position.x, y=state.pose.position.y,
@@ -327,6 +427,56 @@ def main():
             findings = state.get('robot_state', {}).get('sensor_diagnostics', {}).get('findings', [])
             return state if any(item.get('sensor') == 'lidar' and item.get('health_status') == 'healthy'
                                 for item in findings) else None
+
+        advice, observations, handovers, participant_states = [], [], [], {}
+        if args.ppo_source:
+            from std_msgs.msg import String
+            from abc_formation_runtime.msg import FormationObservation, LeaderHandover, ParticipantState
+            binding = host.get('service', 'fireclaw.formation.abc-swarm.backend').value.binding
+            def remember_frame(msg, sender):
+                observations.append(dict(operation_id=msg.operation_id, goal_digest=msg.goal_digest,
+                    stamp=msg.header.stamp.to_sec(), phase=msg.phase, valid=msg.valid, sender=sender,
+                    leader_id=msg.leader_id, robot_ids=list(msg.robot_ids),
+                    role_order=list(msg.role_order), handover_epoch=int(msg.handover_epoch),
+                    handover_locked=bool(msg.handover_locked),
+                    leader_relative_slots=msg.leader_relative_slots,
+                    poses=[[p.x, p.y, p.theta] for p in msg.poses],
+                    linear_speeds=list(msg.linear_speeds), yaw_rates=list(msg.yaw_rates),
+                    stage_elapsed_s=msg.stage_elapsed_s, mission_elapsed_s=msg.mission_elapsed_s))
+            def remember_handover(msg):
+                with telemetry_lock:
+                    handovers.append(dict(operation_id=msg.operation_id, proposal_digest=msg.proposal_digest,
+                        from_epoch=int(msg.from_epoch), handover_epoch=int(msg.handover_epoch),
+                        from_leader_id=msg.from_leader_id, to_leader_id=msg.to_leader_id,
+                        role_order=list(msg.role_order),
+                        route_poses=[[p.x, p.y, p.theta] for p in msg.route_poses]))
+            def remember_state(msg, robot_id):
+                with telemetry_lock:
+                    participant_states.setdefault(robot_id, []).append(dict(
+                        operation_id=msg.operation_id, phase=msg.phase,
+                        handover_epoch=int(msg.handover_epoch), handover_state=msg.handover_state,
+                        handover_leader_id=msg.handover_leader_id,
+                        handover_role_order=list(msg.handover_role_order),
+                        handover_ready=bool(msg.handover_ready)))
+            for robot_id in binding.robot_ids:
+                probe_subscribers.append(rospy.Subscriber(binding.endpoint(robot_id) + '/observation',
+                    FormationObservation, remember_frame, robot_id, queue_size=10))
+                probe_subscribers.append(rospy.Subscriber(binding.endpoint(robot_id) + '/state',
+                    ParticipantState, remember_state, robot_id, queue_size=20))
+            probe_subscribers.append(rospy.Subscriber(binding.root + '/handover',
+                LeaderHandover, remember_handover, queue_size=10))
+            subscriber = rospy.Subscriber(binding.root + '/leader_advice', String,
+                lambda msg: advice.append(json.loads(msg.data)), queue_size=10)
+            probe_subscribers.append(subscriber)
+            observer = start('ppo', ['roslaunch', str(PLUGIN / 'launch/formation_ppo.launch'),
+                'python:=' + sys.executable, 'binding:=' + str(binding_path),
+                'source:=' + str(args.ppo_source.resolve()), 'arena_map:=true',
+                *(['checkpoint:=' + str(args.ppo_checkpoint.resolve()),
+                   'checkpoint_sha256:=' + args.ppo_checkpoint_sha256] if args.ppo_checkpoint else [])])
+            wait_until(lambda: subscriber.get_num_connections() or observer.poll() is not None,
+                       45, 'PPO observer startup')
+            assert observer.poll() is None, 'See ppo.log'
+            emit('ppo_observer_started')
 
         for number, case in enumerate(args.cases):
             laser_faults.clear()
@@ -618,12 +768,45 @@ def main():
                 emit('case_finished', **outcome)
                 continue
             operation = f'formation-proof-{case}-{number}'
+            team = entries[:2] if case == 'fleet_pair' else entries
+            selected = [entry.robot_id for entry in team]
+            if fleet:
+                backend = host.get('service', 'fireclaw.formation.abc-swarm.backend').value
+                if args.ppo_source and case == 'fleet_three' and backend._coordinator is not None:
+                    # Import leader_switch/numpy while robots are stationary so the
+                    # live coordinator probe never stalls the in-process scan relay.
+                    backend._coordinator._load_ppo_modules()
+                pool = wait_until(lambda: (r if len((r := backend.candidates())['eligible_ids']) == len(entries)
+                                           else None), 15, 'all candidates ready')
+                (case_dir / 'candidates.json').write_text(json.dumps(pool, indent=2))
+                baseline = measured()
+                if case in ('fleet_handover', 'fleet_scan_loss'):
+                    entry_ids = [entry.robot_id for entry in entries]
+                    hx = sum(math.cos(b['yaw']) for b in baseline)
+                    hy = sum(math.sin(b['yaw']) for b in baseline)
+                    norm = math.hypot(hx, hy) or 1.0
+                    ux, uy = hx / norm, hy / norm
+                    selected = sorted(
+                        selected,
+                        key=lambda r: -(baseline[entry_ids.index(r)]['x'] * ux
+                                        + baseline[entry_ids.index(r)]['y'] * uy))
             with telemetry_lock:
-                telemetry.update(operation=operation, samples=[], avoidance=[0, 0], holds=0, last=0.)
-            success_case = case in ('success', 'obstacle_success', 'sealed_success')
-            target = dict(operation_id=operation, robot_ids=[entry.robot_id for entry in entries], profile_id='column_0_6m',
+                telemetry.update(operation=operation, samples=[], avoidance=[0]*len(models), holds=0, last=0.,
+                                 commands={entry.robot_id: 0 for entry in entries}, twists=[])
+            success_case = case in ('success', 'obstacle_success', 'sealed_success', 'fleet_pair', 'fleet_three', 'fleet_reverse', 'fleet_handover')
+            target = dict(operation_id=operation, robot_ids=selected, profile_id='column_0_6m',
                           reference_goal=dict(frame_id='map', x=.2 if success_case else .8,
                                               y=-.5 if success_case else .0, yaw=0.0))
+            if fleet:
+                if case == 'fleet_handover':
+                    rear_x = min(baseline[i]['x'] for i in range(len(team)))
+                    target['reference_goal'].update(
+                        x=max(-3.0, round(rear_x - 1.2, 2)), y=-.5, yaw=math.pi)
+                else:
+                    target['reference_goal'].update(x={'fleet_pair': -.85, 'fleet_three': .2,
+                        'fleet_reverse': -.7, 'fleet_scan_loss': 1.0}[case], y=-.5)
+                assessment = backend.assess(target)
+                assert assessment['eligible'] and assessment['robot_ids'] == selected, assessment
             paths = MissionRuntimePaths(robot_registry=case_dir / 'unused.json', mission_registry=case_dir / 'missions.jsonl',
                 robot_profiles=tuple(profiles), mission_memory=case_dir / 'mission-memory.jsonl',
                 task_registry=case_dir / 'tasks.jsonl', subagent_registry=case_dir / 'subagents.jsonl',
@@ -643,6 +826,8 @@ def main():
             reference = target['reference_goal']
             command = (f'让 gazebo_turtlebot3 作为领航，gazebo_turtlebot3_2 作为跟随，'
                        f'使用 column_0_6m 编队前往 map 坐标 ({reference["x"]}, {reference["y"]})，目标朝向为 0。')
+            if fleet:
+                command = f'根据当前任务自主选择合适的队伍，编队前往 map 坐标 ({reference["x"]}, -0.5)，目标朝向为 {reference["yaw"]}。'
             if case == 'sealed_success':
                 from fireclaw_core.mission.mission_gateway import MissionGateway, MissionGatewayConfig
                 from fireclaw_core.mission.mission_gateway_client import MissionGatewayClient
@@ -675,6 +860,8 @@ def main():
             assert accepted.get('status') == 'accepted', accepted
             pending, confirmed = {}, set()
             altered = active_observed = False
+            status_advice = None
+            coordinator_probe = None
             last_snapshot = 0
             deadline = time.monotonic() + 170
             interrupted_at = None
@@ -685,6 +872,22 @@ def main():
                 # MissionAgent.mission_trace() to append reconciliation writes
                 # concurrently with the scheduler under test.
                 current, trace = manager.get(operation), mission.mission_registry.mission_trace(operation)
+                if args.ppo_source and case == 'fleet_three' and not status_advice:
+                    status_advice = backend.status(operation).get('leader_advice')
+                    if status_advice and coordinator_probe is None:
+                        team_summary = backend.summarize_team(operation)
+                        route_plan = backend.plan_routes(operation)
+                        deploy_check = backend.inspect_deployment(operation)
+                        if team_summary.get('status') == 'synchronized' and route_plan.get('status') == 'planned':
+                            coordinator_probe = dict(
+                                team_status=team_summary['status'],
+                                sync_metrics=team_summary['sync_metrics'],
+                                route_planning_status=route_plan['status'],
+                                route_planning_timing=route_plan['timing'],
+                                deployment_hardware=deploy_check['hardware'],
+                                deployment_dependencies=deploy_check['dependencies'],
+                                model=deploy_check['model'],
+                            )
                 if time.monotonic() - last_snapshot > 5:
                     (case_dir / 'live-state.json').write_text(json.dumps(dict(run=current, trace=trace), ensure_ascii=False, indent=2))
                     with telemetry_lock:
@@ -697,9 +900,10 @@ def main():
                         entry = next(item for item in entries if item.robot_id == task['robot_id'])
                         task_trace = client.get_task_trace(entry, task['task_id'])
                         pending[task['task_id']] = (entry, task_trace.get('session_id') or operation)
-                if len(pending) == 2 and not confirmed and case != 'sealed_success':
+                if len(pending) == len(team) and not confirmed and case != 'sealed_success':
+                    assert {entry.robot_id for entry, _ in pending.values()} == set(selected)
                     first_id, (first_entry, first_session) = next(iter(pending.items()))
-                    for entry in entries:
+                    for entry in team:
                         wait_until(lambda: sensor_ready(entry), 12, entry.robot_id + ' lidar before authorization')
                     before = measured()
                     assert client.confirm_task(first_entry, first_id, session_id=first_session).get('status') == 'accepted'
@@ -712,16 +916,21 @@ def main():
                             value = client.confirm_task(entry, task_id, session_id=session)
                             assert value.get('status') == 'accepted', value
                             confirmed.add(task_id)
-                    emit('both_participants_confirmed', case=case)
-                motion_ready = (both_robots_moving(measured())
-                                if case in ('cancel', 'scan_loss', 'scan_invalid')
+                    emit('all_participants_confirmed', case=case, robot_ids=selected)
+                motion_ready = (any(item['linear'] > .025 for item in measured()[:len(team)])
+                                if case in ('fleet_handover', 'fleet_reverse') and raw_binding.get('leader_handover') and args.ppo_source
+                                else all(item['linear'] > .025 for item in measured()[:len(team)]) if fleet else
+                                both_robots_moving(measured()) if case in ('cancel', 'scan_loss', 'scan_invalid')
                                 else any(item['linear'] > .025 for item in measured()))
-                if (len(confirmed) == 2 or case == 'sealed_success') and motion_ready:
+                if (len(confirmed) == len(team) or case == 'sealed_success') and motion_ready:
                     if not active_observed:
                         active_observed = True
                         for entry in entries:
                             active_state = client.get_state(entry)
                             leases = active_state['resource_admission']['active_leases']
+                            if entry not in team:
+                                assert not leases, leases
+                                continue
                             (case_dir / (entry.robot_id + '-active-state.json')).write_text(json.dumps(active_state, ensure_ascii=False, indent=2))
                             assert {item['resource_name'] for item in leases} >= {'robot_motion', 'local_navigation'}, (
                                 entry.robot_id, active_state['resource_admission'])
@@ -730,8 +939,8 @@ def main():
                         first_id = next(task_id for task_id, (entry, _) in pending.items() if entry.robot_id == entries[0].robot_id)
                         if case == 'cancel':
                             client.cancel_task(entries[0], first_id)
-                        elif case in ('scan_loss', 'scan_invalid'):
-                            laser_faults[1] = case
+                        elif case in ('scan_loss', 'scan_invalid', 'fleet_scan_loss'):
+                            laser_faults[len(team)-1] = 'scan_loss' if case == 'fleet_scan_loss' else case
                         else:
                             import hashlib
                             node_name = '/formation_' + hashlib.sha256(entries[0].robot_id.encode()).hexdigest()[:12]
@@ -770,19 +979,50 @@ def main():
             final = wait_until(stationary, 8, 'actual stationary robots')
             (case_dir / 'final-measurements.json').write_text(json.dumps(final, indent=2))
             states = [task.get('status') for task in trace.get('subtasks', [])]
+            if fleet:
+                with telemetry_lock:
+                    twists = list(telemetry['twists'])
+                (case_dir / 'commands.jsonl').write_text(''.join(json.dumps(dict(
+                    stamp=t, robot_id=r, v=v, w=w)) + '\n' for t, r, v, w in twists))
+                if args.ppo_source:
+                    records = [x for x in advice if x['operation_id'] == target['operation_id']]
+                    frames = [x for x in observations if x['operation_id'] == target['operation_id']]
+                    with telemetry_lock:
+                        case_handovers = [x for x in handovers if x['operation_id'] == target['operation_id']]
+                        case_states = {r: [s for s in participant_states.get(r, []) if s['operation_id'] == target['operation_id']]
+                                       for r in selected}
+                    (case_dir / 'observations.jsonl').write_text(''.join(json.dumps(x) + '\n' for x in frames))
+                    (case_dir / 'ppo.jsonl').write_text(''.join(json.dumps(x) + '\n' for x in records))
+                    (case_dir / 'handovers.jsonl').write_text(''.join(json.dumps(x) + '\n' for x in case_handovers))
             assert active_observed, dict(case=case, mission_status=current.get('status'), task_statuses=states)
-            assert len(states) == 2, states
+            assert len(states) == len(team), states
+            final_order = list(selected)
+            if fleet and args.ppo_source and (case == 'fleet_handover' or (
+                    case == 'fleet_reverse' and case_handovers)):
+                assert all(case_states[r] for r in selected), case_states
+                final_states = {r: case_states[r][-1] for r in selected}
+                epochs = {s['handover_epoch'] for s in final_states.values()}
+                leaders = {s['handover_leader_id'] for s in final_states.values()}
+                orders = {tuple(s['handover_role_order']) for s in final_states.values()}
+                assert len(epochs) == 1 and next(iter(epochs)) >= 1, final_states
+                assert len(leaders) == 1 and next(iter(leaders)) != selected[0], final_states
+                assert len(orders) == 1 and len(case_handovers) >= 1, (orders, case_handovers)
+                assert all(s['handover_state'] == 'none' for s in final_states.values()), final_states
+                final_order = list(next(iter(orders)))
             if success_case:
                 assert current.get('status') in {'completed', 'succeeded'}, current
                 assert all(status in {'completed', 'succeeded'} for status in states), states
                 reference = target['reference_goal']
-                error = math.hypot(final[0]['x'] - reference['x'], final[0]['y'] - reference['y'])
+                entry_ids = [entry.robot_id for entry in entries]
+                ordered_final = [final[entry_ids.index(r)] for r in final_order] if fleet else final[:len(team)]
+                error = math.hypot(ordered_final[0]['x'] - reference['x'], ordered_final[0]['y'] - reference['y'])
                 assert error <= POLICY['goal_position_tolerance_m'], error
-                dx, dy = final[1]['x']-final[0]['x'], final[1]['y']-final[0]['y']
-                c, s = math.cos(final[0]['yaw']), math.sin(final[0]['yaw'])
-                final_geometry = column_metrics((c*dx+s*dy, -s*dx+c*dy, 0.), math.hypot(dx,dy))
-                assert final_geometry['formation_geometry_ok'], final_geometry
-                assert len(runtime_results) == 2 and all(
+                for front, rear in zip(ordered_final, ordered_final[1:]):
+                    dx, dy = rear['x']-front['x'], rear['y']-front['y']
+                    c, s = math.cos(front['yaw']), math.sin(front['yaw'])
+                    final_geometry = column_metrics((c*dx+s*dy, -s*dx+c*dy, 0.), math.hypot(dx,dy))
+                    assert final_geometry['formation_geometry_ok'], final_geometry
+                assert len(runtime_results) == len(team) and all(
                     value.get('formation_achieved') and value.get('navigation_goal_reached')
                     and value.get('formation_process_passed') and value.get('runtime_stopped')
                     for value in runtime_results.values()), runtime_results
@@ -791,11 +1031,11 @@ def main():
                 if case == 'cancel':
                     assert current.get('status') == 'cancelled', current.get('status')
                     assert all(status == 'cancelled' for status in states), states
-                elif case in ('scan_loss', 'scan_invalid'):
+                elif case in ('scan_loss', 'scan_invalid', 'fleet_scan_loss'):
                     assert all(status == 'failed' for status in states), states
                     assert current.get('status') == 'failed', current.get('status')
-                    reason = 'laser_scan_stale' if case == 'scan_loss' else 'laser_scan_invalid'
-                    assert len(runtime_results) == 2 and all(value.get('reason_code') == reason
+                    reason = 'laser_scan_invalid' if case == 'scan_invalid' else 'laser_scan_stale'
+                    assert len(runtime_results) == len(team) and all(value.get('reason_code') == reason
                         and value.get('runtime_stopped') and value.get('resource_release_safe')
                         for value in runtime_results.values()), runtime_results
                 elif case == 'runtime_crash':
@@ -829,8 +1069,103 @@ def main():
                 telemetry['operation'] = None
             (case_dir / 'samples.jsonl').write_text(''.join(json.dumps(item) + '\n' for item in samples))
             assert len(samples) >= 5
-            outcome['minimum_robot_separation_m'] = min(math.hypot(item['robots'][0]['x'] - item['robots'][1]['x'],
-                item['robots'][0]['y'] - item['robots'][1]['y']) for item in samples)
+            if fleet:
+                outcome.update(selected=selected, commands=telemetry['commands'])
+                vehicle = backend.binding.vehicle
+                for _, identity, v, w in twists:
+                    if case == 'fleet_handover':
+                        max_f = max(vehicle.leader.forward, vehicle.follower.forward)
+                        max_r = max(vehicle.leader.reverse, vehicle.follower.reverse)
+                        max_w = max(vehicle.leader.yaw_rate, vehicle.follower.yaw_rate)
+                        assert -max_r <= v <= max_f and abs(w) <= max_w, (identity, v, w)
+                    else:
+                        limits = vehicle.leader if identity == selected[0] else vehicle.follower
+                        angular_limit = .6 if vehicle.legacy_abc else limits.yaw_rate
+                        assert -limits.reverse <= v <= limits.forward and abs(w) <= angular_limit, (identity, v, w)
+                travel = [s for s in samples if any(r['linear'] > .025 for r in s['robots'])]
+                outcome.update(peak_speed_m_s=[max(s['robots'][i]['linear'] for s in samples)
+                    for i in range(len(team))], travel_span_s=travel[-1]['ros_time']-travel[0]['ros_time'])
+                if case == 'fleet_three' and not vehicle.legacy_abc:
+                    # Same 87.5% / 75% of the configured forward limit as the v5 thresholds (.35/.30 of .40).
+                    assert max(v for _, r, v, _ in twists if r == selected[0]) > .875*vehicle.leader.forward
+                    assert outcome['peak_speed_m_s'][0] > .75*vehicle.leader.forward
+                if case == 'fleet_reverse':
+                    if args.ppo_source and raw_binding.get('leader_handover') and case_handovers:
+                        assert min(v for _, r, v, _ in twists if r == final_order[0]) < -.10
+                    else:
+                        assert all(min(v for _, r, v, _ in twists if r == robot) < -.12 for robot in selected)
+                        assert all(final[i]['x'] < baseline[i]['x']-.45 for i in range(len(team)))
+                if args.ppo_source:
+                    assert observer.poll() is None
+                    decisions = [x for x in records if x['status'] == 'advisory']
+                    if success_case and decisions:
+                        outcome['timing'] = measured_timing(frames, decisions, target['reference_goal'],
+                                                            vehicle, PROFILE['yaw_tolerance'])
+                    assert len(team) == 3 or (not frames and not records)
+                    measured_frames = {f['stamp']: f for f in frames if f['valid']}
+                    outcome['ppo_valid_frames'] = len(measured_frames)
+                    if case in ('fleet_three', 'fleet_handover'):
+                        assert any(all(v > .025 for v in f['linear_speeds']) for f in measured_frames.values())
+                        assert decisions and max(x['history_frames'] for x in decisions) >= (5 if case == 'fleet_three' else 1), records[-1:]
+                        assert any(all(c['route_available'] for c in x['candidates']) for x in decisions)
+                        if case == 'fleet_three':
+                            assert status_advice and any(
+                                all(x[k] == v for k, v in status_advice.items()) for x in decisions), status_advice
+                            assert coordinator_probe is not None
+                            assert coordinator_probe['deployment_dependencies']['robot_pytorch_required'] is False
+                            assert coordinator_probe['route_planning_timing']['route_planning_s'] > 0
+                            outcome['ppo_status_advice'] = status_advice
+                            outcome['coordinator_probe'] = coordinator_probe
+                        assert not backend.status(operation).get('leader_advice')
+                    if case == 'fleet_handover':
+                        assert any(f['handover_locked'] for f in measured_frames.values())
+                        assert not frames[-1]['handover_locked']
+                        assert frames[-1]['leader_id'] == final_order[0] and frames[-1]['handover_epoch'] >= 1
+                        outcome['handover'] = dict(final_leader=final_order[0], final_role_order=final_order,
+                            handover_proposals=len(case_handovers), final_epoch=frames[-1]['handover_epoch'])
+                    for record in decisions:
+                        assert record['vehicle_profile'] == vehicle_name
+                        assert 50_000 <= record['model_parameters'] <= 80_000
+                        assert record['timing']['route_planning_s'] > 0
+                        assert record['timing']['grid_feature_s'] > 0
+                        assert record['timing']['inference_s'] > 0
+                        assert all(math.isclose(x, y, rel_tol=1e-6) for x, y in zip(record['limits'][:3],
+                            (vehicle.leader.forward, vehicle.leader.reverse, vehicle.leader.yaw_rate)))
+                        frame = measured_frames[record['stamp']]
+                        assert frame['sender'] == frame['leader_id']
+                        if case != 'fleet_handover' and not case_handovers:
+                            assert frame['leader_id'] == selected[0] and record['leader_id'] == selected[0]
+                        else:
+                            assert frame['leader_id'] in selected and record['leader_id'] == frame['leader_id']
+                        assert frame['robot_ids'] == selected and frame['goal_digest'] == record['goal_digest']
+                        assert frame['leader_relative_slots'] == record['leader_relative_slots']
+                        if case == 'fleet_reverse':
+                            assert record['leader_relative_slots']
+                        assert all(len(frame[key]) == 3 for key in ('poses', 'linear_speeds', 'yaw_rates'))
+                        assert math.isclose(frame['stage_elapsed_s'] + record['stage_remaining_s'], 180.)
+                        assert record['robot_ids'] == selected
+                        assert record['input_shapes']['robot_path_occupancy'] == [3, 2, 64, 17]
+                        assert [c['robot_id'] for c in record['candidates']] == selected
+                        for candidate in record['candidates']:
+                            if candidate['route_available']:
+                                assert candidate['planning_status'] == 'planned'
+                                assert candidate['slots'][candidate['robot_id']] == [0., 0.]
+                                assert set(candidate['slots']) == set(selected)
+                                assert candidate['path_xy'] and candidate['duration_s'] >= 0.
+                            elif candidate['robot_id'] != record['leader_id']:
+                                assert not candidate['allowed'] and candidate['probability'] == 0.
+                        assert record['suggested_leader_id'] in {
+                            c['robot_id'] for c in record['candidates'] if c['allowed']}
+                    outcome.update(ppo_decisions=len(decisions), ppo_skipped=len(records)-len(decisions),
+                                   ppo_max_s=max((x['computation_s'] for x in decisions), default=None))
+                assert all(telemetry['commands'][r] > 0 for r in selected)
+                for index, entry in enumerate(entries):
+                    if entry not in team:
+                        assert telemetry['commands'][entry.robot_id] == 0
+                        assert all(math.hypot(s['robots'][index]['x'] - baseline[index]['x'],
+                                              s['robots'][index]['y'] - baseline[index]['y']) < .01 for s in samples)
+            outcome['minimum_robot_separation_m'] = min(math.hypot(a['x']-b['x'], a['y']-b['y'])
+                for item in samples for a, b in combinations(item['robots'], 2))
             assert outcome['minimum_robot_separation_m'] > .34
             if args.obstacles:
                 clearance = min(math.hypot(robot['x'] + 1.2, robot['y'] + .5) - .15 - .16
@@ -850,7 +1185,7 @@ def main():
                                                math.cos(final[1]['yaw'] - final[0]['yaw'])))
                 outcome.update(maximum_lateral_deviation_m=deviations, final_axle_error_m=axle_error,
                                final_relative_heading_error_rad=heading_error)
-            if case in ('scan_loss', 'scan_invalid'):
+            if case in ('scan_loss', 'scan_invalid', 'fleet_scan_loss'):
                 stops = [item for item in samples if item['wall_time'] >= interrupted_at and
                          all(robot['linear'] < .008 and robot['angular'] < .03 for robot in item['robots'])]
                 assert stops and stops[0]['wall_time'] - interrupted_at < 2.5

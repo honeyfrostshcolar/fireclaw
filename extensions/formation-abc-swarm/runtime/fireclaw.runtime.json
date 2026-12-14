@@ -6,6 +6,6 @@
     "architectures": ["x86_64", "aarch64"], "workspace": "ros_ws",
     "source_paths": ["src/abc_formation_runtime"]
   }],
-  "assets": ["config/gazebo_two_robot.json"],
+  "assets": ["config/gazebo_two_robot.json", "config/gazebo_fleet.json"],
   "readiness": [{"kind": "ros1_package", "name": "abc_formation_runtime"}]
 }

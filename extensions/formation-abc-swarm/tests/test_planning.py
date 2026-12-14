@@ -120,16 +120,20 @@ def test_typed_formation_proposal_compiles_and_repairs_parameter_errors(tmp_path
     assert backend.process is None and backend.ros is None
 
 
-@pytest.mark.parametrize('count', [2, 3, 8])
-def test_sequence_proposal_compiles_both_participants_and_full_success_barriers(tmp_path, count):
+@pytest.mark.parametrize('count,size', [(2, 2), (3, 2), (8, 2), (3, 3)])
+def test_sequence_proposal_compiles_all_participants_and_full_success_barriers(tmp_path, count, size):
     host = FireClawPluginHost()
+    config = {'enabled': True}
+    if size == 3:
+        config['binding_file'] = 'config/gazebo_fleet.json'
     loaded = load_fireclaw_extensions(host, (ROOT,), mode='simulation', role='mission_agent',
-        plugin_configs={'fireclaw.formation.abc-swarm': {'enabled': True}}, strict=True)
+        plugin_configs={'fireclaw.formation.abc-swarm': config}, strict=True)
     assert loaded.ok
     profile = deployment_profile_from_config({'id': 'sequence-test', 'mode': 'simulation'},
         role='mission_agent', default_workspace_root=tmp_path, allowed_workspace_roots=(tmp_path,))
     tools = AgentToolRuntime(plugin_host=host, profile=profile)
-    identities = binding().robot_ids
+    identities = host.get('service', 'fireclaw.formation.abc-swarm.backend').value.binding.robot_ids
+    assert len(identities) == size
     registry = RobotRegistry([RobotRegistryEntry(robot_id=r, base_url='http://robot.test', capabilities=('formation',)) for r in identities])
     snapshot = MissionStateSnapshotBuilder(registry=registry).build(mission_id='sequence-test',
         presence={r: {'online': True, 'state': {'robot_state': {'battery_percent': 90},
@@ -137,6 +141,7 @@ def test_sequence_proposal_compiles_both_participants_and_full_success_barriers(
     operations = []
     for i in range(count):
         parameters = goal()
+        parameters['robot_ids'] = list(identities)
         parameters['operation_id'] = 'sequence-' + str(i)
         parameters['reference_goal']['x'] = -1.0 + i * .2
         operations.append(parameters)
@@ -150,7 +155,7 @@ def test_sequence_proposal_compiles_both_participants_and_full_success_barriers(
     runtime = MissionDeliberationRuntime(registry=registry, policy=planner,
         limits=MissionDeliberationLimits(max_iterations=1))
     coordinates = '、'.join(f"map({p['reference_goal']['x']}, {p['reference_goal']['y']})" for p in operations)
-    command = f'让 {identities[0]} 领航、{identities[1]} 跟随，保持 column_0_6m，按顺序编队到 {coordinates}，所有目标朝向为 0.3 rad。'
+    command = f'让 {identities[0]} 领航、{"、".join(identities[1:])} 跟随，保持 column_0_6m，按顺序编队到 {coordinates}，所有目标朝向为 0.3 rad。'
     result = runtime.deliberate(mission_id='sequence-test', command=command,
         state_snapshot=snapshot, planner_context=MissionPlannerContext(available_robots=registry.enabled_entries(), state_snapshot=snapshot.to_dict()),
         proposal_validators=(lambda p: validate_plan_2d(p, task_type_registry=planner.task_type_registry),
@@ -158,17 +163,20 @@ def test_sequence_proposal_compiles_both_participants_and_full_success_barriers(
     assert result.status == 'proposed', (result.message, result.validation_errors)
     assert operations == before
     nodes = result.planning_result.graph_proposal.nodes
-    assert len(nodes) == count * 2
-    assert len({node.node_id for node in nodes}) == count * 2
+    assert len(nodes) == count * size
+    assert len({node.node_id for node in nodes}) == count * size
     for stage in range(count):
-        pair = nodes[stage * 2:stage * 2 + 2]
-        previous = {n.node_id for n in nodes[stage * 2 - 2:stage * 2]} if stage else set()
-        assert all(set(n.depends_on) == previous for n in pair)
-        assert all(n.target.parameters == before[stage] for n in pair)
+        team = nodes[stage * size:(stage+1) * size]
+        previous = {n.node_id for n in nodes[(stage-1)*size:stage*size]} if stage else set()
+        expected = before[stage].copy()
+        if size == 3:
+            expected['sequence'] = dict(id='sequence-0', index=stage, count=count)
+        assert all(set(n.depends_on) == previous for n in team)
+        assert all(n.target.parameters == expected for n in team)
         subtasks = [t for t in result.planning_result.plan.subtasks if t.execution_group == stage]
-        assert len(subtasks) == 2
+        assert len(subtasks) == size
         assert {task.robot_id for task in subtasks} == set(identities)
-        assert all(t.target['parameters'] == before[stage] for t in subtasks)
+        assert all(t.target['parameters'] == expected for t in subtasks)
     backend = host.get('service', 'fireclaw.formation.abc-swarm.backend').value
     assert backend.ros is None and backend.process is None
 
@@ -208,3 +216,73 @@ def test_plugin_validator_blocks_operation_reuse_and_concurrent_same_pair():
     second['operation_id'] += '-next'
     assert any('sequential execution groups' in e for e in validate_plan({'subtasks': tasks(first, 0) + tasks(second, 0)}, binding()))
     assert not validate_plan({'subtasks': tasks(first, 0) + tasks(second, 1)}, binding())
+
+
+@pytest.mark.parametrize('unavailable', [None, 'offline', 'stale', 'stopped', 'busy', 'unsupported'])
+def test_mission_agent_can_lead_with_third_robot_and_repair_unavailable_members(tmp_path, unavailable):
+    """Exercise the real planner, schema, validator and host admission with simulated model replies."""
+    from fireclaw_core.context.manager import ContextManagementPolicy, ModelAwareContextManager
+    from fireclaw_core.provider.model_catalog import ModelDescriptor
+
+    host = FireClawPluginHost()
+    loaded = load_fireclaw_extensions(host, (ROOT,), mode='simulation', role='mission_agent',
+        plugin_configs={PLUGIN.PLUGIN_ID: dict(enabled=True, binding_file='config/gazebo_fleet.json')}, strict=True)
+    assert loaded.ok
+    profile = deployment_profile_from_config({'id': 'fleet-test', 'mode': 'simulation'},
+        role='mission_agent', default_workspace_root=tmp_path, allowed_workspace_roots=(tmp_path,))
+    tools = AgentToolRuntime(plugin_host=host, profile=profile)
+    backend = host.get('service', PLUGIN.BACKEND_SERVICE).value
+    ids = backend.binding.robot_ids
+    registry = RobotRegistry([RobotRegistryEntry(robot_id=r, base_url='http://robot.test',
+        capabilities=('navigation',) if i == 0 and unavailable == 'unsupported' else ('formation',))
+        for i, r in enumerate(ids)])
+    presence = {r: {'online': True, 'state': {'robot_state': {'battery_percent': 90},
+                'task_capacity': {'active_execution_tasks': 0, 'max_active_execution_tasks': 1,
+                                  'available_execution_slots': 1}, 'emergency_stop': {'active': False}}}
+                for r in ids}
+    first = presence[ids[0]]
+    if unavailable == 'offline':
+        first['online'] = False
+    elif unavailable == 'stale':
+        first['stale'] = True
+    elif unavailable == 'stopped':
+        first['state']['emergency_stop']['active'] = True
+    elif unavailable == 'busy':
+        first['state']['task_capacity'].update(active_execution_tasks=1, available_execution_slots=0)
+    snapshot = MissionStateSnapshotBuilder(registry=registry).build(mission_id='fleet', presence=presence)
+    full = list(reversed(ids))
+    team = full[:2] if unavailable else full
+    provider = MagicMock()
+    def propose(roster):
+        parameters = dict(goal(x=.2, y=-.5, yaw=0.), robot_ids=roster)
+        return ChatCompletion(content=None, tool_calls=[ToolCall(id='choose-' + str(len(roster)),
+            name='propose_joint_formation', arguments=parameters)], usage=TokenUsage(0, 0, 0),
+            model='fixture', finish_reason='tool_calls')
+    provider.chat_completion.side_effect = [propose(full), propose(team)]
+    manager = ModelAwareContextManager(runtime=None, task='mission_planning',
+        model_descriptor=ModelDescriptor(id='fixture', name='fixture', provider='offline',
+            context_window=32768, max_tokens=4096, supports_tools=True),
+        policy=ContextManagementPolicy(output_reserve_tokens=1024))
+    planner = LLMMissionPlanner(provider=provider, model_id='fixture', context_manager=manager,
+        plugin_host=host, agent_tool_runtime=tools, max_output_tokens=1024)
+    runtime = MissionDeliberationRuntime(registry=registry, policy=planner,
+        limits=MissionDeliberationLimits(max_iterations=3))
+    result = runtime.deliberate(mission_id='fleet',
+        command='请自主决定用哪几辆车编队前往 map 坐标 (0.2, -0.5)，目标朝向 0。',
+        state_snapshot=snapshot, planner_context=MissionPlannerContext(available_robots=registry.enabled_entries(),
+            state_snapshot=snapshot.to_dict()))
+    assert result.status == 'proposed', (result.message, result.validation_errors)
+    functions = {item['function']['name']: item['function'] for item in
+                 provider.chat_completion.call_args_list[0].kwargs['tools']}
+    assert 'list_formation_candidates' in functions
+    schema = functions['propose_joint_formation']['parameters']['properties']['robot_ids']
+    assert 'enum' not in schema and schema['items']['enum'] == list(ids)
+    if unavailable:
+        assert result.attempts[0].outcome == 'rejected'
+        assert ids[0] in str(result.attempts[0].validation_errors)
+    assert provider.chat_completion.call_count == (2 if unavailable else 1)
+    subtasks = result.planning_result.plan.subtasks
+    assert len(subtasks) == len(team)
+    assert {task.robot_id for task in subtasks} == set(team)
+    assert all(task.target['parameters']['robot_ids'] == team and task.execution_group == 0 for task in subtasks)
+    assert backend.process is None and backend.ros is None

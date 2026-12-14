@@ -10,3 +10,10 @@ bool ready
 bool formation_ready
 bool done
 bool stopped
+uint32 handover_epoch
+string handover_state
+uint32 handover_target_epoch
+string handover_proposal_digest
+string handover_leader_id
+string[] handover_role_order
+bool handover_ready

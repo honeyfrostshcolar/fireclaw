@@ -1,0 +1,10 @@
+{
+  "placement": "mission_agent",
+  "leader_switch_authority": "coordinator_only",
+  "map_topic": "/formation/fireclaw_fleet/arena_map",
+  "static_map": true,
+  "torch_threads": 1,
+  "ppo_source": "../../../leader_switch",
+  "checkpoint": "",
+  "checkpoint_sha256": ""
+}

@@ -14,7 +14,7 @@ spec.loader.exec_module(setup)
 
 def configs(tmp_path, mode='simulation'):
     paths = []
-    for identity in setup.IDENTITIES:
+    for identity in ('gazebo_turtlebot3', 'gazebo_turtlebot3_2'):
         path = tmp_path / (identity + '.toml')
         path.write_text(f'''# Keep operator notes
 [deployment]
@@ -47,6 +47,34 @@ def test_setup_preserves_provider_and_comments_and_is_idempotent(tmp_path):
 def test_setup_refuses_real_mode(tmp_path):
     with pytest.raises(ValueError, match='simulation'):
         setup.prepare(configs(tmp_path, mode='real'))
+
+
+def test_agent_fleet_setup_selects_plugin_and_allows_discovery_without_touching_user_files(tmp_path):
+    paths = configs(tmp_path)
+    third = tmp_path / 'third.toml'
+    third.write_text((setup.ROOT / 'fireclaw.sim.robot3.example.toml').read_text())
+    paths.append(third)
+    paths[0].write_text(paths[0].read_text() + '\n[plugins]\nselected = ["navigation"]\n'
+                        '[deployment.tools.mission_agent]\nallow = ["group:computer"]\n')
+    binding_file = 'config/gazebo_fleet.json'
+    changes = setup.prepare(paths, binding_file=binding_file)
+    for path, original, updated in changes:
+        parsed = tomllib.loads(updated)
+        assert path.read_text() == original
+        assert len(parsed['mission']['robot_profiles']) == 3
+        assert parsed['plugins']['config'][setup.PLUGIN_ID]['binding_file'] == binding_file
+        assert parsed['plugins']['config'][setup.PLUGIN_ID]['local_robot_id'] == parsed['robot']['id']
+        setup.atomic_write(path, updated)
+    first = tomllib.loads(paths[0].read_text())
+    assert setup.PLUGIN_ID in first['plugins']['selected']
+    assert {'list_formation_candidates', 'assess_formation', 'propose_joint_formation',
+            'propose_formation_sequence', 'inspect_formation_deployment',
+            'summarize_formation_team', 'plan_formation_routes',
+            'infer_formation_leader', 'assign_formation_leader'} <= set(
+        first['deployment']['tools']['mission_agent']['allow'])
+    assert all(old == new for _, old, new in setup.prepare(paths, binding_file=binding_file))
+    with pytest.raises(ValueError, match='per candidate'):
+        setup.prepare(paths[:2], binding_file=binding_file)
 
 
 def test_setup_extends_explicit_tool_allowlists_and_preserves_denials(tmp_path):

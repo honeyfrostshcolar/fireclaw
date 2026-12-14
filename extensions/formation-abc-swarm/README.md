@@ -1,5 +1,48 @@
 # ABC Swarm 编队插件
 
+**从[三车仿真配置](USAGE.md#让-agent-自主选队)开始。** v0.8.0 支持 Agent 从候选池选队，并在三车任务中通过 PPO 提议和多车确认更换领航。仅在 ROS 1 Gazebo 专用场地验证。原有双车示例可以继续使用。
+
+普通编队无需模型。要启用换领，请在协调节点准备可信的 `leader_switch` 源码和模型，按[启动步骤](USAGE.md#三车-ppo-领航建议)操作。仓库不附带模型和训练工程。升级后需要重新构建 ROS 工作区并重启所有参与节点和 Gateway。
+
+## 集中决策与分布式执行（ARM 部署分离）
+
+插件按上位机/协调节点（`mission_agent`）与车端执行节点（`robot_agent`）拆分为两层能力边界（示例配置见 `config/coordinator.example.json`）：
+
+- **Mission-Agent 集中式协调工具（仅对 `mission_agent` 开放）**：
+  - `summarize_formation_team` 汇总三车位姿、朝向、编队几何与同步时延（`odom_stamp_skew_s`、`observation_sync_skew_s`、`observation_delivery_age_s`、`state_heartbeat_age_max_s`）。
+  - `plan_formation_routes`：在上位机或指定协调节点统一规划三车候选接管路线（仅执行几何与运动学候选规划，不加载模型权重或执行推理）。
+  - `infer_formation_leader`：完成栅格特征提取（`grid_feature_s`）与 ~62k 参数 CPU PPO 模型推理（`inference_s`、`model_parameters`、`torch_threads`、`torch_device`），输出分阶段耗时统计。
+  - `assign_formation_leader`：校验候选路线、队形与目标状态一致性后向 `/formation/<group>/handover` 下发 `LeaderHandover`。
+  - `inspect_formation_deployment`：检测当前节点的 CPU/ARM 架构、内存、`torch`/`numpy`/`leader_switch` 可用性以及同步与推理耗时基线，用于决定协调器部署在上位机还是指定车端节点（`coordinator.placement`: `mission_agent` | `designated_node`；`coordinator.leader_switch_authority`: `advisory_relay` | `coordinator_only`）。
+- **车端分布式执行**　参与节点运行 ABC 控制、激光 APF 避障、保护停车和换领确认。普通车端无需安装 PyTorch 或 `leader_switch`。ROS 的 TF 等依赖仍可能使用 NumPy。
+
+## v0.8.0 统一领航交接机制
+
+在三车仿真（`config/gazebo_fleet.json` 默认启用 `"leader_handover": true`）配合 `ppo_observer.py` 运行时，支持不改变车辆身份与独立授权的三车角色领航交接：
+
+- **两阶段确认提交**：当前领航检查 PPO 建议与全队状态后在 `/formation/<group>/handover` 发布 `LeaderHandover`（含目标代次、提案摘要、新领航、`role_order` 与候选路线），三车分别校验路线与状态后在 `ParticipantState` 进入 `confirming` 并暂停移动；全队确认一致后统一提交进入 `reforming`，任何单边未达或冲突在 `2.0 s` 内触发全队保护停车并各自确认停稳。
+- **交接重排与锁定**：提交时同步更新当前领航、按新 `role_order` 重分配相对槽位、重置领航跟踪历史并安装新领航路线；全队在 `reforming` 期间锁定新换领（`handover_locked=true`），在新领航对齐路线初始朝向且全队满足 `formation_geometry_ok` 稳定 `0.2 s` 后共同解锁恢复行进与 PPO 决策；若通信中断、状态过期或 `25.0 s`（或无进展 `20.0 s`）交接超时，全队保护停车并确认停稳。
+
+## v0.7.0 车型运动参数
+
+配置中的 `vehicle_profile` 统一决定控制限幅、车体尺寸、就位容差，以及 PPO 观察节点生成的 `limits`、车体栅格和候选路线时长。三车仿真 `config/gazebo_fleet.json` 默认使用 `mission_ppo_v5`，即 v5 训练所用的实际车辆运动学：前进 0.40 m/s、倒车 0.20 m/s、角速度 1.0 rad/s，车体 0.30×0.20 m，航点容差 0.08 m、队形容差 0.18 m、航向容差 15°。原双车示例保留 `abc_swarm`（领航 0.08 m/s、0.12 rad/s、禁止倒车）。v5 权重不重新训练。换车时把 `vehicle_profile` 写成实测参数对象，重训后用 `checkpoint`/`checkpoint_sha256` 指定新权重，均无需改代码，见 [换车或重新训练后的接口](USAGE.md#换车或重新训练后的接口)。反馈超时、激光断流停车等保护未放宽。详见 [车型运动参数](USAGE.md#车型运动参数)。
+
+## v0.6.0 历史功能 · 三车 PPO 领航建议
+
+插件用三车实测状态、最多五帧历史、地图和任务进度，分别规划每辆车领航时的路线与槽位，再用 `mission-ppo-final-v5/best.pt` 给出建议。通过 `get_formation_status` 查看建议和当前实际领航。v0.8.0 已增加交接执行。
+
+默认关闭，仅支持专用 ROS1 仿真和三辆入选车。需要本机可信的 `leader_switch` 源码及 v5 权重。升级后请重新构建插件 ROS 工作区并重启旧参与节点和 Gateway。
+
+## v0.5.0 历史功能 · 按任务自主组队
+
+给 Mission Agent 一项任务，例如“留一辆车在原地待命，其余合适的车编队前往 map 坐标 (0.2, -0.5)，朝向 0”。也可以把人数和车辆选择都交给 Agent。
+
+Agent 结合任务、在线状态、可用任务位、传感器和车辆位置，从已配置的候选池选出至少两辆车。计划中的 `robot_ids` 只列入选车辆，第一辆领航，后车依次跟随前车。各车分别获得授权，全部入队后才接管速度输出。未入选车辆保留自己的运动资源。
+
+**[启用三车候选池和验证自主组队](USAGE.md#让-agent-自主选队)**。现有双车示例保留原来的顺序。多车模式限于专用 ROS1 仿真，支持任务开始前选队，行驶期间成员和领航保持不变。三车已在开阔 Gazebo 场景验证，更大队伍仍需逐个场景验收。
+
+## 双车版本的历史验证
+
 v0.4.0 已落实相对队形评价：终点间距0.6±0.1m、侧向≤0.15m、跟随在后方并保持
 1秒；跟随者朝向和先静止不再作为队形门槛。过程另统计时间加权误差、达标比例
 和持续超限，目标抵达与停车分别报告。停车未确认仍保留资源冻结。插件自有
@@ -13,11 +56,11 @@ Action 消息已扩展、构建安装；旧参与节点/Gateway需重启。完�
 证据为 `results/formation-abc-swarm/evaluation-20261104/`。核心/SDK256文件及公开
 Tool合同仍一致；这些是新工程评价口径的验证，不是控制算法优于旧算法的证据。
 
-插件 `fireclaw.formation.abc-swarm` 注册 `propose_joint_formation`、`assess_formation`、`execute_formation`、`get_formation_status`、`cancel_formation`，附带 Formation Skill，并按需启动独立 ROS1 运行时。算法在节点内持续闭环，LLM 只选择任务与目标。支持两台 TurtleBot3 Burger 低速协同行进，本机 LaserScan 人工势场避障、近障停车及终点槽位/朝向恢复。实机模式不注册这些工具。
+插件 `fireclaw.formation.abc-swarm` 提供 Formation Skill 和[规划、执行及状态工具](USAGE.md#工具和任务参数)。Agent 选择成员和目标，独立 ROS1 运行时负责跟随控制、本机 LaserScan 人工势场避障和近障停车。实机模式不注册这些工具。
 
 默认算法固定来源是 `tianbot/abc_swarm@e0ec81ed65e03ac9bb285488124a7948cf46a330`。独立验证使用新版 tracker；默认后端复用逐字未改的 `leader_follower_control.py`、`point_control.py` 和 `feedback.py`，附 BSD 许可证与来源摘要。源码位于 `ros_ws/src/abc_formation_runtime/src/abc_formation_runtime/vendor/`，不使用旧版 `leader_follower.py`。
 
-**启用配置、启动步骤、参数与故障恢复见 [使用说明](USAGE.md)。** 插件注册不会启动参与节点；每台机器人须分别授权加入同一操作，整个任务期间持有本机运动资源。双方实际停止后才确认完成/取消，无法确认则返回 lost 并保留资源。
+**启用配置、启动步骤、参数与故障恢复见 [使用说明](USAGE.md)。** 插件注册不会启动参与节点。只有全队实际停止后才确认完成或取消，无法确认则返回 `lost` 并保留资源。
 
 避障方法、固定参数、激光数据要求和复现命令见 [局部避障说明](OBSTACLE_AVOIDANCE.md)。原始上游源码保持不变；新增逻辑位于插件自己的运行时中。
 

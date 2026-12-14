@@ -50,6 +50,7 @@ robots/**/ros_ws/src/CMakeLists.txt
 # deliberate: never reuse a simulation config for a real robot.
 /fireclaw.sim.toml
 /fireclaw.sim.robot2.toml
+/fireclaw.sim.robot3.toml
 /fireclaw.real.toml
 # Legacy local name; retained only so an old credential-bearing file cannot be
 # committed accidentally. New commands and docs must not use it.

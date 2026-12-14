@@ -3,6 +3,9 @@ string[] robot_ids
 string profile_id
 geometry_msgs/PoseStamped reference_goal
 string participant_token
+string sequence_id
+uint8 stage_index
+uint8 stage_count
 ---
 string status
 string reason_code

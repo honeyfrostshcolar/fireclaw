@@ -4,10 +4,18 @@
 <launch>
   <arg name="gui" default="false"/>
   <arg name="seed" default="7"/>
+  <arg name="ppo" default="false"/>
+  <arg name="fleet" default="$(arg ppo)"/>
+  <arg name="ppo_python" default="$(optenv CONDA_PREFIX /usr)/bin/python"/>
+  <arg name="ppo_source" default="$(dirname)/../../../../leader_switch"/>
+  <arg name="ppo_checkpoint" default=""/>
+  <arg name="ppo_checkpoint_sha256" default=""/>
+  <arg name="first_pose" value="$(eval '-x -1.2 -y -0.5' if arg('fleet') else '-x -2.0 -y -0.5')"/>
+  <arg name="second_pose" value="$(eval '-x -1.8 -y -0.5' if arg('fleet') else '-x -2.85 -y -0.38 -Y 0.18')"/>
   <arg name="obstacles" default="false"/>
-  <arg name="arena_file" value="obstacle_arena.world" if="$(arg obstacles)"/>
-  <arg name="arena_file" value="open_arena.world" unless="$(arg obstacles)"/>
-  <param name="/fireclaw/scene_id" value="formation_apf_arena_v3"/>
+  <!-- The fleet's front spawn overlaps the pair-only obstacle course. -->
+  <arg name="arena_file" value="$(eval 'obstacle_arena.world' if arg('obstacles') and not arg('fleet') else 'open_arena.world')"/>
+  <param name="/fireclaw/scene_id" value="$(eval 'formation_fleet_arena_v1' if arg('fleet') else 'formation_apf_arena_v3')"/>
   <include file="$(find gazebo_ros)/launch/empty_world.launch">
     <arg name="world_name" value="$(dirname)/../validation/$(arg arena_file)"/>
     <arg name="gui" value="$(arg gui)"/>
@@ -17,7 +25,7 @@
   <param name="robot_description"
          command="$(find xacro)/xacro --inorder $(dirname)/../urdf/formation_turtlebot3.urdf.xacro model:=burger rgb_camera:=false"/>
   <node pkg="gazebo_ros" type="spawn_model" name="spawn_leader" output="screen"
-        args="-urdf -model turtlebot3_burger -x -2.0 -y -0.5 -param robot_description"/>
+        args="-urdf -model turtlebot3_burger $(arg first_pose) -param robot_description"/>
   <node pkg="robot_state_publisher" type="robot_state_publisher" name="robot_state_publisher">
     <param name="publish_frequency" type="double" value="50.0"/>
   </node>
@@ -26,7 +34,7 @@
     <param name="robot_description"
            command="$(find xacro)/xacro --inorder $(dirname)/../urdf/formation_turtlebot3.urdf.xacro model:=burger rgb_camera:=false robot_namespace:=/robot2"/>
     <node pkg="gazebo_ros" type="spawn_model" name="spawn_robot" output="screen"
-          args="-urdf -model turtlebot3_burger_2 -robot_namespace /robot2 -x -2.85 -y -0.38 -Y 0.18 -param robot_description"/>
+          args="-urdf -model turtlebot3_burger_2 -robot_namespace /robot2 $(arg second_pose) -param robot_description"/>
     <node pkg="robot_state_publisher" type="robot_state_publisher" name="robot_state_publisher">
       <param name="publish_frequency" type="double" value="50.0"/>
       <param name="tf_prefix" value="robot2"/>
@@ -36,4 +44,25 @@
         args="0 0 0 0 0 0 map odom"/>
   <node pkg="tf2_ros" type="static_transform_publisher" name="world_odom2"
         args="0 0 0 0 0 0 map robot2/odom"/>
+  <group ns="robot3" if="$(arg fleet)">
+    <param name="tf_prefix" value="robot3"/>
+    <param name="robot_description"
+           command="$(find xacro)/xacro --inorder $(dirname)/../urdf/formation_turtlebot3.urdf.xacro model:=burger rgb_camera:=false robot_namespace:=/robot3"/>
+    <node pkg="gazebo_ros" type="spawn_model" name="spawn_robot" output="screen"
+          args="-urdf -model turtlebot3_burger_3 -robot_namespace /robot3 -x -2.4 -y -0.5 -param robot_description"/>
+    <node pkg="robot_state_publisher" type="robot_state_publisher" name="robot_state_publisher">
+      <param name="publish_frequency" type="double" value="50.0"/>
+      <param name="tf_prefix" value="robot3"/>
+    </node>
+    <node pkg="tf2_ros" type="static_transform_publisher" name="world_odom3"
+          args="0 0 0 0 0 0 map robot3/odom"/>
+  </group>
+  <include if="$(eval arg('fleet') and arg('ppo'))" file="$(dirname)/formation_ppo.launch">
+    <arg name="python" value="$(arg ppo_python)"/>
+    <arg name="source" value="$(arg ppo_source)"/>
+    <arg name="checkpoint" value="$(arg ppo_checkpoint)"/>
+    <arg name="checkpoint_sha256" value="$(arg ppo_checkpoint_sha256)"/>
+    <arg name="arena_map" value="true"/>
+    <arg name="worker_required" value="false"/>
+  </include>
 </launch>

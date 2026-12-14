@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Opt in two existing simulation configs; preserve credentials and other settings.
+"""Opt existing simulation configs into a candidate pool, preserving unrelated settings.
 
 Operator-side setup only. This is not an Agent Tool and starts no processes.
 """
@@ -15,12 +15,11 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'src'))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'ros_ws/src/abc_formation_runtime/src'))
+from abc_formation_runtime.protocol import Binding
 from fireclaw_core.infra import tomllib_compat as tomllib
 
 PLUGIN_ID = 'fireclaw.formation.abc-swarm'
-IDENTITIES = ('gazebo_turtlebot3', 'gazebo_turtlebot3_2')
-PROFILES = tuple(ROOT / 'examples/robot_profiles' / name for name in (
-    'gazebo_turtlebot3_formation.toml', 'gazebo_turtlebot3_2_formation.toml'))
 
 
 def set_entry(text, section, key, value):
@@ -60,7 +59,17 @@ def set_entry(text, section, key, value):
     return ''.join(lines[:end] + [replacement] + lines[end:])
 
 
-def prepare(paths):
+def prepare(paths, *, binding_file='config/gazebo_two_robot.json', profiles=None):
+    binding_path = Path(__file__).resolve().parents[1] / binding_file
+    raw_binding = json.loads(binding_path.read_text())
+    pool = Binding(raw_binding, raw_binding['members'][0]['robot_id'])
+    if profiles is None:
+        profiles = [ROOT / 'examples/robot_profiles' / (identity + '_formation.toml') for identity in pool.robot_ids]
+    if len(paths) != len(pool.robot_ids) or len(profiles) != len(pool.robot_ids):
+        raise ValueError('Specify one configuration and one profile per candidate')
+    for identity, profile in zip(pool.robot_ids, profiles):
+        if tomllib.loads(Path(profile).read_text()).get('robot', {}).get('id') != identity:
+            raise ValueError('Candidate profiles must match the binding order')
     changes = []
     for i, path in enumerate(paths):
         path = Path(path).expanduser().absolute()
@@ -70,8 +79,8 @@ def prepare(paths):
         raw = tomllib.loads(text)
         if raw.get('deployment', {}).get('mode') != 'simulation':
             raise ValueError('Formation setup accepts explicit simulation configs only')
-        if raw.get('robot', {}).get('id') != IDENTITIES[i]:
-            raise ValueError('Config robot IDs must match the configured leader/follower order')
+        if raw.get('robot', {}).get('id') != pool.robot_ids[i]:
+            raise ValueError('Config robot IDs must match the binding order')
         expected = copy.deepcopy(raw)
         def update(section, keys, key, value):
             nonlocal text
@@ -90,14 +99,18 @@ def prepare(paths):
                 raise ValueError('Expected existing robot capability/tool lists')
             update('robot', ('robot',), field, values + ([] if capability in values else [capability]))
         update('capability_skill_chains', ('capability_skill_chains',), 'formation', ['execute_formation'])
-        update('robot_gateway', ('robot_gateway',), 'profile_path', os.path.relpath(PROFILES[i], path.parent))
-        update('mission', ('mission',), 'robot_profiles', [os.path.relpath(p, path.parent) for p in PROFILES])
+        update('robot_gateway', ('robot_gateway',), 'profile_path', os.path.relpath(profiles[i], path.parent))
+        update('mission', ('mission',), 'robot_profiles', [os.path.relpath(p, path.parent) for p in profiles])
+        selected = expected.get('plugins', {}).get('selected')
+        if selected is not None and PLUGIN_ID not in selected:
+            update('plugins', ('plugins',), 'selected', [*selected, PLUGIN_ID])
         table = expected.get('plugins', {}).get('config', {}).get(PLUGIN_ID, {})
-        if table.get('binding_file', 'config/gazebo_two_robot.json') != 'config/gazebo_two_robot.json':
+        if table.get('binding_file', 'config/gazebo_two_robot.json') not in ('config/gazebo_two_robot.json', str(binding_file)):
             raise ValueError('Refusing to replace a custom formation binding')
         section = 'plugins.config."' + PLUGIN_ID + '"'
         update(section, ('plugins', 'config', PLUGIN_ID), 'enabled', True)
-        update(section, ('plugins', 'config', PLUGIN_ID), 'local_robot_id', IDENTITIES[i])
+        update(section, ('plugins', 'config', PLUGIN_ID), 'local_robot_id', pool.robot_ids[i])
+        update(section, ('plugins', 'config', PLUGIN_ID), 'binding_file', str(binding_file))
         for role in ('mission_agent', 'robot_agent'):
             policy = expected.get('deployment', {}).get('tools', {}).get(role, {})
             if 'allow' in policy:
@@ -106,7 +119,9 @@ def prepare(paths):
                     raise ValueError('Tool allow policy must be an array')
                 names = ['assess_formation', 'get_formation_status']
                 if role == 'mission_agent':
-                    names += ['propose_joint_formation']
+                    names += ['list_formation_candidates', 'propose_joint_formation', 'propose_formation_sequence',
+                              'inspect_formation_deployment', 'summarize_formation_team',
+                              'plan_formation_routes', 'infer_formation_leader', 'assign_formation_leader']
                 if role == 'robot_agent':
                     names += ['execute_formation', 'cancel_formation']
                 update('deployment.tools.' + role, ('deployment', 'tools', role), 'allow',
@@ -133,11 +148,24 @@ def atomic_write(path, text):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--leader-config', type=Path, required=True)
-    parser.add_argument('--follower-config', type=Path, required=True)
+    parser.add_argument('--leader-config', type=Path)
+    parser.add_argument('--follower-config', type=Path)
+    parser.add_argument('--member-config', type=Path, action='append', help='Repeat in candidate binding order')
+    parser.add_argument('--profile', type=Path, action='append', help='Optional matching profiles in candidate order')
+    parser.add_argument('--binding-file', help='Absolute or relative to the plugin directory')
     parser.add_argument('--write', action='store_true')
     args = parser.parse_args()
-    changes = prepare((args.leader_config, args.follower_config))
+    if args.member_config:
+        if args.leader_config or args.follower_config:
+            parser.error('Use --member-config alone for a candidate pool')
+        configs = args.member_config
+        binding = args.binding_file or 'config/gazebo_fleet.json'
+    else:
+        if not args.leader_config or not args.follower_config:
+            parser.error('Specify --member-config for each candidate or both legacy config paths')
+        configs = (args.leader_config, args.follower_config)
+        binding = args.binding_file or 'config/gazebo_two_robot.json'
+    changes = prepare(configs, binding_file=binding, profiles=args.profile)
     written = []
     try:
         if args.write:

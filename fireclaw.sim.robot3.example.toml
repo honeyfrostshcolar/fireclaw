@@ -1,0 +1,63 @@
+# Third local Gateway for the open formation arena, fleet:=true.
+# Use fireclaw.sim.toml for the Mission Agent. No provider credentials here.
+[runtime]
+root_dir = "."
+
+[deployment]
+id = "formation-sim-robot3"
+mode = "simulation"
+
+[deployment.ros1]
+distro = "noetic"
+setup_files = ["/opt/ros/noetic/setup.bash"]
+
+[robot]
+id = "gazebo_turtlebot3_3"
+base_url = "http://127.0.0.1:8769"
+adapter = "ros1"
+ros1_config = "examples/ros1_configs/gazebo_turtlebot3_3_move_base.yaml"
+data_dir = "data/robots/gazebo_turtlebot3_3"
+capabilities = ["navigation", "patrol", "emergency_stop", "formation"]
+enabled_skills = ["navigate_to_point", "execute_formation"]
+llm_exposed_skills = ["navigate_to_point", "execute_formation"]
+primitive_skills = ["navigate_to_point", "execute_formation"]
+
+[capability_skill_chains]
+formation = ["execute_formation"]
+navigation = ["navigate_to_point"]
+patrol = ["navigate_to_point"]
+
+[robot_gateway]
+host = "127.0.0.1"
+port = 8769
+profile_path = "examples/robot_profiles/gazebo_turtlebot3_3_formation.toml"
+dry_run = false
+max_active_execution_tasks = 1
+embodied_runtime_mode = "simulation"
+runtime_state_path = "data/robots/gazebo_turtlebot3_3/runtime.sqlite3"
+embodied_memory_path = "data/robots/gazebo_turtlebot3_3/embodied-memory.jsonl"
+embodied_memory_index = "data/robots/gazebo_turtlebot3_3/embodied-memory-index.sqlite3"
+task_queue_path = "data/robots/gazebo_turtlebot3_3/tasks.jsonl"
+memory_path = "data/robots/gazebo_turtlebot3_3/memory.jsonl"
+event_path = "data/robots/gazebo_turtlebot3_3/events.jsonl"
+
+[robot_agent]
+enabled = true
+planner = "deterministic"
+
+[plugins]
+paths = ["extensions"]
+selected = ["fireclaw.navigation.move-base", "fireclaw.formation.abc-swarm"]
+
+[plugins.config."fireclaw.perception.rgb-vlm"]
+enabled = false
+
+[plugins.config."fireclaw.navigation.move-base"]
+namespace = "/robot3"
+map_frame = "map"
+base_frame = "robot3/base_footprint"
+
+[plugins.config."fireclaw.formation.abc-swarm"]
+enabled = true
+local_robot_id = "gazebo_turtlebot3_3"
+binding_file = "config/gazebo_fleet.json"

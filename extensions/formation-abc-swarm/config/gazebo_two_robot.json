@@ -1,5 +1,6 @@
 {
   "group_id": "fireclaw_pair",
+  "fixed_order": true,
   "scene_id": "formation_apf_arena_v3",
   "map_frame": "map",
   "workspace_bounds": [-3.5, 3.5, -3.5, 3.5],
