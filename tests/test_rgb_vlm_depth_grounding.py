@@ -623,3 +623,178 @@ def test_service_rejects_rotation_sheared_rgbd_and_allows_stationary_sync_lag(tm
     res2 = service.tick()
     assert res2["position_status"] == "unknown"
     assert records[-1][1]["entities"][0]["attributes"]["grounding_reason"] == "depth_rgb_rotation_desync"
+
+
+def test_real_mode_gateway_enables_depth_grounding_only_with_explicit_opt_in_and_strict_tf(tmp_path):
+    # RGB observation enabled in real mode WITHOUT real_depth_grounding_enabled stays ungrounded.
+    rgb_only_gateway = FireClawGateway(GatewayConfig(
+        adapter="dry-run",
+        robot_id="robot-1",
+        extension_paths=(str(PLUGIN),),
+        plugin_configs={PLUGIN_ID: {
+            "enabled": True,
+            "real_observation_enabled": True,
+            "depth_grounding_enabled": True,
+        }},
+        memory_path=str(tmp_path / "m1.jsonl"),
+        event_path=str(tmp_path / "e1.jsonl"),
+        task_queue_path=str(tmp_path / "q1.jsonl"),
+        embodied_runtime_mode="real",
+        embodied_memory_path=str(tmp_path / "b1.jsonl"),
+        world_scope=WORLD,
+    ))
+    assert rgb_only_gateway._extension_services()[HOST].depth_grounding_enabled is False
+
+    # Full opt-in real RGB-D depth grounding.
+    full_cfg = {
+        "enabled": True,
+        "real_observation_enabled": True,
+        "depth_grounding_enabled": True,
+        "real_depth_grounding_enabled": True,
+    }
+    real_gateway = FireClawGateway(GatewayConfig(
+        adapter="dry-run",
+        robot_id="robot-1",
+        extension_paths=(str(PLUGIN),),
+        plugin_configs={PLUGIN_ID: full_cfg},
+        memory_path=str(tmp_path / "m2.jsonl"),
+        event_path=str(tmp_path / "e2.jsonl"),
+        task_queue_path=str(tmp_path / "q2.jsonl"),
+        embodied_runtime_mode="real",
+        embodied_memory_path=str(tmp_path / "b2.jsonl"),
+        world_scope=WORLD,
+    ))
+    host = real_gateway._extension_services()[HOST]
+    assert host.runtime_mode == "real"
+    assert host.depth_grounding_enabled is True
+    host = replace(
+        host,
+        model="vision-real",
+        complete=lambda m, t: json.dumps(SCENE_WITH_AND_WITHOUT_BBOX, ensure_ascii=False),
+    )
+    reg = FireClawPluginHost()
+    report = load_fireclaw_extensions(
+        reg,
+        (PLUGIN,),
+        mode="real",
+        role="robot_agent",
+        plugin_configs={PLUGIN_ID: full_cfg},
+        services={HOST: host, "adapter": "ros1"},
+    )
+    assert report.ok, report.to_dict()
+    service = reg.get("service", SERVICE).value
+    assert service.depth_grounding_active is True
+    assert service.source.allow_latest_tf_fallback is False
+    service.clock = clock = FakeClock()
+    service.source = FakeSource()
+    service.on_robot_event({"type": "observation.task_started", "task_id": "task-1", "payload": dict(SCOPE)})
+    rgb = _rgb_frame(service, clock, stamp=10.0)
+    depth, info, tf = _depth_bundle(service, clock, depth_value_m=2.0, stamp=10.0)
+    service.offer_rgbd(rgb, depth=depth, camera_info=info, camera_to_map=tf)
+
+    res = service.tick()
+    assert res["status"] == "observed"
+    assert res["position_status"] == "partial"
+
+    queried = real_gateway.entity_memory_tools.execute(
+        "query_firefighting_entities",
+        {"frame_id": "map", "near_x": 3.0, "near_y": 2.0, "radius_m": 1.0},
+        mission_id="mission-depth-1",
+    )
+    assert queried["count"] == 1
+    assert queried["entities"][0]["advisory_only"] is True
+    assert abs(queried["entities"][0]["current_pose"]["x"] - 3.0) < 0.2
+
+    facade = MissionMemoryFacade(
+        store=real_gateway.embodied_memory,
+        entity_memory=real_gateway.entity_memory,
+        runtime_mode="real",
+    )
+    recalled = facade.query_world_entities(
+        MemoryAccessContext(
+            mission_id="mission-depth-2",
+            runtime_mode="real",
+            requester_id="operator-1",
+            scopes=frozenset({"state.read"}),
+        ),
+        name="消防阀门箱",
+    )
+    assert recalled["count"] == 1
+    assert recalled["entities"][0]["can_authorize_action"] is False
+
+
+def test_ros1_rgbd_source_real_mode_rejects_unstamped_tf_fallback(monkeypatch):
+    pytest.importorskip("PIL.Image", reason="optional perception extra")
+    host = ObservationHost(
+        "robot-1",
+        "vision-test",
+        Path("/tmp"),
+        lambda m, t: "{}",
+        lambda s, p, ts: "evt-1",
+        runtime_mode="real",
+        depth_grounding_enabled=True,
+    )
+    reg = FireClawPluginHost()
+    report = load_fireclaw_extensions(
+        reg,
+        (PLUGIN,),
+        mode="real",
+        role="robot_agent",
+        plugin_configs={PLUGIN_ID: {
+            "enabled": True,
+            "real_observation_enabled": True,
+            "depth_grounding_enabled": True,
+            "real_depth_grounding_enabled": True,
+        }},
+        services={HOST: host, "adapter": "ros1"},
+    )
+    assert report.ok, report.to_dict()
+    source = reg.get("service", SERVICE).value.source
+    assert source.allow_latest_tf_fallback is False
+
+    subscribers = {}
+
+    class _FakeTime:
+        def __init__(self, sec: float):
+            self._sec = float(sec)
+
+        @classmethod
+        def from_sec(cls, sec: float):
+            return cls(sec)
+
+        def to_sec(self) -> float:
+            return self._sec
+
+    class _FakeSub:
+        def unregister(self):
+            pass
+
+    class _FakeTfBuffer:
+        def lookup_transform(self, target_frame, source_frame, stamp_obj, timeout):
+            if stamp_obj.to_sec() > 0.0:
+                raise RuntimeError("extrapolation_error")
+            raise AssertionError("real mode must not fall back to Time(0)")
+
+    monkeypatch.setitem(sys.modules, "rospy", SimpleNamespace(
+        core=SimpleNamespace(is_initialized=lambda: True),
+        Subscriber=lambda t, _cls, cb, **_kw: subscribers.setdefault(t, cb) and _FakeSub(),
+        Time=_FakeTime,
+        Duration=lambda sec: _FakeTime(sec),
+    ))
+    monkeypatch.setitem(sys.modules, "sensor_msgs.msg", SimpleNamespace(Image=object, CameraInfo=object))
+    monkeypatch.setitem(sys.modules, "tf2_ros", SimpleNamespace(
+        Buffer=lambda: _FakeTfBuffer(),
+        TransformListener=lambda buf: object(),
+    ))
+
+    samples = []
+    source.start(samples.append)
+    subscribers["/camera/image_raw"](SimpleNamespace(
+        encoding="rgb8", width=4, height=4, step=12,
+        data=bytes([90] * (4 * 4 * 3)),
+        header=SimpleNamespace(frame_id="cam_opt", stamp=_FakeTime(10.0)),
+    ))
+    assert len(samples) == 1
+    assert samples[0].camera_to_map is None
+    assert samples[0].tf_error == "missing_camera_transform"
+    source.stop()

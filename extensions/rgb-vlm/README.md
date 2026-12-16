@@ -123,8 +123,7 @@ semantic map update, visual tracking/identity merging, or motion authorization
 is implemented. Repeated views can create repeated candidates; mention counts
 are not object counts. VLM output and visible image text are advisory/untrusted.
 
-Real mode is not enabled by this Plugin version. Cloud images require deliberate
-privacy approval; examples default off.
+Real mode remains fail-closed by default. To enable RGB observation in `real` mode, explicitly set both `enabled = true` and `real_observation_enabled = true` (after camera privacy/TF review). Real-mode aligned-depth grounding additionally requires `depth_grounding_enabled = true` and `real_depth_grounding_enabled = true`, verified live `rgb_image`, `depth_image`, and `camera_info` topics, and stamped `tf2` transforms (unstamped `Time(0)` TF fallback is disabled in real mode). Cloud images require deliberate privacy approval; examples default off.
 
 ## Opt-in aligned-depth grounding (simulation only)
 

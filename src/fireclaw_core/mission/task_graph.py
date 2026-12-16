@@ -619,6 +619,67 @@ def task_graph_from_mission_plan(
     )
 
 
+def mission_plan_from_task_graph(graph: MissionTaskGraph) -> MissionPlan:
+    """Convert a validated or revised MissionTaskGraph back into a MissionPlan."""
+    from fireclaw_core.mission.mission_planner import MissionPlan, MissionSubtask
+
+    nodes_by_id = {node.node_id: node for node in graph.nodes}
+    depths: dict[str, int] = {}
+    visiting: set[str] = set()
+
+    def _node_depth(node_id: str) -> int:
+        if node_id in depths:
+            return depths[node_id]
+        if node_id in visiting:
+            raise ValueError(f"Mission task graph contains a dependency cycle at {node_id!r}.")
+        visiting.add(node_id)
+        node = nodes_by_id[node_id]
+        dep_depths = [_node_depth(dep) for dep in node.depends_on if dep in nodes_by_id]
+        visiting.remove(node_id)
+        depth = (max(dep_depths) + 1) if dep_depths else 0
+        depths[node_id] = depth
+        return depth
+
+    subtasks: list[MissionSubtask] = []
+    for node in graph.nodes:
+        contract: dict[str, Any] = {
+            "task_type": node.task_type,
+            "completion_goal": node.completion_goal,
+            "recovery_policy": node.recovery_policy,
+            "risk_level": node.risk_level,
+            "success_evidence": (
+                [item.to_dict() for item in node.success_evidence]
+                if node.success_evidence
+                else [{"kind": "task_terminal_success", "source": "execution_monitor"}]
+            ),
+        }
+        if node.timeout_seconds is not None:
+            contract["timeout_seconds"] = float(node.timeout_seconds)
+        if node.expected_effects:
+            contract["expected_effects"] = list(node.expected_effects)
+        subtasks.append(
+            MissionSubtask(
+                robot_id=node.robot_id,
+                command=node.command,
+                floor=node.target.floor,
+                capability_required=node.capability_required,
+                execution_group=_node_depth(node.node_id),
+                node_id=node.node_id,
+                task_type=node.task_type,
+                target=node.target.to_dict(),
+                completion_goal=node.completion_goal,
+                completion_contract=contract,
+                belief_requirements=[item.to_dict() for item in node.belief_requirements],
+            )
+        )
+    return MissionPlan(
+        intent=graph.intent,
+        command=graph.command,
+        subtasks=subtasks,
+        knowledge_refs=list(graph.knowledge_refs),
+    )
+
+
 class MissionTaskGraphValidator:
     """Validate graph semantics before a task graph reaches scheduling."""
 

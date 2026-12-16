@@ -40,7 +40,8 @@ rag = [
 where = ["src"]
 
 [tool.setuptools.package-data]
-"fireclaw_core.resources.setup_templates" = ["*.toml"]
+"fireclaw_core.resources.curriculum" = ["level*_cases.json", "contexts.json", "fixtures_level7.json", "plugin/*.py"]
+"fireclaw_core.resources.setup_templates" = ["*.toml", "*.yaml", "*.launch"]
 "fireclaw_core.resources.simulation_bundles" = ["*.json"]
 "fireclaw_core.web_console" = ["*.html", "*.css", "*.js"]
 

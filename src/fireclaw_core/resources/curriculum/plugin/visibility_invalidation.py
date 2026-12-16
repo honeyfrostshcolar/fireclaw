@@ -1,0 +1,1 @@
+../../../../../extensions/rgb-vlm/plugin/visibility_invalidation.py

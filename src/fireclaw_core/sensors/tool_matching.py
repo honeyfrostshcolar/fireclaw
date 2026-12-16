@@ -53,6 +53,7 @@ class ToolRequirement:
     # Keys are declared sensor roles or ROS topics under the robot namespace.
     # Publisher identity complements a signal's independent freshness check.
     runtime_publishers: Mapping[str, str] = field(default_factory=dict)
+    real_opt_in_key: str = ""
 
     @classmethod
     def parse(cls, data: Any) -> "ToolRequirement":
@@ -76,6 +77,7 @@ class ToolRequirement:
         fixed = data.get("fixed_topics", False)
         conditions = data.get("conditional_signals", {})
         outputs = data.get("runtime_publishers", {})
+        real_opt_in = data.get("real_opt_in_key", "")
         signals = choices(data.get("signals"), tuple(SIGNALS))
 
         def graph_name(name: Any) -> bool:
@@ -88,6 +90,8 @@ class ToolRequirement:
             raise ValueError("Invalid hardware_requirements.runtime_publishers")
         if not isinstance(conditions, dict) or not isinstance(fixed, bool):
             raise ValueError("Invalid conditional_signals or fixed_topics")
+        if not isinstance(real_opt_in, str) or (real_opt_in and not real_opt_in.isidentifier()):
+            raise ValueError("Invalid hardware_requirements.real_opt_in_key")
         if not isinstance(publisher, str) or (publisher and not _TOPIC.fullmatch(publisher)):
             raise ValueError("Invalid map_publisher")
         if kind == "online_grid" and not publisher:
@@ -96,7 +100,7 @@ class ToolRequirement:
             runtime, choices(data.get("modes"), ("real", "simulation")),
             signals, kind, publisher, fixed,
             {key: choices(value, tuple(SIGNALS)) for key, value in conditions.items()},
-            dict(outputs),
+            dict(outputs), real_opt_in,
         )
 
 
@@ -209,6 +213,8 @@ class HardwareMatcher:
                 blockers = []
                 if mode not in rule.modes:
                     blockers.append("mode_unsupported")
+                elif mode == "real" and rule.real_opt_in_key and config.get(rule.real_opt_in_key) is not True:
+                    blockers.append("real_mode_not_enabled")
                 if bindings.selected is not None and owner not in bindings.selected:
                     blockers.append("plugin_not_selected")
                 if config.get("enabled", manifest.enabled_by_default) is not True:

@@ -14,17 +14,32 @@ from fireclaw_core.resources import load_simulation_bundle_catalog
 
 
 def _write_mock_wheel(directory: Path) -> Path:
+    from tools.release.distribution_check import REQUIRED_CURRICULUM_FILES
+
     wheel_path = directory / "fireclaw-0.1.0-py3-none-any.whl"
     catalog = load_simulation_bundle_catalog("turtlebot3-burger-v1")
     with zipfile.ZipFile(wheel_path, "w") as z:
+        for name in REQUIRED_CURRICULUM_FILES:
+            z.writestr(name, "")
         z.writestr("fireclaw_core/__init__.py", "")
         z.writestr("fireclaw_core/__main__.py", "def main(): pass")
+        z.writestr("fireclaw_core/infra/vehicle_lab.py", "")
+        z.writestr("fireclaw_core/ros/ros1_lab.py", "")
+        z.writestr("fireclaw_core/infra/lab_exploration.py", "")
+        z.writestr("fireclaw_core/infra/remote_lab.py", "")
+        z.writestr("fireclaw_core/mission/station_lab.py", "")
+        z.writestr("fireclaw_core/mission/lab_contract.py", "")
+        z.writestr("fireclaw_core/mission/lab_mission.py", "")
+        z.writestr("fireclaw_core/ros/ros1_lab_planner.py", "")
         z.writestr("fireclaw_core/mission/mission_gateway_client.py", "")
         z.writestr("fireclaw_core/mission/plan_artifact.py", "")
         z.writestr("fireclaw_core/web_console/index.html", "<html></html>")
         z.writestr("fireclaw_core/web_console/style.css", "body {}")
         z.writestr("fireclaw_core/web_console/app.js", "console.log('ok')")
         z.writestr("fireclaw_core/resources/setup_templates/gazebo_turtlebot3.toml", "id='test'")
+        z.writestr("fireclaw_core/resources/setup_templates/real_robot.toml", "id='test'")
+        z.writestr("fireclaw_core/resources/setup_templates/real_ros1.yaml", "robot_id: test")
+        z.writestr("fireclaw_core/resources/setup_templates/real_robot_base.launch", "<launch/>")
         z.writestr(
             "fireclaw_core/resources/simulation_bundles/turtlebot3-burger-v1.json",
             json.dumps(catalog),

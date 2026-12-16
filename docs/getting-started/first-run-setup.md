@@ -272,4 +272,9 @@ fireclaw setup --mode real --profile /path/to/fireclaw.real.toml
 静态安全预检（`live=false`）通过后，向导将该配置设为当前 Profile。发现结果不会自动改写配置，向导也不会调用部署、启动车辆或运动接口。
 运行前须人工审查草稿并完成独立的 hardware-safety 验收。实机需要独立的配置文件。
 
-模型密钥继续通过受控环境变量提供。实机现场的安装、验收和服务启用步骤见 [运行时部署](../deployment/plugin-runtime-deployment.md)。
+实机需要用户确认或提供的两个核心外部文件，统一存放在可见标准目录 **`~/fireclaw/`**（与隐藏目录 `~/.fireclaw/` 的密钥和运行态隔离）：
+
+- **纯硬件底层启动文件**：`~/fireclaw/launch/robot_base.launch`（可通过 `./fireclaw setup --wizard-real` 自动生成包装入口，屏蔽原车自带 `move_base`/`amcl`）；
+- **场地地图文件**：`~/fireclaw/maps/<场地名>.yaml` 及配套 `.pgm`（自己拷贝的地图与自主探索插件生成的地图统一存放于此，暂无地图可在向导中先跳过）。
+
+模型密钥继续通过受控环境变量提供。实机现场的安装、验收和服务启用步骤见 [运行时部署](../deployment/plugin-runtime-deployment.md) 与 [小车与上位机接入指南](vehicle-pairing.md)。

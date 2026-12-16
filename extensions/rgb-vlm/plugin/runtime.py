@@ -53,6 +53,8 @@ class ObservationPolicy:
     max_frame_age_seconds: float = 3.0
     end_grace_seconds: float = 40.0
     failure_backoff_seconds: float = 30.0
+    real_observation_enabled: bool = False
+    real_depth_grounding_enabled: bool = False
     depth_grounding_enabled: bool = False
     depth_topic: str = "/camera/depth/image_raw"
     camera_info_topic: str = "/camera/depth/camera_info"
@@ -84,6 +86,8 @@ class ObservationPolicy:
             raise ValueError("unknown_rgb_vlm_config")
         policy = cls(**{key: value for key, value in config.items() if key in names})
         for bool_field in (
+            "real_observation_enabled",
+            "real_depth_grounding_enabled",
             "depth_grounding_enabled",
             "interaction_analysis_enabled",
             "dynamic_invalidation_enabled",
@@ -99,6 +103,7 @@ class ObservationPolicy:
             raise ValueError("invalid_observation_policy:map_frame")
         string_and_bool_fields = {
             "topic", "depth_topic", "camera_info_topic", "map_frame",
+            "real_observation_enabled", "real_depth_grounding_enabled",
             "depth_grounding_enabled", "interaction_analysis_enabled",
             "dynamic_invalidation_enabled", "keyframe_reinspection_enabled",
         }
@@ -377,7 +382,14 @@ class VisualObservationService:
         return bool(
             self.policy.depth_grounding_enabled
             and getattr(self.host, "depth_grounding_enabled", False)
-            and self.host.runtime_mode == "simulation"
+            and (
+                self.host.runtime_mode == "simulation"
+                or (
+                    self.host.runtime_mode == "real"
+                    and self.policy.real_observation_enabled
+                    and self.policy.real_depth_grounding_enabled
+                )
+            )
         )
 
     @property

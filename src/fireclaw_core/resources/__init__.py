@@ -19,6 +19,9 @@ __all__ = [
 
 _SETUP_TEMPLATE_FILES = {
     "gazebo_turtlebot3": "gazebo_turtlebot3.toml",
+    "real_robot": "real_robot.toml",
+    "real_ros1": "real_ros1.yaml",
+    "real_robot_base": "real_robot_base.launch",
 }
 
 _SIMULATION_BUNDLE_CATALOG_FILES = {

@@ -209,6 +209,22 @@ class MissionGatewayClient:
             },
         )
 
+    def revise_mission(
+        self,
+        mission_id: str,
+        *,
+        execution_event: Mapping[str, Any] | None = None,
+        target_robot: str | None = None,
+    ) -> dict[str, Any]:
+        """Request a revised sealed-plan preview from an execution event."""
+
+        body: dict[str, Any] = {"mission_id": mission_id}
+        if execution_event is not None:
+            body["execution_event"] = dict(execution_event)
+        if target_robot is not None:
+            body["target_robot"] = target_robot
+        return self._post("/plan-mission/revise", body)
+
     def confirm_plan(
         self,
         preview: Mapping[str, Any],

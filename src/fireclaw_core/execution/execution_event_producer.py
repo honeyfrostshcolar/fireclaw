@@ -132,15 +132,27 @@ def _failure_reason(
             else FailureCategory(str(declared))
         )
     except (TypeError, ValueError):
-        return (
-            LocalFailureReason.from_robot_result(
-                status=str(output.get("status") or step.status),
-                error=step.error,
+        error_code = str(output.get("error_code") or "").strip().lower()
+        goal_status_text = str(output.get("goal_status_text") or "").strip()
+        inferred_error = step.error or goal_status_text or None
+        reason = LocalFailureReason.from_robot_result(
+            status=str(output.get("status") or step.status),
+            error=inferred_error,
+            action=action,
+            robot_id=robot_id,
+        )
+        if (
+            reason.category == FailureCategory.ACTION_FAILED
+            and error_code in {"move_base_aborted", "move_base_rejected"}
+        ):
+            reason = LocalFailureReason(
+                category=FailureCategory.TARGET_UNREACHABLE,
+                message=inferred_error or f"{action} aborted ({error_code})",
+                retryable=False,
                 action=action,
                 robot_id=robot_id,
-            ),
-            "local_failure_inference",
-        )
+            )
+        return reason, "local_failure_inference"
     declared_retryable = (
         declared_reason.get("retryable")
         if isinstance(declared_reason, dict)

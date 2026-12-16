@@ -1,16 +1,17 @@
 {
   "id": "fireclaw.exploration.explore-lite",
   "name": "Explore Lite autonomous exploration",
-  "version": "0.1.0",
-  "description": "Bounded single-robot frontier exploration and live map export in ROS1 Gazebo.",
+  "version": "0.2.0",
+  "description": "Bounded single-robot frontier exploration and live map export in ROS1 simulation or real robots.",
   "api_version": "1",
   "entrypoint": "plugin/entrypoint.py",
+  "runtime": "runtime/fireclaw.runtime.json",
   "trust_level": "trusted",
   "enabled_by_default": false,
   "hardware_requirements": {
     "explore_unknown_area": {
       "runtime": "gmapping + explore_lite + move_base",
-      "modes": ["simulation"],
+      "modes": ["simulation", "real"],
       "signals": ["laser_scan", "odometry", "navigation_status"],
       "map": "online_grid",
       "map_publisher": "/slam_gmapping",
@@ -24,7 +25,16 @@
     "additionalProperties": false,
     "properties": {
       "enabled": {"type": "boolean", "default": false},
-      "output_dir": {"type": "string", "minLength": 1, "default": "exploration-maps"}
+      "real_exploration_enabled": {"type": "boolean", "default": false},
+      "output_dir": {"type": "string", "minLength": 1, "default": "~/fireclaw/maps"},
+      "scan_topic": {"type": "string", "minLength": 1, "default": "/scan"},
+      "odom_topic": {"type": "string", "minLength": 1, "default": "/odom"},
+      "map_topic": {"type": "string", "minLength": 1, "default": "/map"},
+      "cmd_vel_topic": {"type": "string", "minLength": 1, "default": "/cmd_vel"},
+      "map_frame": {"type": "string", "minLength": 1, "default": "map"},
+      "base_frame": {"type": "string", "minLength": 1, "default": "base_footprint"},
+      "planner_frequency": {"type": "number", "minimum": 0.1, "maximum": 5.0, "default": 0.5},
+      "progress_timeout": {"type": "number", "minimum": 5.0, "maximum": 120.0, "default": 20.0}
     }
   }
 }

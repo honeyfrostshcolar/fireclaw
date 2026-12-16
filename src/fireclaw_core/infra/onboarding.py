@@ -82,7 +82,7 @@ class Onboarding:
     def welcome(self) -> int:
         print("\n欢迎使用 FireClaw\n\n先选择这台电脑的用途。两台设备可以分开安装。")
         print("  1. 仿真电脑　体验 Gazebo（需要另备仿真资源）")
-        print("  2. 小车车端　检查硬件 → 开启只读通信 → 等待上位机")
+        print("  2. 小车车端　实车引导配置（底盘/雷达/地图/AI） → 开启只读配对")
         print("  3. 上位机　　设置 AI → 配对小车 → 进入主界面（前两步可跳过）")
         print("\n单独设置　4. AI 模型　5. 设备管理　6. 系统诊断　0. 退出")
         if self.connection.is_file():
@@ -104,7 +104,7 @@ class Onboarding:
         return main(argv)
 
     def vehicle(self) -> int:
-        print("\n小车车端　保持车辆静止。只查看状态，不控制底盘，不需要模型密钥。")
+        print("\n小车车端　引导完成实车与 AI 配置并执行预检后开启只读通信（安全默认 dry_run = true）。")
         if self.local:
             print("本机测试模式，仅允许本机配对。")
         return self.command("setup", "--vehicle-link")

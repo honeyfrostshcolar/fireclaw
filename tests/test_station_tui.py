@@ -209,3 +209,38 @@ def test_real_screen_title_and_secret_filter(tmp_path, requests):
             assert list(tui._operator_history.get_strings()) == ["hello"]
         finally:
             tui.stop()
+
+
+def test_lab_screen_interrupt_clears_typed_text_and_leaves_session(tmp_path, requests, monkeypatch):
+    from fireclaw_core.mission import lab_contract, station_lab
+    from fireclaw_core.mission.tui.station import StationConsole
+
+    calls = []
+
+    def call(action):
+        calls.append(action)
+        if action == "join":
+            return {"robot_id": "1", "label": "TEST", "protocol": lab_contract.PROTOCOL}
+        return {"phase": "ready"}
+
+    tty = SimpleNamespace(isatty=lambda: True)
+    monkeypatch.setattr(station_lab, "sys", SimpleNamespace(stdin=tty, stdout=tty))
+    monkeypatch.setattr(station_setup, "load_station_connection", lambda *args, **kwargs: object())
+    monkeypatch.setattr(station_lab, "StationLabClient", lambda _: SimpleNamespace(call=call))
+    console = StationConsole(guide(tmp_path), StationChat(MODEL, tmp_path), plain=True)
+    with create_pipe_input() as pipe:
+        tui = StationTui("fixture", console.observer, console.chat, input=pipe, output=DummyOutput())
+        console.tui = tui
+        tui.start()
+        fallback = Timer(4, pipe.send_text, ("/back\r",))
+        try:
+            fallback.start()
+            Timer(.2, pipe.send_text, ("未提交的任务\x03",)).start()
+            assert console.command("/lab") is None
+            assert calls == ["join", "status", "leave"]
+            assert not tui.lab_active and not requests and not tui.buffer.text
+            assert not list(tui._operator_history.get_strings())
+            assert "已中断实验" in str(tui.transcript(100))
+        finally:
+            fallback.cancel()
+            tui.stop()

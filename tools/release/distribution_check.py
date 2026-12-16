@@ -23,15 +23,43 @@ WHEEL_UNPACKED_SIZE_BUDGET_BYTES = 16 * 1024 * 1024
 MAX_WHEEL_MEMBERS = 10_000
 MAX_WHEEL_METADATA_BYTES = 1024 * 1024
 
+REQUIRED_CURRICULUM_FILES = [
+    "fireclaw_core/infra/lab_navigation.py",
+    "fireclaw_core/mission/station_curriculum.py",
+    "fireclaw_core/evaluation/context_grading.py",
+    "fireclaw_core/evaluation/field_curriculum.py",
+    "fireclaw_core/evaluation/field_ablation.py",
+    "fireclaw_core/evaluation/field_decisions.py",
+    "fireclaw_core/evaluation/field_exploration.py",
+    "fireclaw_core/resources/curriculum/__init__.py",
+    "fireclaw_core/resources/curriculum/contexts.json",
+    "fireclaw_core/resources/curriculum/fixtures_level7.json",
+    *(f"fireclaw_core/resources/curriculum/level{n}_cases.json" for n in range(1, 10)),
+    *(f"fireclaw_core/resources/curriculum/plugin/{name}.py" for name in (
+        "depth_grounding", "interaction_analyzer", "keyframe_inspector", "visibility_invalidation")),
+]
+
 REQUIRED_WHEEL_FILES = [
+    *REQUIRED_CURRICULUM_FILES,
     "fireclaw_core/__init__.py",
     "fireclaw_core/__main__.py",
+    "fireclaw_core/infra/vehicle_lab.py",
+    "fireclaw_core/ros/ros1_lab.py",
+    "fireclaw_core/infra/lab_exploration.py",
+    "fireclaw_core/infra/remote_lab.py",
+    "fireclaw_core/mission/station_lab.py",
+    "fireclaw_core/mission/lab_contract.py",
+    "fireclaw_core/mission/lab_mission.py",
+    "fireclaw_core/ros/ros1_lab_planner.py",
     "fireclaw_core/mission/mission_gateway_client.py",
     "fireclaw_core/mission/plan_artifact.py",
     "fireclaw_core/web_console/index.html",
     "fireclaw_core/web_console/style.css",
     "fireclaw_core/web_console/app.js",
     "fireclaw_core/resources/setup_templates/gazebo_turtlebot3.toml",
+    "fireclaw_core/resources/setup_templates/real_robot.toml",
+    "fireclaw_core/resources/setup_templates/real_ros1.yaml",
+    "fireclaw_core/resources/setup_templates/real_robot_base.launch",
     "fireclaw_core/resources/simulation_bundles/turtlebot3-burger-v1.json",
 ]
 

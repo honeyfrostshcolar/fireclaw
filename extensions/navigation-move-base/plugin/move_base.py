@@ -740,6 +740,13 @@ class Ros1MoveBaseBackend:
         error_code = _ACTION_FAILURE_CODES.get(state)
         if error_code is not None:
             result["error_code"] = error_code
+        if state in _ACTION_FAILURE_CODES:
+            result["failure_category"] = "target_unreachable"
+            result["error"] = (
+                goal_status_text
+                or f"Navigation goal {status} ({error_code})."
+            )
+            result["timestamp"] = datetime.now(timezone.utc).isoformat()
         return result
 
     def _cancel_goal_and_wait(

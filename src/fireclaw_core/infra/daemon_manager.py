@@ -265,12 +265,22 @@ class DaemonRuntimeManager:
         # Real-robot hardware safety preflight check
         if deployment.mode == "real":
             preflight, _ = run_hardware_safety_preflight(resolved_profile, live=False)
-            checks_passed = preflight.get("status") == "passed" if "status" in preflight else preflight.get("passed", True)
-            if not checks_passed:
+            if preflight.get("status") != "prepared":
+                checks = preflight.get("checks")
+                failed = [
+                    str(item.get("id", "unknown"))
+                    for item in checks
+                    if isinstance(item, Mapping)
+                    and item.get("status") not in {"pass", "expected"}
+                ] if isinstance(checks, list) else []
+                failed_text = ", ".join(failed) if failed else "unknown"
                 raise FireClawDaemonError(
-                    "Real robot hardware safety preflight failed.",
+                    f"Real robot hardware safety preflight failed: {failed_text}.",
                     code="hardware_safety_preflight_blocked",
-                    operator_action="运行 fireclaw hardware-safety preflight 排查安全预检项。",
+                    operator_action=(
+                        "运行 fireclaw hardware-safety preflight 查看失败项的具体原因；"
+                        "按实际硬件接口修正配置，不要填写虚假状态。"
+                    ),
                 )
 
         # Idempotency check: already running?

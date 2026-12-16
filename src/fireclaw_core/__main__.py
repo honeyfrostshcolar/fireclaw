@@ -10,7 +10,7 @@ KNOWN_SUBCOMMANDS = {
     "security-audit", "serve", "mission", "robot-gateway", "robot-profile",
     "profile", "deploy", "status", "doctor", "recover", "hardware-safety",
     "fault-test", "setup", "station", "start", "stop", "open", "help", "errors",
-    "onboard", "ai", "tui", "devices", "diagnose",
+    "onboard", "ai", "tui", "devices", "diagnose", "lab",
 }
 
 

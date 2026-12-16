@@ -136,7 +136,7 @@ class Ros1RgbSource:
 
 
 class Ros1RgbdSource:
-    """Opt-in RGB + aligned depth + CameraInfo + TF adapter for simulation."""
+    """Opt-in RGB + aligned depth + CameraInfo + TF adapter."""
 
     def __init__(
         self,
@@ -146,6 +146,8 @@ class Ros1RgbdSource:
         map_frame: str,
         sample_interval: float,
         max_bytes: int,
+        *,
+        allow_latest_tf_fallback: bool = True,
     ) -> None:
         self.topic = topic
         self.depth_topic = depth_topic
@@ -153,6 +155,7 @@ class Ros1RgbdSource:
         self.map_frame = map_frame
         self.sample_interval = sample_interval
         self.max_bytes = max_bytes
+        self.allow_latest_tf_fallback = bool(allow_latest_tf_fallback)
         self._rgb_sub: Any = None
         self._depth_sub: Any = None
         self._info_sub: Any = None
@@ -231,7 +234,8 @@ class Ros1RgbdSource:
                 rospy,
                 raw_source_frame=rgb.frame_id,
                 sensor_stamp=rgb.sensor_stamp,
-                allow_latest_fallback=True,
+                allow_latest_fallback=self.allow_latest_tf_fallback,
+                missing_error="missing_camera_transform",
             )
             depth_to_map: RigidTransform3D | None = None
             if (
@@ -247,6 +251,7 @@ class Ros1RgbdSource:
                     raw_source_frame=(depth.frame_id or rgb.frame_id),
                     sensor_stamp=depth.sensor_stamp,
                     allow_latest_fallback=False,
+                    missing_error="missing_depth_transform",
                 )
             consumer(
                 RgbdSample(
@@ -279,11 +284,12 @@ class Ros1RgbdSource:
         raw_source_frame: str,
         sensor_stamp: float,
         allow_latest_fallback: bool,
+        missing_error: str = "missing_camera_transform",
     ) -> tuple[RigidTransform3D | None, float | None, str | None, bool]:
         source_frame = (raw_source_frame or "").lstrip("/")
         target_frame = self.map_frame.lstrip("/")
         if not source_frame or not target_frame or self._tf_buffer is None:
-            return None, None, "missing_camera_transform", False
+            return None, None, missing_error, False
         try:
             transform = None
             used_fallback = False
@@ -299,7 +305,7 @@ class Ros1RgbdSource:
                     transform = None
             if transform is None:
                 if not allow_latest_fallback:
-                    return None, None, "missing_depth_transform", False
+                    return None, None, missing_error, False
                 used_fallback = True
                 transform = self._tf_buffer.lookup_transform(
                     target_frame,

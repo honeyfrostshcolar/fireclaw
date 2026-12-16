@@ -1,0 +1,11 @@
+# FireClaw core ROS1 adapter config draft
+robot_id: {{ROBOT_ID}}
+namespace: {{ROS1_NAMESPACE}}
+transport:
+  enabled: true
+  wait_for_server_seconds: 10.0
+  wait_for_result_seconds: 360.0
+emergency_stop:
+  interface: service
+  name: "/emergency_stop"
+  type: "std_srvs/Trigger"

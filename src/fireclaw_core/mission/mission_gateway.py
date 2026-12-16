@@ -42,6 +42,7 @@ from fireclaw_core.monitoring.stream_events import EventBus, StreamEvent, Teleme
 
 from fireclaw_core.gateway.control import OperatorContext
 from fireclaw_core.devtools.fleet_doctor import FleetDoctor
+from fireclaw_core.mission.execution_event import MissionExecutionEvent
 from fireclaw_core.mission.mission_agent import MissionAgent
 from fireclaw_core.mission.conversation import (
     ConversationHistory,
@@ -84,7 +85,11 @@ from fireclaw_core.mission.mission_run import (
     RUN_TERMINAL_STATUSES,
     MissionRunManager,
 )
-from fireclaw_core.mission.task_graph import task_graph_from_mission_plan
+from fireclaw_core.mission.task_graph import (
+    MissionTaskGraph,
+    mission_plan_from_task_graph,
+    task_graph_from_mission_plan,
+)
 from fireclaw_core.memory.reconciliation import (
     EmbodiedMemoryReconciler,
     ReplicationBatch,
@@ -1080,130 +1085,20 @@ class MissionGateway:
                     "canonical_plan_command_mismatch",
                     "Canonical Planner changed the authenticated dialogue binding.",
                 )
-            memory_grounded_targets = self.mission_agent._memory_grounded_targets(
-                dialogue.mission_id, operator,
-            )
-            target_binding_state = _target_binding_state_from_readiness_snapshot(
-                snapshot,
-                registry=self.registry,
-                memory_grounded_targets=memory_grounded_targets,
-            )
-            relative_binding_started = time.monotonic()
-            bound_plan = bind_relative_target_yaws(
-                plan,
-                state_snapshot=target_binding_state,
-            )
-            bound_target_count = sum(
-                old.target != new.target
-                for old, new in zip(plan.subtasks, bound_plan.subtasks)
-            )
-            emit_stage(
-                "relative_target_binding",
-                relative_binding_started,
-                details={"bound_target_count": bound_target_count},
-            )
-            plan = bound_plan
-            robot_ids = sorted({
-                subtask.robot_id for subtask in plan.subtasks
-            })
-            if requested_robot is not None and robot_ids != [requested_robot]:
-                raise PlanArtifactError(
-                    "canonical_plan_robot_mismatch",
-                    "Canonical Planner changed the requested robot binding.",
+            plan, robot_ids, risk_level, approvals, issued, steps, bound_target_count = (
+                self._validate_and_seal_preview(
+                    plan=plan,
+                    mission_id=dialogue.mission_id,
+                    preview_session_id=dialogue.session_id,
+                    preview_graph_id=f"sealed-preview:{dialogue.session_id}",
+                    operator=operator,
+                    snapshot=snapshot,
+                    identity=identity,
+                    requested_robot=requested_robot,
+                    emit_stage=emit_stage,
                 )
-            preview_graph = task_graph_from_mission_plan(
-                plan,
-                mission_id=dialogue.mission_id,
-                plan_id=f"sealed-preview:{dialogue.session_id}",
-            )
-            target_binding_errors = validate_plan_target_binding(
-                plan,
-                state_snapshot=target_binding_state,
-                task_type_registry=self.mission_agent.task_type_registry,
-            )
-            if target_binding_errors:
-                raise PlanArtifactError(
-                    "canonical_plan_target_unbound",
-                    "导航目标没有绑定到操作员明确给出的坐标或朝向；"
-                    "请提供 map 坐标 (x, y)，系统不会猜测目标点。",
-                )
-            errors = [
-                *validate_plan_2d(plan, task_type_registry=self.mission_agent.task_type_registry),
-                *MissionPlanValidator().validate(
-                    plan,
-                    self.registry,
-                    task_graph=preview_graph,
-                ),
-            ]
-            if errors:
-                raise PlanArtifactError(
-                    "canonical_plan_invalid",
-                    "Canonical Mission Plan failed deterministic validation: "
-                    + "; ".join(errors),
-                )
-            sealing_started = time.monotonic()
-            readiness_binding = build_readiness_binding(
-                snapshot,
-                robot_ids=robot_ids,
-            )
-            # Preview has no physical side effect. Bind the full admission
-            # revision, but defer the fleet-wide dispatch gate until the
-            # operator confirms the sealed artifact.
-            require_dispatchable_readiness(
-                readiness_binding,
-                require_admission=False,
-            )
-            risk_level = assess_plan_risk(
-                plan,
-                runtime_mode=str(identity.runtime_mode),
-            )
-            approvals = required_plan_approvals(
-                risk_level,
-                runtime_mode=str(identity.runtime_mode),
-            )
-            issued = self.plan_artifact_store.issue(
-                plan,
-                operator_id=operator_id,
-                session_id=dialogue.session_id,
-                robot_ids=robot_ids,
-                runtime_epoch=self.runtime_epoch,
-                runtime_mode=str(identity.runtime_mode),
-                profile_revision=str(identity.profile_revision),
-                readiness_revision=readiness_binding.revision,
-                risk_level=risk_level,
-                required_approvals=approvals,
-                ttl_seconds=self.plan_artifact_ttl_seconds,
             )
             artifact = issued.to_public_dict()
-            steps = [
-                {
-                    "index": index,
-                    "node_id": subtask.node_id or f"task-{index}",
-                    "robot_id": subtask.robot_id,
-                    "command": subtask.command,
-                    "capability_required": subtask.capability_required,
-                    "execution_group": subtask.execution_group,
-                    "target": (
-                        dict(subtask.target)
-                        if isinstance(subtask.target, dict)
-                        else None
-                    ),
-                    "risk_level": (
-                        subtask.completion_contract.get("risk_level")
-                        if isinstance(subtask.completion_contract, dict)
-                        else None
-                    ) or risk_level,
-                }
-                for index, subtask in enumerate(plan.subtasks, start=1)
-            ]
-            emit_stage(
-                "plan_artifact_seal",
-                sealing_started,
-                details={
-                    "subtask_count": len(plan.subtasks),
-                    "risk_level": risk_level,
-                },
-            )
             return with_timing({
                 "status": "preview_ready",
                 "message": planning_result.message,
@@ -1255,6 +1150,339 @@ class MissionGateway:
                         "Planning dialogue was already superseded or removed",
                         exc_info=True,
                     )
+
+    def _validate_and_seal_preview(
+        self,
+        *,
+        plan: Any,
+        mission_id: str,
+        preview_session_id: str,
+        preview_graph_id: str,
+        operator: OperatorContext | None,
+        snapshot: Any,
+        identity: GatewayRuntimeIdentity,
+        requested_robot: str | None = None,
+        preview_graph: MissionTaskGraph | None = None,
+        emit_stage: Callable[..., None] | None = None,
+    ) -> tuple[Any, list[str], str, list[str], Any, list[dict[str, Any]], int]:
+        operator_id = _operator_id(operator)
+        memory_grounded_targets = self.mission_agent._memory_grounded_targets(
+            mission_id, operator,
+        )
+        target_binding_state = _target_binding_state_from_readiness_snapshot(
+            snapshot,
+            registry=self.registry,
+            memory_grounded_targets=memory_grounded_targets,
+        )
+        relative_binding_started = time.monotonic()
+        bound_plan = bind_relative_target_yaws(
+            plan,
+            state_snapshot=target_binding_state,
+        )
+        bound_target_count = sum(
+            old.target != new.target
+            for old, new in zip(plan.subtasks, bound_plan.subtasks)
+        )
+        if emit_stage is not None:
+            emit_stage(
+                "relative_target_binding",
+                relative_binding_started,
+                details={"bound_target_count": bound_target_count},
+            )
+        plan = bound_plan
+        robot_ids = sorted({
+            subtask.robot_id for subtask in plan.subtasks
+        })
+        if requested_robot is not None and robot_ids != [requested_robot]:
+            raise PlanArtifactError(
+                "canonical_plan_robot_mismatch",
+                "Canonical Planner changed the requested robot binding.",
+            )
+        graph_for_validation = preview_graph or task_graph_from_mission_plan(
+            plan,
+            mission_id=mission_id,
+            plan_id=preview_graph_id,
+        )
+        target_binding_errors = validate_plan_target_binding(
+            plan,
+            state_snapshot=target_binding_state,
+            task_type_registry=self.mission_agent.task_type_registry,
+        )
+        if target_binding_errors:
+            raise PlanArtifactError(
+                "canonical_plan_target_unbound",
+                "导航目标没有绑定到操作员明确给出的坐标或朝向；"
+                "请提供 map 坐标 (x, y)，系统不会猜测目标点。",
+            )
+        errors = [
+            *validate_plan_2d(plan, task_type_registry=self.mission_agent.task_type_registry),
+            *MissionPlanValidator().validate(
+                plan,
+                self.registry,
+                task_graph=graph_for_validation,
+            ),
+        ]
+        if errors:
+            raise PlanArtifactError(
+                "canonical_plan_invalid",
+                "Canonical Mission Plan failed deterministic validation: "
+                + "; ".join(errors),
+            )
+        sealing_started = time.monotonic()
+        readiness_binding = build_readiness_binding(
+            snapshot,
+            robot_ids=robot_ids,
+        )
+        # Preview has no physical side effect. Bind the full admission
+        # revision, but defer the fleet-wide dispatch gate until the
+        # operator confirms the sealed artifact.
+        require_dispatchable_readiness(
+            readiness_binding,
+            require_admission=False,
+        )
+        risk_level = assess_plan_risk(
+            plan,
+            runtime_mode=str(identity.runtime_mode),
+        )
+        approvals = required_plan_approvals(
+            risk_level,
+            runtime_mode=str(identity.runtime_mode),
+        )
+        issued = self.plan_artifact_store.issue(
+            plan,
+            operator_id=operator_id,
+            session_id=preview_session_id,
+            robot_ids=robot_ids,
+            runtime_epoch=self.runtime_epoch,
+            runtime_mode=str(identity.runtime_mode),
+            profile_revision=str(identity.profile_revision),
+            readiness_revision=readiness_binding.revision,
+            risk_level=risk_level,
+            required_approvals=approvals,
+            ttl_seconds=self.plan_artifact_ttl_seconds,
+        )
+        steps = [
+            {
+                "index": index,
+                "node_id": subtask.node_id or f"task-{index}",
+                "robot_id": subtask.robot_id,
+                "command": subtask.command,
+                "capability_required": subtask.capability_required,
+                "execution_group": subtask.execution_group,
+                "target": (
+                    dict(subtask.target)
+                    if isinstance(subtask.target, dict)
+                    else None
+                ),
+                "risk_level": (
+                    subtask.completion_contract.get("risk_level")
+                    if isinstance(subtask.completion_contract, dict)
+                    else None
+                ) or risk_level,
+            }
+            for index, subtask in enumerate(plan.subtasks, start=1)
+        ]
+        if emit_stage is not None:
+            emit_stage(
+                "plan_artifact_seal",
+                sealing_started,
+                details={
+                    "subtask_count": len(plan.subtasks),
+                    "risk_level": risk_level,
+                },
+            )
+        return plan, robot_ids, risk_level, approvals, issued, steps, bound_target_count
+
+    def _extract_mission_execution_event(
+        self,
+        mission_id: str,
+        payload: dict[str, Any],
+    ) -> MissionExecutionEvent:
+        raw_event = payload.get("execution_event")
+        if raw_event is None:
+            raw_event = payload.get("invalidation_event")
+        if raw_event is not None:
+            if not isinstance(raw_event, dict):
+                raise PlanArtifactError(
+                    "plan_revision_payload_invalid",
+                    "execution_event must be a JSON object.",
+                )
+            try:
+                event = MissionExecutionEvent.from_dict(raw_event)
+            except (TypeError, ValueError) as exc:
+                raise PlanArtifactError(
+                    "plan_revision_payload_invalid",
+                    f"Invalid execution_event: {exc}",
+                ) from exc
+            if event.mission_id != mission_id:
+                raise PlanArtifactError(
+                    "plan_revision_event_mismatch",
+                    "Execution event mission_id does not match requested mission.",
+                )
+            return event
+
+        candidates: list[dict[str, Any]] = []
+        run_record = self.mission_run_manager.get(mission_id)
+        if isinstance(run_record, dict):
+            run_result = run_record.get("result")
+            if isinstance(run_result, dict):
+                plan_rev = run_result.get("plan_revision")
+                if isinstance(plan_rev, dict) and isinstance(plan_rev.get("event"), dict):
+                    candidates.append(plan_rev["event"])
+                for group in run_result.get("group_results") or ():
+                    if not isinstance(group, dict):
+                        continue
+                    for rev_item in group.get("revision_results") or ():
+                        if isinstance(rev_item, dict) and isinstance(rev_item.get("event"), dict):
+                            candidates.append(rev_item["event"])
+                    for terminal in group.get("terminal_states") or ():
+                        if isinstance(terminal, dict) and isinstance(terminal.get("invalidation_event"), dict):
+                            candidates.append(terminal["invalidation_event"])
+
+        trace = self.mission_agent.mission_trace(mission_id)
+        for subtask in trace.get("subtasks", []):
+            if not isinstance(subtask, dict):
+                continue
+            if isinstance(subtask.get("invalidation_event"), dict):
+                candidates.append(subtask["invalidation_event"])
+            robot_trace = subtask.get("robot_trace")
+            if isinstance(robot_trace, dict):
+                if isinstance(robot_trace.get("invalidation_event"), dict):
+                    candidates.append(robot_trace["invalidation_event"])
+                trace_result = robot_trace.get("result")
+                if isinstance(trace_result, dict) and isinstance(trace_result.get("invalidation_event"), dict):
+                    candidates.append(trace_result["invalidation_event"])
+
+        for candidate in candidates:
+            try:
+                event = MissionExecutionEvent.from_dict(candidate)
+            except (TypeError, ValueError):
+                continue
+            if event.mission_id == mission_id:
+                return event
+
+        raise PlanArtifactError(
+            "plan_revision_event_missing",
+            "No authoritative execution event was found for this mission.",
+        )
+
+    def revise_plan(
+        self,
+        payload: dict[str, Any],
+        *,
+        operator: OperatorContext | None = None,
+    ) -> dict[str, Any]:
+        """Generate a new sealed-plan preview from an execution event."""
+
+        mission_id = _required_payload_string(payload, "mission_id")
+        target_robot = _optional_string(payload, "target_robot")
+        event = self._extract_mission_execution_event(mission_id, payload)
+        identity = self._require_authoritative_runtime_identity()
+        self._require_current_profile_revision(identity.profile_revision)
+        snapshot = self._current_plan_readiness()
+        ready_robot_ids = _fresh_online_robot_ids(snapshot)
+        self._sync_world_memory_for_preview_best_effort(
+            mission_id,
+            ready_robot_ids=ready_robot_ids,
+        )
+        revision_result = self.mission_agent.handle_execution_event(
+            event,
+            operator=operator,
+        )
+        revision_status = str(revision_result.get("status") or "blocked")
+        raw_graph = revision_result.get("revised_task_graph")
+        if revision_status != "revised" or not isinstance(raw_graph, dict):
+            decision = (
+                revision_result.get("decision")
+                if isinstance(revision_result.get("decision"), dict)
+                else {}
+            )
+            return {
+                "status": revision_status,
+                "preview_created": False,
+                "mission_id": mission_id,
+                "message": str(
+                    revision_result.get("message")
+                    or "Execution event did not produce a revised mission plan."
+                ),
+                "reason_code": decision.get("reason_code"),
+                "event": event.to_dict(),
+                "plan_revision": revision_result,
+            }
+
+        revised_graph = MissionTaskGraph.from_dict(raw_graph)
+        revised_plan = mission_plan_from_task_graph(revised_graph)
+        preview_session_id = f"rev-{uuid4().hex[:12]}"
+        plan, robot_ids, risk_level, approvals, issued, steps, _ = (
+            self._validate_and_seal_preview(
+                plan=revised_plan,
+                mission_id=mission_id,
+                preview_session_id=preview_session_id,
+                preview_graph_id=revised_graph.plan_id,
+                operator=operator,
+                snapshot=snapshot,
+                identity=identity,
+                requested_robot=target_robot,
+                preview_graph=revised_graph,
+            )
+        )
+        artifact = issued.to_public_dict()
+        self.publish_event(
+            "mission.plan_revised",
+            "mission-gateway",
+            mission_id=mission_id,
+            payload={
+                "plan_artifact_id": issued.record.artifact_id,
+                "plan_digest": issued.record.plan_digest,
+                "plan_revision": revised_graph.revision,
+                "supersedes_plan_id": revised_graph.supersedes_plan_id,
+                "invalidation_evidence_ids": list(revised_graph.invalidation_evidence_ids),
+                "event_id": event.event_id,
+                "event_type": event.event_type,
+                "revision_memory_event_id": revision_result.get("revision_memory_event_id"),
+            },
+        )
+        deliberation = (
+            revision_result.get("deliberation")
+            if isinstance(revision_result.get("deliberation"), dict)
+            else {}
+        )
+        return {
+            "status": "preview_ready",
+            "revision_status": "revised",
+            "message": str(
+                revision_result.get("message")
+                or "Revised mission plan preview generated from execution event."
+            ),
+            "preview_created": True,
+            "mission_id": mission_id,
+            "task_description": plan.command,
+            "planning_session_id": preview_session_id,
+            "intent": plan.intent,
+            "target_robot": robot_ids[0] if len(robot_ids) == 1 else None,
+            "robot_ids": robot_ids,
+            "steps": steps,
+            "risk_level": risk_level,
+            "plan": plan.to_dict(),
+            "plan_artifact": artifact,
+            "artifact_id": issued.record.artifact_id,
+            "plan_token": issued.token,
+            "plan_digest": issued.record.plan_digest,
+            "binding_digest": issued.record.binding_digest,
+            "status_version": issued.record.status_version,
+            "session_id": issued.record.session_id,
+            "profile_revision": issued.record.profile_revision,
+            "readiness_revision": issued.record.readiness_revision,
+            "required_approvals": approvals,
+            "expires_at": issued.record.expires_at,
+            "plan_revision_number": revised_graph.revision,
+            "supersedes_plan_id": revised_graph.supersedes_plan_id,
+            "invalidation_evidence_ids": list(revised_graph.invalidation_evidence_ids),
+            "revision_memory_event_id": revision_result.get("revision_memory_event_id"),
+            "execution_event": event.to_dict(),
+            "deliberation_attempts": list(deliberation.get("attempts") or []),
+            "deliberation_observations": list(deliberation.get("observations") or []),
+        }
 
     def confirm_plan(
         self,
@@ -3382,6 +3610,27 @@ class MissionGateway:
                 )
                 return
 
+            if path == "/plan-mission/revise":
+                allowed = {"mission_id", "execution_event", "invalidation_event", "target_robot"}
+                unknown = sorted(set(payload) - allowed)
+                if unknown:
+                    raise PlanArtifactError(
+                        "plan_revision_payload_invalid",
+                        "Revision payload contains unsupported fields: "
+                        + ", ".join(unknown),
+                    )
+                result = self.revise_plan(payload, operator=operator)
+                self._write_json(
+                    handler,
+                    (
+                        HTTPStatus.OK
+                        if result.get("status") in {"preview_ready", "retained", "retry_allowed"}
+                        else HTTPStatus.UNPROCESSABLE_ENTITY
+                    ),
+                    result,
+                )
+                return
+
             if path == "/plan-mission/confirm":
                 result = self.confirm_plan(payload, operator=operator)
                 self._write_json(handler, HTTPStatus.ACCEPTED, result)
@@ -4262,6 +4511,7 @@ def _plan_artifact_http_status(code: str) -> HTTPStatus:
         "planning_dialogue_payload_invalid",
         "plan_confirmation_payload_invalid",
         "plan_confirmation_required",
+        "plan_revision_payload_invalid",
         "plan_binding_invalid",
         "plan_robot_mismatch",
         "plan_ttl_invalid",

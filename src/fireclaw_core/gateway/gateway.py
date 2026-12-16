@@ -710,15 +710,20 @@ class FireClawGateway:
         return services
 
     def _visual_depth_grounding_enabled(self) -> bool:
-        if self.config.embodied_runtime_mode != "simulation":
+        mode = self.config.embodied_runtime_mode
+        if mode not in {"simulation", "real"}:
             return False
         plugin_cfg = self.config.plugin_configs.get("fireclaw.perception.rgb-vlm")
         if not isinstance(plugin_cfg, Mapping):
             return False
-        return (
-            plugin_cfg.get("enabled") is True
-            and plugin_cfg.get("depth_grounding_enabled") is True
-        )
+        if plugin_cfg.get("enabled") is not True or plugin_cfg.get("depth_grounding_enabled") is not True:
+            return False
+        if mode == "real":
+            return (
+                plugin_cfg.get("real_observation_enabled") is True
+                and plugin_cfg.get("real_depth_grounding_enabled") is True
+            )
+        return True
 
     def _observation_completion_timeout(self) -> float:
         return min(60.0, self.config.robot_agent_provider_timeout_seconds)

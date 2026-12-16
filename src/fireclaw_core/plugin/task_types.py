@@ -27,6 +27,7 @@ def task_type_registry_from_host(host=None):
             default_timeout_seconds=spec.timeout_seconds, recovery_policy=spec.recovery_policy,
             risk_level=spec.risk_level, description=spec.description,
             reference_pose_parameter=spec.reference_pose_parameter,
+            parameters_only=spec.parameters_only,
             parameters_schema=deepcopy(spec.parameters_schema)))
         owners[spec.task_type] = item.owner_plugin_id
     for item in host.contributions('service'):

@@ -1,0 +1,1 @@
+../../../../../extensions/rgb-vlm/plugin/keyframe_inspector.py

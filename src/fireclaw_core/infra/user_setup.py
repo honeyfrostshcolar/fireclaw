@@ -619,6 +619,26 @@ def _auto_vehicle_setup(runtime_root: str | Path | None) -> dict[str, Any]:
     }
 
 
+def _write_real_draft_summary(result: Mapping[str, Any], *, out: TextIO) -> None:
+    auto = result["auto_filled"]
+    status_line = (
+        "已结合当前 ROS 1 实时探测生成实机配置草稿"
+        if result.get("ros1_online")
+        else "未检测到在线 ROS 1，已按默认占位生成实机配置草稿"
+    )
+    print(f"\n{status_line}（安全默认：dry_run = true，profile_reviewed = false）", file=out)
+    print(f"  主配置文件    {result['profile_path']}", file=out)
+    print(f"  Core ROS1     {result['ros1_config_path']}", file=out)
+    print(f"  人工核对清单  {result['checklist_path']}", file=out)
+    print(
+        f"  已识别/默认   ROS {auto['ros_distro']} | scan={auto['scan_topic']} ({auto['scan_frame']})"
+        f" | odom={auto['odom_topic']} ({auto['odom_frame']}->{auto['base_frame']})"
+        f" | cmd_vel={auto['cmd_vel_topic']}",
+        file=out,
+    )
+    print("  仍需人工填写  [deployment.launch].robot_launch、map_file、footprint 与 hardware_safety 验收", file=out)
+
+
 def handle_setup(
     args: argparse.Namespace,
     *,
@@ -635,7 +655,41 @@ def handle_setup(
         hardware_only = getattr(args, "hardware_only", False)
         vehicle_link = getattr(args, "vehicle_link", False)
         local_only = getattr(args, "local_only", False)
+        wizard_real = getattr(args, "wizard_real", False)
+        generate_real = getattr(args, "generate_real", False)
+        output_dir = getattr(args, "output_dir", None)
+        with_formation = getattr(args, "with_formation", False)
+        with_vision = getattr(args, "with_vision", False)
+        map_file = getattr(args, "map_file", None)
+        world_env = getattr(args, "world_env", None)
         auto_vehicle = getattr(args, "auto_vehicle", False) or vehicle_link
+        if not generate_real and (
+            output_dir is not None or with_formation or with_vision or map_file is not None or world_env is not None
+        ):
+            raise FireClawSetupError(
+                "--output-dir, --with-formation, --with-vision, --map-file, and --world-env require --generate-real.",
+                code="generate_real_option_invalid",
+                operator_action="请配合 --generate-real 使用该参数。",
+            )
+        if wizard_real and (
+            generate_real or hardware_only or auto_vehicle or args.json
+            or args.mode not in {None, "real"}
+            or args.profile is not None or getattr(args, "simulation_bundle", None)
+        ):
+            raise FireClawSetupError(
+                "Interactive real-robot wizard cannot be combined with other setup modes or --json.",
+                code="wizard_real_mode_invalid",
+                operator_action="在车端交互终端单独运行 ./fireclaw setup --wizard-real。",
+            )
+        if generate_real and (
+            hardware_only or auto_vehicle or args.mode not in {None, "real"}
+            or args.profile is not None or getattr(args, "simulation_bundle", None)
+        ):
+            raise FireClawSetupError(
+                "Real draft generation cannot be combined with other setup paths.",
+                code="generate_real_mode_invalid",
+                operator_action="在车端单独运行 ./fireclaw setup --generate-real。",
+            )
         if vehicle_link and (args.json or getattr(args, "auto_vehicle", False)
                              or getattr(args, "no_start", False)):
             raise FireClawSetupError(
@@ -656,12 +710,41 @@ def handle_setup(
                 code="vehicle_hardware_mode_invalid",
                 operator_action="在车端运行 fireclaw setup --hardware-only。",
             )
-        mode = "real" if hardware_only or auto_vehicle else _resolve_setup_mode(
-            args, input_fn=input_fn, stdin_is_tty=stdin_is_tty,
-        )
         interactive = (
             sys.stdin.isatty() if stdin_is_tty is None else stdin_is_tty
         ) and not args.json
+        if wizard_real:
+            if not (interactive and out.isatty()):
+                raise ValueError("请在小车的交互式终端运行 --wizard-real。")
+            from fireclaw_core.infra.real_wizard import run_real_robot_wizard
+
+            run_real_robot_wizard(runtime_root=args.runtime_root, out=out, input_fn=input_fn)
+            return 0
+        if generate_real:
+            from fireclaw_core.infra.real_draft import generate_real_robot_draft
+
+            draft = generate_real_robot_draft(
+                runtime_root=args.runtime_root,
+                output_dir=output_dir,
+                include_formation=with_formation,
+                include_vision=with_vision,
+                map_file=map_file,
+                world_environment_id=world_env,
+            )
+            payload = {
+                "schema_version": SETUP_SCHEMA_VERSION,
+                "kind": "fireclaw_setup",
+                "mode": "real",
+                **draft,
+            }
+            if args.json:
+                _write_setup_result(payload, json_output=True, out=out)
+            else:
+                _write_real_draft_summary(payload, out=out)
+            return 0
+        mode = "real" if hardware_only or auto_vehicle else _resolve_setup_mode(
+            args, input_fn=input_fn, stdin_is_tty=stdin_is_tty,
+        )
         if hardware_only:
             vehicle = _load_real_profile(args.profile) if args.profile is not None else None
             snapshot = check_vehicle_hardware(robot=vehicle[1]) if vehicle else check_vehicle_hardware()
@@ -697,21 +780,27 @@ def handle_setup(
             terminal = interactive and out.isatty()
             if vehicle_link and not terminal:
                 raise ValueError("请在小车的交互式终端打开配对窗口，配对码不能输出到日志。")
+            if vehicle_link and terminal:
+                from fireclaw_core.infra.pairing_setup import run_vehicle_link
+                from fireclaw_core.infra.real_wizard import run_real_robot_wizard
+
+                wizard_result = run_real_robot_wizard(
+                    runtime_root=args.runtime_root, out=out, input_fn=input_fn,
+                )
+                adapt_report = wizard_result.get("vehicle_adaptation")
+                if not isinstance(adapt_report, Mapping):
+                    adapt_report = _auto_vehicle_setup(args.runtime_root)["vehicle_adaptation"]
+                print("\n开启只读通信。即使传感器待确认，也可以先配对。", file=out)
+                run_vehicle_link(args.runtime_root, dict(adapt_report), out=out,
+                                 local_only=local_only)
+                return 0
             if not args.json:
-                if pairing:
-                    print("\n车端 1/3　检查硬件与传感器（只读）", file=out)
                 print("正在识别设备并检查数据，请稍候…", file=out, flush=True)
             result = _auto_vehicle_setup(args.runtime_root)
             if args.json:
                 _write_setup_result(result, json_output=True, out=out)
             else:
                 write_vehicle_adaptation(result["vehicle_adaptation"], out=out)
-                if pairing and terminal:
-                    from fireclaw_core.infra.pairing_setup import run_vehicle_link
-
-                    print("\n车端 2/3　开启只读通信。即使传感器待确认，也可以先配对。", file=out)
-                    run_vehicle_link(args.runtime_root, result["vehicle_adaptation"], out=out,
-                                     local_only=local_only)
             return 0
         if mode == "station":
             from fireclaw_core.infra.station_setup import configure_station, read_station_inputs

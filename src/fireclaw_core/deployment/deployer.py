@@ -49,7 +49,7 @@ from fireclaw_core.plugin.extension_loader import (
 DEPLOYMENT_SCHEMA_VERSION = "1"
 # Bump whenever trusted generated artifact content changes independently of
 # Profile/Plugin inputs, so an older content-addressed release is never reused.
-DEPLOYMENT_GENERATOR_VERSION = "6"
+DEPLOYMENT_GENERATOR_VERSION = "7"
 MAX_SOURCE_FILES = 100_000
 MAX_SOURCE_BYTES = 2 * 1024 * 1024 * 1024
 
@@ -984,7 +984,7 @@ def _write_generated_gateway_config(stage: Path, plan: DeploymentPlan) -> None:
     values: dict[str, Any] = {
         "runtime": {"root_dir": str(root / "state")},
         "deployment": {"mode": plan.profile.mode},
-        "robot_agent": {"enabled": True, "planner": "deterministic"},
+        "robot_agent": {"enabled": plan.profile.robot_agent_enabled, "planner": "deterministic"},
         "plugins": {
             "paths": [str(plugin.candidate.root_dir) for plugin in plan.plugins],
             "config": {
@@ -997,7 +997,7 @@ def _write_generated_gateway_config(stage: Path, plan: DeploymentPlan) -> None:
         },
         "robot_gateway": {
             "profile_path": str(plan.profile.profile_path),
-            "dry_run": plan.profile.mode != "real",
+            "dry_run": plan.profile.dry_run,
         },
     }
     if plan.profile.robot_base_url:

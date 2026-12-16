@@ -23,6 +23,8 @@ _HELP = (
     "直接输入问题可连续对话。文字与最近几轮回答会发给所选模型，可能计费。",
     "/model    设置 AI、更换模型或忘记密钥",
     "/devices  配对、重连或换车     /status  查看只读状态",
+    "/lab      进入已配对小车的临时实车实验，支持自主探索和停车",
+    "/cases    查看 FC 验收目录    /case FC-29 用当前 AI 运行只读决策验收",
     "/plan 去地图坐标 (2, 1) 搜索受困人员    仅虚拟预览，可能多次请求模型",
     "/new      新建对话            /history  查看本机对话列表",
     "/resume 序号  继续对话         /memory   查看当前对话记录",
@@ -81,6 +83,7 @@ class StationObserver:
 
 
 class StationTui(FireClawTui):
+    lab_active = False
     interrupt_notice = "已请求中断本次等待。"
     disconnect_notice = "上位机界面已断开。"
 
@@ -95,6 +98,8 @@ class StationTui(FireClawTui):
         brand = " FireClaw "
         title = "上位机  " if width >= 50 else ""
         state, _ = self.observer.snapshot
+        if self.lab_active:
+            state = "实车实验 · 停车 /stop"
         tone = "ok" if "在线" in state else "warn"
         right = clip_cells(f"  {state} ", width - cell_width(brand + title))
         space = max(0, width - cell_width(brand + title + right))
@@ -107,15 +112,19 @@ class StationTui(FireClawTui):
 
     def _placeholder_fragments(self) -> StyleAndTextTuples:
         hint = "输入问题，或输入 /help 查看用法" if self.chat else "输入 /model 设置 AI，或 /devices 连接小车"
+        if self.lab_active:
+            hint = "实车实验  /stop 停车   /status 状态   /back 退出"
         if self._pending is None:
             hint = "正在处理，Ctrl+C 中断等待"
         return [("class:input.placeholder", clip_cells(hint, self.app.output.get_size().columns - 5))]
 
     def _status_fragments(self) -> StyleAndTextTuples:
+        if self.lab_active:
+            return [("class:status.idle", " 实车实验   /stop 停车   /status 状态   /back 退出")]
         if self._pending is None or self._status_label or self._scroll_offset:
             return super()._status_fragments()
         width = self.app.output.get_size().columns
-        line = " /help 帮助   /model 模型   /devices 设备   /plan 预览   /new 新对话   /quit 退出"
+        line = " /help 帮助   /model 模型   /devices 设备   /lab 实验   /plan 预览   /new 新对话   /quit 退出"
         return [("class:status.idle", clip_cells(line, width))]
 
     def submit(self) -> None:
@@ -125,6 +134,12 @@ class StationTui(FireClawTui):
             self.notice("疑似密钥，已取消发送。请用 /model 设置密钥。")
             return
         super().submit()
+
+    def ctrl_c(self) -> None:
+        if self.lab_active and self._pending is not None:
+            self._resolve_pending(error=KeyboardInterrupt())
+            return
+        super().ctrl_c()
 
 
 def _sensitive(text: str, chat: StationChat | None) -> bool:
@@ -150,6 +165,9 @@ class StationConsole:
     def notice(self, message: str) -> None:
         self.show(ChatEntry.make("notice", message))
 
+    def sensitive(self, text: str) -> bool:
+        return _sensitive(text, self.chat)
+
     def restore(self, note: str) -> None:
         if self.tui is None:
             self.observer.refresh()
@@ -159,7 +177,7 @@ class StationConsole:
             storage = "仅本次可用，退出不保存" if self.chat.folder is None else "对话保存在本机"
             self.show(ChatEntry.make("status", f"AI 对话  ·  {storage}", [
                 "直接输入问题，回车发送。输入 /help 查看用法，/quit 退出。",
-                "最近对话会发给所选模型。请勿填写密钥或现场信息。此处不会下发实车任务。",
+                "最近对话会发给所选模型。请勿填写密钥或现场信息。普通聊天不控制小车，输入 /lab 可进入实车实验。",
             ]))
             for question, answer in turns[-3:]:
                 self.show(ChatEntry.make("user", "", [question]))
@@ -169,7 +187,7 @@ class StationConsole:
         else:
             self.show(ChatEntry.make("status", "上位机已就绪", [
                 "输入 /model 配置 AI，输入 /devices 配对小车。两项都可稍后完成。",
-                "输入 /help 查看用法，/quit 退出。此处不会下发实车任务。",
+                "输入 /help 查看用法，/quit 退出。输入 /lab 可进入已配对小车的实车实验。",
             ]))
         if note:
             self.notice(note)
@@ -188,6 +206,12 @@ class StationConsole:
             self.show(ChatEntry.make("status", "使用帮助", _HELP))
         elif not args and cmd in {"/devices", "/model", "/pair"}:
             return cmd[1:]
+        elif cmd in {"/cases", "/case"}:
+            from fireclaw_core.mission.station_curriculum import select_case
+            select_case(text, self.chat.settings if self.chat else None, self.guide.root, self.notice)
+        elif not args and cmd == "/lab":
+            from fireclaw_core.mission.station_lab import run_station_lab
+            run_station_lab(self)
         elif not args and cmd == "/status":
             if self.tui is None:
                 self.observer.refresh()

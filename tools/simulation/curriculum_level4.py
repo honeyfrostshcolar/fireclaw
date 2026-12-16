@@ -220,9 +220,18 @@ def prepare_arena(output, case):
         ET.SubElement(monitor, "update_rate").text = "50"
     world.write(output / "arena.world", encoding="unicode", xml_declaration=True)
     launch = ET.parse(PLUGIN / "launch/formation_simulation.launch")
+    # The original L4 benchmark has exactly two participants. The shared
+    # launch also supports a third vehicle and a relative PPO include, which
+    # do not belong in the temporary two-robot arena.
+    for node in list(launch.getroot()):
+        if node.get("ns") == "robot3" or node.get("file") == "$(dirname)/formation_ppo.launch":
+            launch.getroot().remove(node)
     for arg in list(launch.getroot().findall("arg")):
         if arg.get("name") == "arena_file":
             launch.getroot().remove(arg)
+        elif arg.get("name") == "fleet":
+            arg.attrib.pop("default", None)
+            arg.set("value", "false")
     for element in launch.iter():
         for key, value in list(element.attrib.items()):
             if "$(dirname)/../validation/$(arg arena_file)" in value:

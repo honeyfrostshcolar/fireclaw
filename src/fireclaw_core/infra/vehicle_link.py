@@ -16,7 +16,7 @@ import ssl
 import struct
 import threading
 import time
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 from fireclaw_core.gateway.network_security import ConnectionBudget
 from fireclaw_core.gateway.transport import (
@@ -176,7 +176,8 @@ class _VehicleServer(BoundedThreadingHTTPServer):
 
 class VehicleLink:
     def __init__(self, home: Path, report: dict[str, Any], *, bind: str = "",
-                 port: int = STATE_PORT, discovery_port: int = DISCOVERY_PORT) -> None:
+                 port: int = STATE_PORT, discovery_port: int = DISCOVERY_PORT,
+                 lab_session: Callable[[dict[str, str]], dict[str, Any]] | None = None) -> None:
         self.interfaces = local_interfaces() if not bind else [IPv4Interface(f"{bind}/32")]
         self.home = home
         self.addresses = [str(i.ip) for i in self.interfaces]
@@ -185,6 +186,7 @@ class VehicleLink:
         self.bind = bind
         self.port = port
         self.discovery_port = discovery_port
+        self.lab_session = lab_session
         self.update(report)
 
     def update(self, report: dict[str, Any]) -> None:
@@ -245,14 +247,21 @@ class VehicleLink:
                     # Read small bodies before replying. Closing a TLS socket with
                     # unread application data can reset it before the 404 arrives.
                     raw = self.rfile.read(size)
-                    if self.path not in ("/pair/start", "/pair/confirm"):
+                    lab = self.path == "/lab/v1" and link.lab_session is not None
+                    if not lab and self.path not in ("/pair/start", "/pair/confirm"):
                         return self._reply(404)
+                    if lab and not link.window.accepts(self.headers.get("Authorization", "")):
+                        return self._reply(401)
+                    if not lab and link.lab_session is not None and link.window.paired:
+                        return self._reply(403)
                     if self.headers.get_content_type() != "application/json":
                         return self._reply(400)
                     body = json.loads(raw)
                     if not isinstance(body, dict) or not all(isinstance(v, str) for v in body.values()):
                         return self._reply(400)
-                    if self.path == "/pair/start":
+                    if lab:
+                        result = link.lab_session(body)
+                    elif self.path == "/pair/start":
                         result = link.window.start(body["message"])
                     else:
                         link.window.confirm(body["ticket"], body["proof"])

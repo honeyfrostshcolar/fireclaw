@@ -1,6 +1,6 @@
 ---
 name: exploration
-description: Explore a single floor in the configured ROS1 simulation and save the live occupancy map.
+description: Explore a single floor in the configured ROS1 simulation or real robot and save the live occupancy map.
 ---
 
 # Exploration

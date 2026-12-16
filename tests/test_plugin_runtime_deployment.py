@@ -798,3 +798,28 @@ def test_python_module_entrypoint_routes_deploy_to_mission_cli(monkeypatch) -> N
     monkeypatch.setattr(package_main, "_mission_main", lambda: 73)
 
     assert package_main.main() == 73
+
+
+@pytest.mark.parametrize("mode,flags,expected", [
+    ("real", "", (True, False)),
+    ("real", "[robot_gateway]\ndry_run=true\n[robot_agent]\nenabled=false", (True, False)),
+    ("real", "[robot_gateway]\ndry_run=false\n[robot_agent]\nenabled=true", (False, True)),
+    ("simulation", "[robot_gateway]\ndry_run=false", (True, True)),
+])
+def test_deployment_does_not_unlock_draft(tmp_path, mode, flags, expected):
+    prefix = tmp_path / "ros-prefix"
+    _write_package(prefix / "share", "runtime_pkg")
+    profile = _write_profile(
+        tmp_path, plugin=_write_plugin(tmp_path), setup_file=_write_setup(tmp_path / "setup.bash", prefix),
+        output_root=tmp_path / "deployments",
+    )
+    profile.write_text(profile.read_text().replace('mode = "simulation"', f'mode = "{mode}"') + "\n" + flags)
+    plan = build_deployment_plan(profile)
+    release = Path(apply_deployment(plan)["release_dir"])
+    generated = tomllib.loads((release / "fireclaw.generated.toml").read_text())
+    assert (generated["robot_gateway"]["dry_run"], generated["robot_agent"]["enabled"]) == expected
+    assert (plan.profile.dry_run, plan.profile.robot_agent_enabled) == expected
+    profile.write_text(profile.read_text() + '\n[robot_gateway]\ndry_run = "false"' if not flags
+                       else profile.read_text().replace("dry_run=", 'dry_run="false" # '))
+    with pytest.raises(ValueError, match="booleans"):
+        load_runtime_deployment_profile(profile)

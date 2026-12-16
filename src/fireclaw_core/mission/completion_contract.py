@@ -27,8 +27,12 @@ class TaskTypeDefinition:
     description: str | None = None
     reference_pose_parameter: str | None = None
     parameters_schema: dict[str, Any] | None = None
+    parameters_only: bool = False
 
     def __post_init__(self) -> None:
+        if type(self.parameters_only) is not bool or (self.parameters_only and (
+                self.reference_pose_parameter is not None or self.parameters_schema is None)):
+            raise ValueError("Parameter-only targets require a schema and no reference pose")
         if not self.task_type.strip():
             raise ValueError("Task type name must not be empty.")
         if not self.allowed_capabilities:
@@ -73,6 +77,8 @@ class TaskTypeDefinition:
             result["result_criteria"] = dict(self.result_criteria or {})
         if self.description:
             result["description"] = self.description
+        if self.parameters_only:
+            result["parameters_only"] = True
         if self.reference_pose_parameter is not None:
             result["reference_pose_parameter"] = self.reference_pose_parameter
         if self.parameters_schema is not None:

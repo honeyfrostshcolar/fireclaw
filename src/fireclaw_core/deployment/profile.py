@@ -67,6 +67,8 @@ class RuntimeDeploymentProfile:
     robot_id: str | None = None
     robot_base_url: str | None = None
     mission_gateway: ManagedMissionGateway = ManagedMissionGateway()
+    dry_run: bool = True
+    robot_agent_enabled: bool = False
 
     @property
     def deployment_root(self) -> Path:
@@ -90,6 +92,8 @@ class RuntimeDeploymentProfile:
             "robot_launch": str(self.robot_launch) if self.robot_launch else None,
             "robot_id": self.robot_id,
             "robot_base_url": self.robot_base_url,
+            "robot_gateway": {"dry_run": self.dry_run},
+            "robot_agent": {"enabled": self.robot_agent_enabled},
             "supervisor": {
                 "mission_gateway": self.mission_gateway.to_dict(),
             },
@@ -141,6 +145,10 @@ def load_runtime_deployment_profile(
     mode = _optional_string(deployment, "mode") or "real"
     if mode not in {"real", "simulation"}:
         raise ValueError("deployment.mode must be real or simulation")
+    dry_run = _table(raw, "robot_gateway", required=False).get("dry_run", True)
+    agent_enabled = _table(raw, "robot_agent", required=False).get("enabled", mode == "simulation")
+    if not isinstance(dry_run, bool) or not isinstance(agent_enabled, bool):
+        raise ValueError("robot_gateway.dry_run and robot_agent.enabled must be booleans")
     architecture = _optional_string(deployment, "architecture") or platform.machine()
     if not architecture:
         raise ValueError("deployment architecture could not be determined")
@@ -226,6 +234,8 @@ def load_runtime_deployment_profile(
         robot_id=robot_id,
         robot_base_url=_optional_string(robot, "base_url"),
         mission_gateway=mission_gateway,
+        dry_run=mode != "real" or dry_run,
+        robot_agent_enabled=agent_enabled,
     )
 
 

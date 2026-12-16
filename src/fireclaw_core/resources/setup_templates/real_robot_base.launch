@@ -1,0 +1,6 @@
+<launch>
+  <!-- 由 FireClaw 安装向导生成：纯硬件基础层（仅底盘、里程计、雷达与基础 TF） -->
+  <!-- 请勿在此文件内启动 move_base、amcl、map_server 或 rviz，上层导航由 FireClaw 插件统一托管。 -->
+{{BASE_INCLUDE}}
+{{LIDAR_INCLUDE}}
+</launch>

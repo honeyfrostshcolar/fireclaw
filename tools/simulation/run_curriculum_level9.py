@@ -307,7 +307,8 @@ def _run_episode(directory, suite, cases, seed):
             odom_xy.append([point.x, point.y])
 
     with harness.launch_gazebo(directory, world_file=world_file, seed=seed):
-        with harness.exploration_gateway(directory, scope=scope, vision_options=vision) as gateway:
+        with harness.exploration_gateway(directory, scope=scope, vision_options=vision,
+                                         depth_dropout=episode["depth"] == "unavailable") as gateway:
             odom = rospy.Subscriber("/odom", Odometry, on_odom, queue_size=1)
             motion = rospy.Subscriber("/move_base/goal", MoveBaseActionGoal, lambda msg: goals.append(msg.goal_id.id))
             try:

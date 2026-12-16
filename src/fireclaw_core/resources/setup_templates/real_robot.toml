@@ -1,0 +1,167 @@
+# Generated real-robot draft configuration — REVIEW REQUIRED before actuation.
+# Safety defaults remain fail-closed: dry_run = true, robot_agent.enabled = false,
+# hardware_safety_acceptance.profile_reviewed = false, and real_mutation_enabled = false.
+
+[runtime]
+root_dir = {{RUNTIME_ROOT}}
+
+[server]
+host = "127.0.0.1"
+port = 8766
+data_dir = {{MISSION_DATA_DIR}}
+
+[server.tls]
+enabled = false
+
+[planner]
+type = {{PLANNER_TYPE}}
+
+[provider]
+name = {{PROVIDER_NAME}}
+base_url = {{PROVIDER_BASE_URL}}
+api_key_env = "FIRECLAW_PROVIDER_API_KEY"
+model = {{PROVIDER_MODEL}}
+thinking = false
+timeout_seconds = 60
+
+[mission]
+robot_profiles = [{{PROFILE_PATH}}]
+group_timeout_seconds = 720
+planning_timeout_seconds = 180
+embodied_runtime_mode = "real"
+
+[mission.robot_gateway_tls]
+
+{{WORLD_MEMORY_SECTION}}
+
+[robot_gateway]
+host = "127.0.0.1"
+port = 8765
+profile_path = {{PROFILE_PATH}}
+dry_run = true
+default_session_id = "default"
+max_active_execution_tasks = 1
+embodied_runtime_mode = "real"
+embodied_memory_path = {{EMBODIED_MEMORY_PATH}}
+embodied_memory_index = {{EMBODIED_MEMORY_INDEX}}
+
+[robot_gateway.tls]
+enabled = false
+
+[robot_agent]
+enabled = false
+planner = "deterministic"
+loop_timeout_seconds = 600
+
+[robot]
+id = {{ROBOT_ID}}
+terrain = "planar"
+base_url = "http://127.0.0.1:8765"
+adapter = "ros1"
+ros1_config = {{ROS1_CONFIG}}
+data_dir = {{ROBOT_DATA_DIR}}
+capabilities = {{ROBOT_CAPABILITIES}}
+enabled_skills = {{ROBOT_ENABLED_SKILLS}}
+llm_exposed_skills = {{ROBOT_LLM_SKILLS}}
+primitive_skills = {{ROBOT_PRIMITIVE_SKILLS}}
+
+[capability_skill_chains]
+{{PRIMARY_SKILL_CHAIN}}
+{{EXTRA_SKILL_CHAINS}}
+
+[deployment]
+id = {{DEPLOYMENT_ID}}
+mode = "real"
+
+# Complete field review against vendor manuals before real hardware actuation.
+[hardware_safety_acceptance]
+profile_reviewed = false
+reviewed_by = "REPLACE_ME"
+reviewed_at = "REPLACE_ME_WITH_TIMEZONE_AWARE_ISO8601"
+vendor_safety_reference = "REPLACE_ME_WITH_MANUAL_AND_REVISION"
+
+[deployment.ros1]
+distro = {{ROS_DISTRO}}
+setup_files = {{ROS_SETUP_FILES}}
+
+[deployment.launch]
+# Must launch hardware base drivers, odom, lidar and base TF ONLY (navigation=false).
+robot_launch = {{ROBOT_LAUNCH}}
+
+[deployment.bindings.navigation]
+{{MAP_FILE_LINE}}
+scan_topic = {{SCAN_TOPIC}}
+scan_frame = {{SCAN_FRAME}}
+cmd_vel_topic = {{CMD_VEL_TOPIC}}
+odom_topic = {{ODOM_TOPIC}}
+map_frame = {{MAP_FRAME}}
+odom_frame = {{ODOM_FRAME}}
+base_frame = {{BASE_FRAME}}
+footprint = {{FOOTPRINT}}
+max_linear_velocity = {{MAX_LINEAR_VELOCITY}}
+min_translational_velocity = {{MIN_TRANSLATIONAL_VELOCITY}}
+max_angular_velocity = {{MAX_ANGULAR_VELOCITY}}
+min_angular_velocity = {{MIN_ANGULAR_VELOCITY}}
+max_linear_acceleration = {{MAX_LINEAR_ACCELERATION}}
+max_angular_acceleration = {{MAX_ANGULAR_ACCELERATION}}
+allow_reverse = {{ALLOW_REVERSE}}
+laser_max_range = {{LASER_MAX_RANGE}}
+odom_model_type = "diff"
+obstacle_range = 2.5
+raytrace_range = 3.0
+inflation_radius = 0.55
+cost_scaling_factor = 3.0
+
+[plugins]
+paths = {{PLUGIN_PATHS}}
+selected = {{SELECTED_PLUGINS}}
+
+{{PRIMARY_PLUGIN_CONFIG}}
+
+[plugins.config."fireclaw.safety.ros1-hardware"]
+enabled = true
+observation_timeout_seconds = 3.0
+max_signal_age_seconds = 0.5
+hold_seconds = 0.75
+minimum_samples = 3
+evidence_ttl_seconds = 15.0
+
+[plugins.config."fireclaw.safety.ros1-hardware".stop]
+service = "/hardware/safety/stop"
+type = "std_srvs/SetBool"
+
+[plugins.config."fireclaw.safety.ros1-hardware".watchdog]
+topic = "/hardware/watchdog_state"
+message_type = "firebot_msgs/HardwareWatchdog"
+healthy_field = "healthy"
+stop_asserted_field = "stop_asserted"
+
+[plugins.config."fireclaw.safety.ros1-hardware".emergency_stop]
+topic = "/hardware/emergency_stop"
+message_type = "std_msgs/Bool"
+field = "data"
+
+[plugins.config."fireclaw.safety.ros1-hardware".driver]
+topic = "/hardware/driver_enabled"
+message_type = "std_msgs/Bool"
+field = "data"
+
+[plugins.config."fireclaw.safety.ros1-hardware".brake]
+required = true
+topic = "/hardware/brake_engaged"
+message_type = "std_msgs/Bool"
+engaged_field = "data"
+
+[plugins.config."fireclaw.safety.ros1-hardware".actuators]
+topic = "/hardware/joint_states"
+message_type = "sensor_msgs/JointState"
+expected_names = ["left_wheel", "right_wheel"]
+ignored_names = ["caster_joint"]
+velocity_threshold = 0.01
+
+[plugins.config."fireclaw.safety.ros1-hardware".independent_motion]
+topic = "/hardware/independent_odom"
+message_type = "nav_msgs/Odometry"
+linear_velocity_threshold = 0.01
+angular_velocity_threshold = 0.02
+{{EXTRA_PLUGIN_CONFIG}}

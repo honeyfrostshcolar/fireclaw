@@ -219,6 +219,7 @@ _NAVIGATION_HINTS = {
 _BLOCKER_LABELS = {
     "runtime_publisher_mismatch": "算法节点缺失或输出来源不匹配",
     "mode_unsupported": "仅支持仿真",
+    "real_mode_not_enabled": "实机尚未显式开启",
     "plugin_not_selected": "未选用该插件",
     "plugin_disabled": "插件未启用",
     "tool_disabled": "配置未启用此工具",

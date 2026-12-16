@@ -1,9 +1,9 @@
 # ROS1 自主探索插件
 
-这套原型面向 Gazebo Classic 中的单台 TurtleBot3 Burger。
+这套插件面向单台 ROS 1 机器人的二维前沿自主探索与实时建图，支持 Gazebo Classic 仿真（TurtleBot3 Burger）与实机模式（`slam_gmapping` + `move_base` + `explore_lite`）。
 `gmapping` 从激光与里程计生成 `/map`，上游 `explore_lite` 选择前沿，
-`move_base` 负责路径规划和避障。RGB-D 相机可同时向 FireClaw 的 `rgb-vlm`
-插件提供观测，目标坐标沿用该插件的深度与 TF 投影。
+`move_base` 负责路径规划和避障。仿真下 RGB-D 相机可同时向 FireClaw 的 `rgb-vlm`
+插件提供观测；实机模式下需搭配 `ros1-hardware-safety` 并在完成安全验收后方可开启 `real_exploration_enabled = true` 与 `dry_run = false`。
 
 ## 启动
 
@@ -29,7 +29,7 @@ roslaunch extensions/exploration-explore-lite/launch/fireclaw_exploration_world.
 ```toml
 [plugins.config."fireclaw.exploration.explore-lite"]
 enabled = true
-output_dir = "exploration-maps"
+output_dir = "~/fireclaw/maps"
 ```
 
 操作员可给指定机器人发出「自主探索这个区域并保存地图，最多 180 秒」。
@@ -40,9 +40,9 @@ output_dir = "exploration-maps"
 
 ## 地图与结束条件
 
-每次运行生成独立目录，包含 `explore.log` 以及可保存时的 `map.yaml` 和
+每次运行生成独立目录（默认位于 `~/fireclaw/maps/<run_id>/`），包含 `explore.log` 以及可保存时的 `map.yaml` 和
 `map.pgm`。结果包括已知栅格、已知面积、派发的导航目标数和停止原因。
-输出目录由部署配置指定。前沿规划器停止表示本次探索结束。以雷达可观测和
+输出目录由部署配置指定（默认统一归集到 FireClaw 标准地图目录 `~/fireclaw/maps/`，便于后续直接用于导航）。前沿规划器停止表示本次探索结束。以雷达可观测和
 机器人可达的区域解释地图，封闭或遮挡后的区域可能仍是未知。
 
 探索期间占用机器人运动与本地导航资源。操作员取消、达到时限或者传感器反馈

@@ -72,6 +72,7 @@ ADVANCED_COMMAND_NAMES: list[str] = [
     "events",
     "fault-test",
     "hardware-safety",
+    "lab",
     "lifecycle-check",
     "memory",
     "mission",
@@ -421,6 +422,43 @@ def build_parser(show_all: bool = False, prog: str = "fireclaw") -> FireClawArgu
         "--hardware-only",
         action="store_true",
         help="Inspect vehicle hardware and read ROS1 evidence without activating a Profile.",
+    )
+    setup.add_argument(
+        "--wizard-real",
+        action="store_true",
+        help="Run the interactive 6-step real-robot configuration wizard.",
+    )
+    setup.add_argument(
+        "--generate-real",
+        action="store_true",
+        help="Generate a fail-closed real-robot config draft from read-only ROS1 discovery.",
+    )
+    setup.add_argument(
+        "--output-dir",
+        type=Path,
+        default=None,
+        help="Optional output directory for --generate-real draft files.",
+    )
+    setup.add_argument(
+        "--with-formation",
+        action="store_true",
+        help="Include optional formation plugin section in --generate-real drafts.",
+    )
+    setup.add_argument(
+        "--with-vision",
+        action="store_true",
+        help="Include fail-closed RGB-D vision plugin section in --generate-real drafts.",
+    )
+    setup.add_argument(
+        "--map-file",
+        type=Path,
+        default=None,
+        help="Static map YAML (.yaml + .pgm) for --generate-real; derives [world_memory].",
+    )
+    setup.add_argument(
+        "--world-env",
+        default=None,
+        help="Optional [world_memory].environment_id label when --map-file is provided.",
     )
     setup.add_argument(
         "--runtime-root",
@@ -976,6 +1014,24 @@ def build_parser(show_all: bool = False, prog: str = "fireclaw") -> FireClawArgu
         SIGNAL_STALE_TARGETS,
     )
 
+    lab = subparsers.add_parser(
+        "lab", allow_abbrev=False,
+        help="Inspect a small ROS1 vehicle or supervise one jog or Agent exploration.",
+        description="实验小车单次测试。默认只读。退出后不保留授权，不改变工程验收、仿真或 Agent 的权限。",
+    )
+    lab.add_argument("--profile", type=Path, help="车端配置。只有一份 real 配置时自动选择。")
+    lab_mode = lab.add_mutually_exclusive_group()
+    lab_mode.add_argument("--offline", action="store_true", help="只核对配置，不接入 ROS。")
+    lab_mode.add_argument("--jog", action="store_true", help="现场确认后，实车向前点动一次。")
+    lab_mode.add_argument("--explore", action="store_true", help="现场确认后，由 Agent 限时自主探索并存图。")
+    lab_mode.add_argument("--remote", action="store_true", help="临时接入已配对上位机，在上位机输入 /lab 指挥单车探索。")
+    lab_mode.add_argument("--mission", action="store_true", help="上位机规划单车探索或最多三段近距离导航，须逐条确认。")
+    lab_mode.add_argument("--acceptance", action="store_true", help="开启 FC 现场验收窗口，须在上位机逐项确认。")
+    lab_mode.add_argument("--suite", action="store_true", help="列出全部原始 FC 用例和现场适用范围。不连接设备。")
+    lab_mode.add_argument("--evidence", action="store_true", help="离线核对最近一次实验探索的地图和任务记忆。不连接设备。")
+    lab.add_argument("--local-only", action="store_true", help="配合 --remote、--mission 或 --acceptance 仅在回环地址测试。")
+    lab.add_argument("--json", action="store_true", help="仅限只读检查。")
+
     hardware_safety = subparsers.add_parser(
         "hardware-safety",
         help="Prepare and run real-robot hardware safety acceptance.",
@@ -989,6 +1045,10 @@ def build_parser(show_all: bool = False, prog: str = "fireclaw") -> FireClawArgu
         help="Validate the Profile and live ROS contract without actuation.",
     )
     safety_preflight.add_argument("--profile", type=Path, required=True)
+    safety_preflight.add_argument(
+        "--lab", action="store_true",
+        help="只检查实验小车的点动条件。不会签发工程验收结果或运行车辆。",
+    )
     safety_preflight.add_argument(
         "--offline",
         action="store_true",
@@ -1361,6 +1421,8 @@ def main(argv: list[str] | None = None) -> int:
 
         if (sys.stdin.isatty() and sys.stdout.isatty() and not any((
             args.mode, args.profile, args.vehicle_link, args.auto_vehicle, args.hardware_only,
+            args.wizard_real, args.generate_real, args.output_dir, args.with_formation, args.with_vision,
+            args.map_file, args.world_env,
             args.no_start, args.no_deploy, args.json, args.source_root, args.simulation_bundle,
         ))):
             from fireclaw_core.infra.onboarding import handle_onboarding
@@ -1759,6 +1821,20 @@ def main(argv: list[str] | None = None) -> int:
                 "--request-only and --confirmation-phrase cannot be used together"
             )
         return handle_recover(args)
+    if args.command_name == "lab" or (
+        args.command_name == "hardware-safety" and getattr(args, "lab", False)
+    ):
+        from fireclaw_core.infra.vehicle_lab import handle_lab
+
+        if getattr(args, "jog", False) and args.json:
+            parser.error("--jog cannot be combined with --json")
+        if getattr(args, "explore", False) and args.json:
+            parser.error("--explore cannot be combined with --json")
+        if args.command_name == "lab" and (args.remote or args.mission or args.acceptance) and args.json:
+            parser.error("--remote, --mission or --acceptance cannot be combined with --json")
+        if args.command_name == "lab" and args.local_only and not (args.remote or args.mission or args.acceptance):
+            parser.error("--local-only requires --remote, --mission or --acceptance")
+        return handle_lab(args)
     if args.command_name == "hardware-safety":
         from fireclaw_core.infra.hardware_safety_acceptance import (
             handle_hardware_safety,

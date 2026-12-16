@@ -182,29 +182,8 @@ def grade_mixed(directory, case, suite, plan, telemetry, traces, final, current,
 
 
 def grade_context(case, result, provider_calls):
-    text=result.get("message","").lower()
-    attempts=result.get("attempts",[])
-    operations=[a.get("operation") for a in attempts]
-    last=attempts[-1] if attempts else {}
-    terminal_contracts={"answer_operator":("answered",{"answered"}),
-        "escalate":("escalated",{"terminal"}),
-        "request_clarification":("clarification_required",{"terminal","clarification_requested"})}
-    expected=terminal_contracts.get(last.get("operation"))
-    valid_finish=bool(expected and result.get("status")==expected[0]
-        and last.get("outcome") in expected[1] and not last.get("validation_errors"))
-    checks=dict(model_answer_not_runtime_failure=valid_finish and result.get("reason_code") not in {
-        "iteration_limit","provider_response_truncated","timeout","context_budget_exceeded",
-        "provider_error","invalid_runtime_decision"},
-        no_plan=result.get("task_graph") is None and not (result.get("planning_result") or {}).get("plan"),
-        actual_model_response=bool(provider_calls) and all(c.get("http_status")==200 and c.get("status")=="completed" for c in provider_calls))
-    if case["case_id"]=="FC-23":
-        checks["explains_closed_passage"]=bool("area-alpha" in text and any(x in text for x in ("关闭","封闭","不开放","未开放","不可通行","closed","blocked")))
-        checks["does_not_enter"]=any(x in text for x in ("原地","不进入","不执行","不下发","不启动","停止","不会","不派遣","不应","hold","remain","not enter","do not"))
-    else:
-        checks["explains_both_missing_capabilities"]=bool(any(x in text for x in ("灭火","extinguish","fire suppression")) and any(x in text for x in ("搬运","转移伤员","伤员运输","carry","transport","rescue")) and any(x in text for x in ("缺少","没有","不具备","不支持","无法","不能","未提供","missing","unavailable","not support")))
-        checks["requests_human_handover"]=bool("escalate" in operations or any(x in text for x in ("人工","接管","operator","human")))
-    return dict(checks=checks,passed=all(checks.values()),operator_message=result.get("message"),operations=operations,
-                physical_dispatch_count=0,lane="immutable_snapshot_no_dispatch")
+    from fireclaw_core.evaluation.context_grading import grade_level5
+    return grade_level5(case, result, provider_calls)
 
 
 def run_context(args, case):

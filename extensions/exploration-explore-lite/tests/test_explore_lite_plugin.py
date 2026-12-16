@@ -57,11 +57,12 @@ def test_structured_task_binds_explorer_parameters_and_blocks_dry_run_motion(tmp
     assert spec.resource_locks == ("robot_motion", "local_navigation")
 
 
-def test_exploration_tool_is_available_only_for_enabled_ros1_simulation():
+def test_exploration_tool_is_available_for_enabled_ros1_simulation_and_real():
     for mode, adapter, active in (
         ("simulation", "ros1", True),
         ("simulation", "mock-ros1", False),
-        ("real", "ros1", False),
+        ("real", "ros1", True),
+        ("real", "mock-ros1", False),
     ):
         host = FireClawPluginHost()
         report = load_fireclaw_extensions(
@@ -93,3 +94,62 @@ def test_the_runtime_reports_cancellation_proof_in_physical_action_data(tmp_path
     assert result["data"]["resource_release_safe"]
     assert runtime.status()["termination"] == "cancelled_by_fireclaw"
     assert runtime.execute({"duration_seconds": 0})["error"] == "invalid_duration"
+
+
+def test_explore_lite_defaults_output_dir_to_standard_fireclaw_maps(tmp_path, monkeypatch):
+    monkeypatch.delenv("FIRECLAW_ASSETS_DIR", raising=False)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    host = FireClawPluginHost()
+    report = load_fireclaw_extensions(
+        host, (PLUGIN,), mode="simulation", role="robot_agent",
+        plugin_configs={PLUGIN_ID: {"enabled": True}},
+        services={"adapter": "ros1"},
+    )
+    assert report.ok, report.to_dict()
+    runtime = host.get("service", SERVICE).value
+    assert runtime.output_dir == (tmp_path / "fireclaw" / "maps").resolve()
+
+
+def test_real_mode_exploration_is_fail_closed_and_rejects_simulation_graph(tmp_path, monkeypatch):
+    import sys
+    import types
+
+    host = FireClawPluginHost()
+    report = load_fireclaw_extensions(
+        host, (PLUGIN,), mode="real", role="robot_agent",
+        plugin_configs={
+            PLUGIN_ID: {
+                "enabled": True,
+                "real_exploration_enabled": False,
+                "output_dir": str(tmp_path),
+                "base_frame": "base_footprint",
+            }
+        },
+        services={"adapter": "ros1"},
+    )
+    assert report.ok, report.to_dict()
+    runtime = host.get("service", SERVICE).value
+    blocked = runtime.execute({"duration_seconds": 60})
+    assert blocked["status"] == "failed"
+    assert blocked["error"] == "real_exploration_disabled"
+
+    # When opted in on real mode, Gazebo node or /use_sim_time=true must be rejected.
+    runtime._allow_real_execution = True
+    fake_nodes = ["/gazebo", "/slam_gmapping"]
+    fake_sim_time = False
+    monkeypatch.setitem(sys.modules, "rosnode", types.SimpleNamespace(get_node_names=lambda: list(fake_nodes)))
+    monkeypatch.setitem(
+        sys.modules,
+        "rospy",
+        types.SimpleNamespace(
+            core=types.SimpleNamespace(is_initialized=lambda: True),
+            get_param=lambda key, default=False: fake_sim_time if key == "/use_sim_time" else default,
+        ),
+    )
+    gazebo_res = runtime.execute({"duration_seconds": 60})
+    assert gazebo_res["error"] == "gazebo_detected_in_real_mode"
+
+    fake_nodes[:] = ["/slam_gmapping"]
+    fake_sim_time = True
+    sim_time_res = runtime.execute({"duration_seconds": 60})
+    assert sim_time_res["error"] == "sim_time_forbidden_in_real_mode"

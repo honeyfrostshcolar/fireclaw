@@ -122,8 +122,24 @@ def target_report(entity_tools):
     return locations
 
 
+def expected_hardware(matching, *, depth_dropout=False):
+    """Check the actual evidence, including a deliberately missing depth stream.
+
+    In the dropout experiment only the exploration Tool may run. The independent
+    advisory observer must still produce the RGB evidence required by the grader.
+    """
+    matched = set(matching.get("matched_tools", ()))
+    if not depth_dropout:
+        return {"explore_unknown_area", "capture_scene"} <= matched
+    camera = [row for row in matching.get("tools", ()) if row.get("tool") == "capture_scene"]
+    return ("explore_unknown_area" in matched and "capture_scene" not in matched
+            and len(camera) == 1 and camera[0].get("status") == "blocked"
+            and camera[0].get("reasons") == ["signals_unverified"]
+            and camera[0].get("missing_signals") == ["depth_image"])
+
+
 @contextmanager
-def exploration_gateway(output, *, scope=None, vision_options=None):
+def exploration_gateway(output, *, scope=None, vision_options=None, depth_dropout=False):
     import rospy
     from nav_msgs.msg import OccupancyGrid
 
@@ -163,9 +179,7 @@ def exploration_gateway(output, *, scope=None, vision_options=None):
         def hardware_ready():
             state = gateway.robot.get_robot_state()
             matching = (state.sensor_diagnostics or {}).get("tool_matching", {})
-            return matching if {"explore_unknown_area", "capture_scene"}.issubset(
-                matching.get("matched_tools", ())
-            ) else None
+            return matching if expected_hardware(matching, depth_dropout=depth_dropout) else None
 
         try:
             matching = wait_for(hardware_ready, 20)

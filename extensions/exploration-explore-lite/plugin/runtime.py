@@ -1,4 +1,4 @@
-"""Own a bounded run of upstream Explore Lite on the simulation ROS graph."""
+"""Own a bounded run of upstream Explore Lite on the simulation or real-robot ROS graph."""
 
 from contextlib import ExitStack
 from pathlib import Path
@@ -11,11 +11,37 @@ import uuid
 NODE = "fireclaw_explore_lite"
 ACTIVE_GOAL_STATES = frozenset({0, 1, 6, 7})
 SENSOR_MAX_AGE = 3.0
+SIMULATION_STARTUP_TIMEOUT = 8.0
+REAL_STARTUP_TIMEOUT = 12.0
 
 
 class ExploreLiteRuntime:
-    def __init__(self, output_dir: Path):
+    def __init__(
+        self,
+        output_dir: Path,
+        *,
+        mode: str = "simulation",
+        allow_real_execution: bool = False,
+        scan_topic: str = "/scan",
+        odom_topic: str = "/odom",
+        map_topic: str = "/map",
+        cmd_vel_topic: str = "/cmd_vel",
+        map_frame: str = "map",
+        base_frame: str = "base_footprint",
+        planner_frequency: float = 0.5,
+        progress_timeout: float = 20.0,
+    ):
         self.output_dir = output_dir
+        self._mode = mode
+        self._allow_real_execution = allow_real_execution
+        self._scan_topic = scan_topic
+        self._odom_topic = odom_topic
+        self._map_topic = map_topic
+        self._cmd_vel_topic = cmd_vel_topic
+        self._map_frame = map_frame.lstrip("/")
+        self._base_frame = base_frame.lstrip("/")
+        self._planner_frequency = float(planner_frequency)
+        self._progress_timeout = float(progress_timeout)
         self._operation = threading.Lock()
         self._closed = threading.Event()
         self._status_lock = threading.Lock()
@@ -52,24 +78,55 @@ class ExploreLiteRuntime:
             self._operation.release()
 
     def _execute(self, duration, cancelled):
+        if self._mode == "real" and not self._allow_real_execution:
+            return _result("failed", "real_exploration_disabled", stopped=True)
+
         import rosnode
         import rospy
 
         if not rospy.core.is_initialized():
             return _result("failed", "ros1_runtime_unavailable", stopped=True)
         nodes = rosnode.get_node_names()
-        if "/gazebo" not in nodes or not rospy.get_param("/use_sim_time", False):
-            return _result("failed", "gazebo_simulation_required", stopped=True)
+        use_sim_time = bool(rospy.get_param("/use_sim_time", False))
+        if self._mode == "simulation":
+            if "/gazebo" not in nodes or not use_sim_time:
+                return _result("failed", "gazebo_simulation_required", stopped=True)
+        elif self._mode == "real":
+            if "/gazebo" in nodes:
+                return _result("failed", "gazebo_detected_in_real_mode", stopped=True)
+            if use_sim_time:
+                return _result("failed", "sim_time_forbidden_in_real_mode", stopped=True)
         if f"/{NODE}" in nodes:
             return _result("failed", "explore_lite_node_already_exists", stopped=True)
 
-        with RosRunMonitor(rospy) as monitor:
-            ready_by = time.monotonic() + 8.0
+        with RosRunMonitor(
+            rospy,
+            scan_topic=self._scan_topic,
+            odom_topic=self._odom_topic,
+            map_topic=self._map_topic,
+            map_frame=self._map_frame,
+        ) as monitor:
+            # Allow slow ROS bringup on a small real robot without loosening
+            # any feedback freshness requirement during motion.
+            startup_timeout = (
+                REAL_STARTUP_TIMEOUT if self._mode == "real"
+                else SIMULATION_STARTUP_TIMEOUT
+            )
+            ready_by = time.monotonic() + startup_timeout
             while not monitor.ready():
                 if cancelled():
                     return _result("cancelled", "cancelled_before_start", stopped=True)
                 if time.monotonic() >= ready_by:
-                    return _result("failed", "simulation_feedback_unavailable", stopped=True)
+                    failure = (
+                        "real_robot_feedback_unavailable"
+                        if self._mode == "real"
+                        else "simulation_feedback_unavailable"
+                    )
+                    return _result(
+                        "failed", failure, stopped=True,
+                        feedback=monitor.readiness_details(),
+                        startup_timeout_seconds=startup_timeout,
+                    )
                 time.sleep(0.1)
             if monitor.navigation_active:
                 return _result("failed", "navigation_already_active", stopped=True)
@@ -85,9 +142,12 @@ class ExploreLiteRuntime:
                     process = subprocess.Popen(
                         [
                             "rosrun", "explore_lite", "explore", f"__name:={NODE}", "__ns:=/",
-                            "_costmap_topic:=/map", "_costmap_updates_topic:=/map_updates",
-                            "_robot_base_frame:=base_footprint", "_visualize:=true",
-                            "_planner_frequency:=0.5", "_progress_timeout:=20.0",
+                            f"_costmap_topic:={self._map_topic}",
+                            f"_costmap_updates_topic:={self._map_topic}_updates",
+                            f"_robot_base_frame:={self._base_frame}",
+                            "_visualize:=true",
+                            f"_planner_frequency:={self._planner_frequency}",
+                            f"_progress_timeout:={self._progress_timeout}",
                         ],
                         stdout=log, stderr=subprocess.STDOUT,
                     )
@@ -99,7 +159,7 @@ class ExploreLiteRuntime:
                     _stop_process(process)
                     stopped = monitor.cancel_and_confirm_stop()
 
-            snapshot = _save_map(run_dir) if stopped else None
+            snapshot = _save_map(run_dir, map_topic=self._map_topic) if stopped else None
             if not stopped:
                 status, reason = "failed", "robot_stop_unconfirmed"
             elif status == "succeeded" and snapshot is None:
@@ -107,6 +167,7 @@ class ExploreLiteRuntime:
             return _result(
                 status, reason, stopped=stopped, run_dir=str(run_dir), map_files=snapshot,
                 initial_map=before, final_map=monitor.map_stats, goals_sent=monitor.goals_sent,
+                feedback_at_end=monitor.readiness_details(),
             )
 
     def _wait(self, process, monitor, duration, cancelled):
@@ -121,7 +182,12 @@ class ExploreLiteRuntime:
             if process.poll() is not None:
                 return "failed", "explore_lite_exited"
             if not monitor.ready():
-                return "failed", "simulation_feedback_lost"
+                failure = (
+                    "real_robot_feedback_lost"
+                    if self._mode == "real"
+                    else "simulation_feedback_lost"
+                )
+                return "failed", failure
             if time.monotonic() >= deadline:
                 return "timed_out", "exploration_budget_elapsed"
             self._publish_status(phase="exploring", map=monitor.map_stats, goals_sent=monitor.goals_sent)
@@ -129,10 +195,24 @@ class ExploreLiteRuntime:
 
 
 class RosRunMonitor(ExitStack):
-    def __init__(self, rospy):
+    def __init__(
+        self,
+        rospy,
+        *,
+        scan_topic: str = "/scan",
+        odom_topic: str = "/odom",
+        map_topic: str = "/map",
+        map_frame: str = "map",
+    ):
         super().__init__()
         self.ros = rospy
+        self.scan_topic = scan_topic
+        self.odom_topic = odom_topic
+        self.map_topic = map_topic
+        self.map_frame = map_frame.lstrip("/")
         self.map_stats = None
+        self._last_map_frame = None
+        self._last_map_known_cells = None
         self.navigation_active = True
         self.goals_sent = 0
         self.frontier_count = 0
@@ -153,9 +233,9 @@ class RosRunMonitor(ExitStack):
             self.callback(self._cancel.unregister)
             self._empty_goal_id = GoalID
             for topic, msg, callback in (
-                ("/map", OccupancyGrid, self._on_map),
-                ("/scan", LaserScan, self._on_scan),
-                ("/odom", Odometry, self._on_odom),
+                (self.map_topic, OccupancyGrid, self._on_map),
+                (self.scan_topic, LaserScan, self._on_scan),
+                (self.odom_topic, Odometry, self._on_odom),
                 ("/move_base/status", GoalStatusArray, self._on_status),
                 ("/move_base/goal", MoveBaseActionGoal, self._on_goal),
                 ("/rosout_agg", Log, self._on_log),
@@ -186,7 +266,9 @@ class RosRunMonitor(ExitStack):
 
     def _on_map(self, message):
         known = len(message.data) - message.data.count(-1)
-        if known and message.header.frame_id == "map":
+        self._last_map_frame = message.header.frame_id
+        self._last_map_known_cells = known
+        if known and message.header.frame_id.lstrip("/") == self.map_frame:
             self.map_stats = {
                 "known_cells": known,
                 "free_cells": message.data.count(0),
@@ -212,6 +294,48 @@ class RosRunMonitor(ExitStack):
             self.map_stats is not None and self.ros.Time.now().to_sec() > 0
             and time.monotonic() - min(self._scan_at, self._status_at, self._odom_at) < SENSOR_MAX_AGE
         )
+
+    def readiness_details(self):
+        """Read-only diagnostics; never substitutes for ready() or stop proof."""
+        now = time.monotonic()
+        channels = {}
+        blockers = []
+        for topic, last_seen in (
+            (self.scan_topic, self._scan_at),
+            (self.odom_topic, self._odom_at),
+            ("/move_base/status", self._status_at),
+        ):
+            age = max(0.0, now - last_seen) if last_seen else None
+            fresh = age is not None and age < SENSOR_MAX_AGE
+            channels[topic] = {
+                "age_seconds": round(age, 3) if age is not None else None,
+                "fresh": fresh,
+            }
+            if not fresh:
+                blockers.append(f"feedback_missing_or_stale:{topic}")
+        if self.map_stats is None:
+            if self._last_map_frame is None:
+                blockers.append(f"map_not_received:{self.map_topic}")
+            elif self._last_map_frame.lstrip("/") != self.map_frame:
+                blockers.append("map_frame_mismatch")
+            else:
+                blockers.append("map_has_no_known_cells")
+        try:
+            ros_time_valid = self.ros.Time.now().to_sec() > 0
+        except Exception:
+            ros_time_valid = False
+        if not ros_time_valid:
+            blockers.append("ros_time_invalid")
+        return {
+            "blockers": blockers,
+            "channels": channels,
+            "map_topic": self.map_topic,
+            "expected_map_frame": self.map_frame,
+            "observed_map_frame": self._last_map_frame,
+            "observed_known_cells": self._last_map_known_cells,
+            "navigation_active": self.navigation_active,
+            "ros_time_valid": ros_time_valid,
+        }
 
     def cancel_and_confirm_stop(self):
         started = time.monotonic()
@@ -244,10 +368,10 @@ def _stop_process(process):
     process.wait()
 
 
-def _save_map(run_dir):
+def _save_map(run_dir, *, map_topic: str = "/map"):
     try:
         subprocess.run(
-            ["rosrun", "map_server", "map_saver", "-f", "map", "map:=/map"],
+            ["rosrun", "map_server", "map_saver", "-f", "map", f"map:={map_topic}"],
             cwd=run_dir, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4, check=True,
         )
     except (OSError, subprocess.SubprocessError):

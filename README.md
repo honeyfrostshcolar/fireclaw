@@ -66,6 +66,10 @@ cd fireclaw-0.1.0-tui-linux-x86_64
 
 “车端在线”说明通信已建立。传感器显示“待确认”时，请检查车端供电、ROS 1 和对应驱动。只测试配对可以暂时不启动 ROS。详见 [双端接入和换车](docs/getting-started/vehicle-pairing.md)。
 
+**已完成单车探索测试的实验用户**，请先在两端运行 `./fireclaw lab --help`。如果都能看到 `--remote`（或 `--mission`），可按[上位机自然语言实验](docs/getting-started/vehicle-pairing.md#上位机自然语言实验)开启临时会话。在上位机输入 `/lab` 后，可以用自然语言请求单车自主探索、建图（`--mission` 还支持最多三段 1 米内近距离导航）并记录具身记忆。每次执行都需要上位机预览确认，现场人员须全程监护。
+
+**想对照以前的 Gazebo 测试**，请在终端运行 `./fireclaw lab --suite`，或在上位机输入 `/cases`。第一次可以用 `/case FC-29` 检查 AI 会不会在目标不明确时追问。单车近距离导航、离线核对探索记录和原版仿真的操作见[实验车验收指南](docs/getting-started/field-acceptance.md)。
+
 ## 日常使用
 
 **下次仍运行 `./fireclaw`。** 只聊天时打开上位机即可。需要看车时，先打开车端，再打开上位机，已配对的设备会自动重连。上位机输入 `/quit` 退出，车端输入 `Q` 并回车停止只读通信，配对信息会保留。

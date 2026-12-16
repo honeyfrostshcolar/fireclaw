@@ -816,6 +816,13 @@ def validate_plan_2d(
         if not isinstance(target, Mapping) or target.get("frame_id") != "map":
             errors.append(f"Subtask {label} target frame must be 'map'.")
             continue
+        # An exploration starts at the live robot pose. Never invent a map
+        # destination for it or accept a model-provided pose alongside its budget.
+        if definition is not None and definition.parameters_only:
+            if (set(target) != {"frame_id", "parameters"} or not target.get("parameters")
+                    or subtask.capability_required not in definition.allowed_capabilities):
+                errors.append(f"Subtask {label} requires a parameters-only target and matching capability.")
+            continue
         if not isinstance(pose, Mapping):
             errors.append(f"Subtask {label} target must contain a 2D pose.")
             continue

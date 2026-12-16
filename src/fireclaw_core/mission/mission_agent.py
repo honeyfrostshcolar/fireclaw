@@ -1578,6 +1578,8 @@ class MissionAgent:
     def handle_execution_event(
         self,
         event: MissionExecutionEvent,
+        *,
+        operator: OperatorContext | None = None,
     ) -> dict[str, Any]:
         """Classify one trusted execution event and produce a safe plan revision."""
         if not isinstance(event, MissionExecutionEvent):
@@ -1636,19 +1638,25 @@ class MissionAgent:
                 "event": event.to_dict(),
             }
         presence = self.check_fleet_presence()
+        effective_operator = operator or self.operator
         memory_context_result = self._build_planner_memory_context(
             graph.command,
             mission_id=event.mission_id,
+            access_operator=effective_operator,
         )
         planner_context = MissionPlannerContext(
             retrieved_memories=list(memory_context_result.memories),
             operator_corrections=list(memory_context_result.corrections),
             external_knowledge=list(memory_context_result.external_knowledge),
             shared_world_entities=list(memory_context_result.shared_world_entities),
-            world_memory_reader=self._world_memory_reader(event.mission_id),
-            world_evidence_reader=self._world_memory_reader(event.mission_id, tool_name=READ_WORLD_EVIDENCE_TOOL),
-            mission_memory_reader=self._mission_memory_reader(event.mission_id),
-            source_reader=self.context_source_reader(event.mission_id),
+            world_memory_reader=self._world_memory_reader(event.mission_id, effective_operator),
+            world_evidence_reader=self._world_memory_reader(
+                event.mission_id,
+                effective_operator,
+                tool_name=READ_WORLD_EVIDENCE_TOOL,
+            ),
+            mission_memory_reader=self._mission_memory_reader(event.mission_id, effective_operator),
+            source_reader=self.context_source_reader(event.mission_id, effective_operator),
         )
         is_2d_graph = any(node.target.frame_id == "map" for node in graph.nodes)
         result = self.mission_plan_revision_coordinator.coordinate(
@@ -1660,7 +1668,7 @@ class MissionAgent:
             previous_snapshot_id=previous[1],
             proposal_validators_factory=self._build_snapshot_validators_factory(
                 event.mission_id,
-                self.operator,
+                effective_operator,
                 enforce_2d=is_2d_graph,
             ),
         )
@@ -2369,6 +2377,9 @@ class MissionAgent:
             "caused_by",
         )
         self._active_task_graphs[mission_id] = task_graph
+        if self._latest_mission_state_ref(mission_id) is None:
+            sealed_snapshot = self._build_mission_state_snapshot(mission_id, presence)
+            self._record_mission_state_snapshot(sealed_snapshot)
 
         created_at = datetime.now(timezone.utc).isoformat()
         if (
@@ -2483,6 +2494,7 @@ class MissionAgent:
         if failure_reasons:
             response["failure_reasons"] = failure_reasons
         for key in (
+            "plan_revision",
             "revision_dispatch",
             "cancellation_results",
             "cancellation_terminal_states",
@@ -2780,6 +2792,9 @@ class MissionAgent:
                 "subtask_results": [],
             }
         self._active_task_graphs[mission_id] = task_graph
+        if self._latest_mission_state_ref(mission_id) is None:
+            sealed_snapshot = self._build_mission_state_snapshot(mission_id, presence)
+            self._record_mission_state_snapshot(sealed_snapshot)
         created_at = datetime.now(timezone.utc).isoformat()
         if self.mission_registry is not None and self.mission_registry.get_mission(mission_id) is None:
             self.mission_registry.create_mission(

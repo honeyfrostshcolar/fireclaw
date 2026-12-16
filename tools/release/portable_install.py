@@ -98,13 +98,19 @@ _QUICK_START = """FireClaw · 上位机对话版
 
 单独设置
   ./fireclaw setup       重新打开设置向导，原有模型可保留
+  ./fireclaw setup --wizard-real      6 步引导生成实车配置（标准目录 ~/fireclaw/）
   ./fireclaw tui         直接进入主界面，显示异常可用 ./fireclaw tui --plain
   ./fireclaw station     单独打开已配对的车端网页，Ctrl+C 关闭网页服务
   ./fireclaw ai          配置 AI、问答或虚拟车规划预览
   ./fireclaw devices     设备管理、换车或忘记本机当前配对
   ./fireclaw diagnose    系统诊断
   ./fireclaw setup --hardware-only    仅检查车端硬件
+  ./fireclaw setup --generate-real    按在线 ROS 1 自动生成实机配置草稿（默认 dry_run）
   ./fireclaw formation-check    离线检查双车、三车规划和领航切换工具
+
+实机核心文件统一目录（~/fireclaw/，与隐藏配置 ~/.fireclaw/ 分开）
+  ~/fireclaw/launch/robot_base.launch   小车纯硬件底层启动文件（向导第 2 步可自动生成）
+  ~/fireclaw/maps/<场地名>.yaml + .pgm  场地地图（已有地图、自主探索保存的地图统一放这里；暂无可先跳过）
 仿真电脑选 1，Gazebo 环境和标准仿真资源包需另备。
 编队仿真请先运行「编队自检.sh」。用法见 extensions/formation-abc-swarm/USAGE.md。
 ROS 1、Gazebo 和可选的 PPO 训练工程及模型权重需另备。
@@ -124,9 +130,13 @@ def _install_simulation_sources(bundle: Path) -> dict[str, str]:
     plugin = "extensions/formation-abc-swarm"
     paths = [
         *resources["include_paths"], plugin,
+        "extensions/ros1-hardware-safety",
+        "extensions/exploration-explore-lite",
         "fireclaw.sim.example.toml", "fireclaw.sim.robot3.example.toml",
+        "fireclaw.real.example.toml",
         "examples/robot_profiles/gazebo_turtlebot3*.toml",
         "examples/ros1_configs/gazebo_turtlebot3*_move_base.yaml",
+        "examples/ros1_configs/fireclaw_robot.yaml",
         "tools/simulation/prepare_two_robot_config.py", "tools/simulation/curriculum_fixtures.py",
     ]
     # The build host may have private TOML files, logs, model weights or Catkin

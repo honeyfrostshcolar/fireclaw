@@ -102,6 +102,7 @@ _register(MethodDescriptor("POST /plan-mission", READ_SCOPE, "read", "Create a s
 _register(MethodDescriptor("POST /plan-mission/stream", READ_SCOPE, "read", "Stream a sealed mission-plan preview run"))
 _register(MethodDescriptor("POST /plan-mission/clarification", READ_SCOPE, "read", "Answer a Mission Agent planning question"))
 _register(MethodDescriptor("POST /plan-mission/clarification/stream", READ_SCOPE, "read", "Stream a resumed Mission Agent planning run"))
+_register(MethodDescriptor("POST /plan-mission/revise", READ_SCOPE, "read", "Create a revised sealed mission-plan preview from an execution event"))
 _register(MethodDescriptor("POST /plan-mission/confirm", APPROVALS_SCOPE, "approve", "Consume a sealed mission plan once"))
 _register(MethodDescriptor("POST /recover", EMERGENCY_RECOVERY_SCOPE, "emergency", "Reset Mission Gateway admission projection"))
 

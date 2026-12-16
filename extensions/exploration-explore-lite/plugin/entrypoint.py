@@ -1,6 +1,8 @@
-"""Typed Tools for the Explore Lite ROS1 simulation runtime."""
+"""Typed Tools for the Explore Lite ROS1 simulation and real-robot runtime."""
 
+import os
 from pathlib import Path
+import re
 
 from fireclaw_plugin_sdk import (
     TASK_TYPE_SERVICE_PREFIX,
@@ -27,8 +29,25 @@ PARAMETERS = {
 }
 
 
+_TOPIC_RE = re.compile(r"^/[A-Za-z0-9_]+(?:/[A-Za-z0-9_]+)*$")
+
+
+def _validated_topic(raw: object, default: str) -> str:
+    value = default if raw is None else str(raw).strip()
+    if not _TOPIC_RE.fullmatch(value):
+        raise ValueError(f"exploration topic must be an absolute ROS topic: {value!r}")
+    return value
+
+
+def _validated_frame(raw: object, default: str) -> str:
+    value = (default if raw is None else str(raw)).strip().lstrip("/")
+    if not value or any(part in {"", ".", ".."} for part in value.split("/")) or any(ch.isspace() for ch in value):
+        raise ValueError(f"exploration TF frame must be a valid frame id: {raw!r}")
+    return value
+
+
 def register(api: PluginApi) -> None:
-    if api.mode != "simulation" or not api.config.get("enabled", False):
+    if api.mode not in {"simulation", "real"} or not api.config.get("enabled", False):
         return
     api.register_service(
         TASK_TYPE_SERVICE_PREFIX + TASK_TYPE,
@@ -45,6 +64,7 @@ def register(api: PluginApi) -> None:
                 "during this task when that plugin is enabled."
             ),
             parameters_schema=PARAMETERS,
+            parameters_only=True,
             timeout_seconds=TASK_TIMEOUT,
             risk_level="medium",
         ),
@@ -55,7 +75,26 @@ def register(api: PluginApi) -> None:
 
     runtime = api.services.get(SERVICE)
     if runtime is None:
-        runtime = ExploreLiteRuntime(Path(api.config.get("output_dir", "exploration-maps")).resolve())
+        configured_output = api.config.get("output_dir")
+        if configured_output:
+            output_dir = Path(configured_output).expanduser().resolve()
+        else:
+            assets_env = os.environ.get("FIRECLAW_ASSETS_DIR")
+            assets_root = Path(assets_env).expanduser() if assets_env else (Path.home() / "fireclaw")
+            output_dir = (assets_root / "maps").resolve()
+        runtime = ExploreLiteRuntime(
+            output_dir,
+            mode=api.mode,
+            allow_real_execution=bool(api.config.get("real_exploration_enabled", False)),
+            scan_topic=_validated_topic(api.config.get("scan_topic"), "/scan"),
+            odom_topic=_validated_topic(api.config.get("odom_topic"), "/odom"),
+            map_topic=_validated_topic(api.config.get("map_topic"), "/map"),
+            cmd_vel_topic=_validated_topic(api.config.get("cmd_vel_topic"), "/cmd_vel"),
+            map_frame=_validated_frame(api.config.get("map_frame"), "map"),
+            base_frame=_validated_frame(api.config.get("base_frame"), "base_footprint"),
+            planner_frequency=float(api.config.get("planner_frequency", 0.5)),
+            progress_timeout=float(api.config.get("progress_timeout", 20.0)),
+        )
         api.register_service(SERVICE, runtime)
         api.register_service(
             f"{PLUGIN_ID}.lifecycle",
@@ -69,7 +108,7 @@ def register(api: PluginApi) -> None:
             input_schema={"type": "object", "properties": {}, "additionalProperties": False},
             handler=lambda _args: runtime.status(),
             roles=("robot_agent",),
-            modes=("simulation",),
+            modes=("simulation", "real"),
         )
     )
     api.register_physical_tool(
@@ -104,7 +143,7 @@ def register(api: PluginApi) -> None:
                 "kind": "primitive",
                 "primitive_capability": TASK_TYPE,
                 "spatial_scope": "single_floor_2d",
-                "supported_deployment_modes": ["simulation"],
+                "supported_deployment_modes": ["simulation", "real"],
                 "plugin_owned_physical_handler": True,
             },
         )

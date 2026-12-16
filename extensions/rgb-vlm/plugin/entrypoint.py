@@ -14,10 +14,14 @@ SCOPE = "fireclaw.robot-observation.scope"
 
 
 def register(api: PluginApi) -> None:
-    if api.mode != "simulation" or not api.config.get("enabled",False):
-        return  # Real cameras require a deliberate deployment/privacy review.
+    if api.mode not in {"simulation", "real"} or not api.config.get("enabled", False):
+        return
+    if api.mode == "real" and api.config.get("real_observation_enabled") is not True:
+        return  # Real cameras require explicit deployment/privacy opt-in.
     host = api.services.get(HOST)
-    if api.role == "robot_agent" and (not isinstance(host, ObservationHost) or host.runtime_mode != "simulation"):
+    if api.role == "robot_agent" and (
+        not isinstance(host, ObservationHost) or host.runtime_mode != api.mode
+    ):
         return
     api.register_service(TASK_TYPE_SERVICE_PREFIX + "visual_observation", TaskTypeSpec(
         task_type="visual_observation", allowed_capabilities=("rgb_observation",),
@@ -43,7 +47,14 @@ def register(api: PluginApi) -> None:
     if service is None:
         if api.services.get("adapter") != "ros1":
             return
-        if policy.depth_grounding_enabled and host.depth_grounding_enabled and api.mode == "simulation":
+        if (
+            policy.depth_grounding_enabled
+            and host.depth_grounding_enabled
+            and (
+                api.mode == "simulation"
+                or (policy.real_observation_enabled and policy.real_depth_grounding_enabled)
+            )
+        ):
             source = Ros1RgbdSource(
                 policy.topic,
                 policy.depth_topic,
@@ -51,6 +62,7 @@ def register(api: PluginApi) -> None:
                 policy.map_frame,
                 policy.sample_interval_seconds,
                 policy.max_image_bytes,
+                allow_latest_tf_fallback=(api.mode == "simulation"),
             )
         else:
             source = Ros1RgbSource(
@@ -96,8 +108,8 @@ def register(api: PluginApi) -> None:
         ),
         resource_locks=("rgb_camera",), success_evidence=("visual_observation_completed",),task_type="visual_observation",
         metadata={"kind":"primitive","primitive_capability":"rgb_observation","image_only":True,
-                  "authority":"advisory","robot_motion":False,"deployment_modes":["simulation"]}))
-    common = dict(roles=("robot_agent",), modes=("simulation",), effect="read",
+                  "authority":"advisory","robot_motion":False,"deployment_modes":["simulation","real"]}))
+    common = dict(roles=("robot_agent",), modes=("simulation", "real"), effect="read",
                   max_result_bytes=32768, metadata={"family": "rgb_observation", "extension_owned": True,
                                                   "image_only": True, "authority": "advisory"})
     api.register_tool(ToolSpec(

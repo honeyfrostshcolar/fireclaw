@@ -120,6 +120,12 @@ def test_registration_is_inert_and_mission_real_modes_have_no_camera_or_tools(tm
     mismatched = _load(replace(service.host, runtime_mode="real"))
     assert not mismatched.contributions("service")
     assert not mismatched.contributions("physical_capability")
+    real_host = replace(service.host, runtime_mode="real")
+    real_enabled = _load(real_host, mode="real", role="robot_agent", config={"real_observation_enabled": True})
+    assert [item.contribution_id for item in real_enabled.contributions("physical_capability")] == ["capture_scene"]
+    assert {item.contribution_id for item in real_enabled.contributions("tool")} >= {
+        "observe_scene", "get_scene_observation_status",
+    }
 
 
 def test_explicit_capture_waits_for_new_frame_and_keeps_scoped_evidence(tmp_path):
@@ -184,7 +190,7 @@ def test_visual_task_contract_and_executable_tool_are_plugin_owned(tmp_path):
     tool=PhysicalSkillCatalog(host).get("capture_scene")
     assert tool and tool.resource_locks==("rgb_camera",)
     assert tool.allow_real_robot and tool.required_sensors==("rgb_camera",)
-    assert tool.metadata["deployment_modes"]==["simulation"]
+    assert tool.metadata["deployment_modes"]==["simulation", "real"]
 
 
 def test_capture_task_reuses_grounded_location_without_an_object_pose(tmp_path):

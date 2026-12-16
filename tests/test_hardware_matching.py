@@ -67,9 +67,20 @@ def test_live_mapping_and_static_navigation_use_different_requirements(profile):
     assert set(static["matched_tools"]) == {"navigate_to_point", "capture_scene"}
     assert "map_source_mismatch" in tool(static, "explore_unknown_area")["reasons"]
     real = matcher(profile, mode="real").evaluate(**evidence())
-    assert real["matched_tools"] == ["navigate_to_point"]
-    assert "mode_unsupported" in tool(real, "capture_scene")["reasons"]
-    assert "mode_unsupported" in tool(real, "explore_unknown_area")["reasons"]
+    assert set(real["matched_tools"]) == {"navigate_to_point", "explore_unknown_area"}
+    assert "real_mode_not_enabled" in tool(real, "capture_scene")["reasons"]
+    real_static = matcher(profile, mode="real").evaluate(**evidence(publisher="/map_server"))
+    assert real_static["matched_tools"] == ["navigate_to_point"]
+    real_vision = matcher(
+        profile,
+        mode="real",
+        configs={**CONFIGS, VISION: {"enabled": True, "real_observation_enabled": True, "depth_grounding_enabled": True}},
+    )
+    assert "capture_scene" not in real_vision.evaluate(**evidence())["matched_tools"]
+    assert set(tool(real_vision.evaluate(**evidence()), "capture_scene")["missing_signals"]) == {
+        "depth_image", "camera_info",
+    }
+    assert "capture_scene" in real_vision.evaluate(**evidence(depth=True))["matched_tools"]
 
 
 @pytest.mark.parametrize("failure", [

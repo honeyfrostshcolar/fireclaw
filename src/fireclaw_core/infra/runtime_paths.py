@@ -11,6 +11,7 @@ from fireclaw_core.infra.path_security import validate_runtime_root
 
 
 FIRECLAW_HOME_ENV = "FIRECLAW_HOME"
+FIRECLAW_ASSETS_ENV = "FIRECLAW_ASSETS_DIR"
 
 
 def resolve_fireclaw_runtime_root(
@@ -54,6 +55,41 @@ def resolve_fireclaw_runtime_root(
 
     root = _resolve_from(candidate, base)
     return validate_runtime_root(root)
+
+
+def resolve_fireclaw_assets_root(
+    *,
+    configured: str | Path | None = None,
+    runtime_root: str | Path | None = None,
+    env: Mapping[str, str] | None = None,
+    home: str | Path | None = None,
+) -> Path:
+    """Resolve the user-visible asset workspace (`~/fireclaw` by default).
+
+    When ``runtime_root`` explicitly overrides ``~/.fireclaw`` (for example in
+    isolated test runs) and neither ``configured`` nor ``FIRECLAW_ASSETS_DIR``
+    is provided, store assets under ``<runtime_root>/workspace`` so tests never
+    write into the operator's real ``~/fireclaw`` directory.
+    """
+
+    environment = os.environ if env is None else env
+    home_path = Path.home() if home is None else Path(home).expanduser()
+    default_runtime = (home_path / ".fireclaw").resolve(strict=False)
+
+    candidate: str | Path | None = configured
+    if candidate is None:
+        env_assets = environment.get(FIRECLAW_ASSETS_ENV)
+        if env_assets is not None:
+            if not Path(env_assets).expanduser().is_absolute():
+                raise ValueError(f"{FIRECLAW_ASSETS_ENV} must be an absolute path.")
+            candidate = env_assets
+    if candidate is None and runtime_root is not None:
+        resolved_runtime = validate_runtime_root(runtime_root)
+        if resolved_runtime != default_runtime:
+            candidate = resolved_runtime / "workspace"
+    if candidate is None:
+        candidate = home_path / "fireclaw"
+    return validate_runtime_root(candidate)
 
 
 def resolve_runtime_path(

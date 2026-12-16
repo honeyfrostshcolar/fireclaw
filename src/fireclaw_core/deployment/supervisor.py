@@ -556,7 +556,7 @@ class RuntimeSupervisor:
     ) -> dict[str, Any]:
         deadline = self._monotonic() + self.settings.gateway_ready_timeout_seconds
         last_error: str | None = None
-        expected_dry_run = self.profile.mode != "real"
+        expected_dry_run = self.profile.dry_run
         while self._monotonic() < deadline:
             self._track_process_tree(bringup)
             self._track_process_tree(gateway)
@@ -707,7 +707,7 @@ class RuntimeSupervisor:
 
         try:
             health = self._health_probe()
-            expected_dry_run = self.profile.mode != "real"
+            expected_dry_run = self.profile.dry_run
             gateway_ok = (
                 health.get("status") == "ok"
                 and health.get("dry_run") is expected_dry_run

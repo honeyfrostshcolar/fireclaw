@@ -106,6 +106,9 @@ llm_exposed_skills = ["navigate_to_point"]
 
 {server}
 
+[robot_gateway]
+dry_run = {"false" if mode == "real" else "true"}
+
 [deployment]
 id = "test-robot"
 mode = "{mode}"
